@@ -435,10 +435,11 @@ impl Drop for WillneedPrefetch {
 /// convention established by the pipelined reader and matching the
 /// comment in `crates/lib/src/read/pipeline.rs::run_pipeline`. `Some(0)` is
 /// treated identically to `None` so CLI flags that map "0 = auto"
-/// pass through cleanly. `Some(n)` forces exactly `n` threads.
+/// pass through cleanly. `Some(n)` forces exactly `n` threads, up to the
+/// ceiling every pool has.
 fn resolve_thread_count(threads: Option<usize>, resources: &dyn crate::host::Resources) -> usize {
     match threads {
-        Some(n) if n > 0 => n,
+        Some(n) if n > 0 => n.min(crate::tunables::MAX_WORKER_THREADS),
         _ => crate::host::sized_workers(
             resources,
             DECODE_WORKERS_RESERVED,
@@ -1959,7 +1960,8 @@ pub(crate) enum StreamIndex {
 /// Project every selected data blob as the header walk discovers it. For a
 /// pass that needs neither the final schedule size nor another view of its
 /// entries. `merge` must stage its effects until this returns successfully:
-/// the full walk still takes precedence over payload and merge refusals,
+/// the full walk still takes precedence over payload and merge refusals
+/// (a defect in pbfhogg excepted),
 /// which are themselves delivered in source order. Returns how many blobs
 /// the walk skipped by tag index.
 #[allow(clippy::too_many_arguments)]
@@ -2243,10 +2245,17 @@ impl<'a, P> Publisher<'a, P> {
 
 /// Run a discovery walk (`produce`) on a thread of its own, handing what it
 /// publishes to `consume` on the calling thread while it is still walking,
-/// and arbitrate the two verdicts: a walk refusal that is not a
-/// cancellation outranks the consumer's whole result; a cancelled walk
-/// yields to the consumer's failure; a clean walk returns its own result
-/// beside the consumer's, which the caller has still to apply.
+/// and arbitrate the two verdicts: a consumer's failure that is a defect in
+/// pbfhogg (`Error::is_defect`) comes first, so that no refusal of the input
+/// hides it; a walk refusal that is not a cancellation outranks the rest of
+/// the consumer's result; a cancelled walk yields to the consumer's failure; a
+/// clean walk returns its own result beside the consumer's, which the caller
+/// has still to apply.
+///
+/// So `consume` must not make an internal error of the entries ending early:
+/// they do when the walk refuses the file. A check that every blob was seen
+/// belongs after the return. And a failure that `consume` keeps inside an `Ok`
+/// takes no part: it must return a defect as its error.
 ///
 /// `consume` must drop its receiver before returning (it owns it), so an
 /// early consumer error releases the producer, which stops publishing but
@@ -2297,9 +2306,10 @@ pub(crate) fn stream_discovery<P: Send, X: Send, T>(
             Err(panic) => std::panic::resume_unwind(panic),
         };
         match discovery {
-            Err(e) if !matches!(e.kind(), crate::ErrorKind::Cancelled) => Err(e),
-            // A cancelled walk yields to the pool's own failure.
-            Err(cancelled) => Err(work.err().unwrap_or(cancelled)),
+            Err(walk) => Err(match work {
+                Err(work) if walk.is_cancelled() || work.is_defect() => work,
+                _ => walk,
+            }),
             Ok(found) => Ok((found, work)),
         }
     })
@@ -2364,8 +2374,8 @@ fn publish_selected(_: &ScheduledBlob, _: Option<&crate::blob_meta::BlobIndex>, 
 /// walk's summary with the pool's verdict beside it, still to be applied:
 /// a caller that reports what a clean walk found (tags-filter's tag-skip
 /// note) does so before a pool failure ends it. A walk refusal outranks
-/// everything, and `merge` must stage its effects, as on every streamed
-/// route.
+/// everything but a defect in pbfhogg, and `merge` must stage its effects,
+/// as on every streamed route.
 ///
 /// `consume` runs on the calling thread with the walk's file and size, and
 /// is handed the published entries to drive through
@@ -2475,9 +2485,9 @@ pub(crate) enum PhasedRest {
 ///
 /// `node_phase` receives the node entries in file order, with the walk's
 /// file and the size the walker captured at open, and must stage its
-/// effects: a framing refusal from the full walk outranks its errors, as it
-/// does on every streamed route. The walk notes unindexed data blobs as
-/// the completed split walk does. Under `keep_nodes` the walk also keeps
+/// effects: a framing refusal from the full walk outranks its errors
+/// (a defect in pbfhogg excepted), as it does on every streamed route. The
+/// walk notes unindexed data blobs as the completed split walk does. Under `keep_nodes` the walk also keeps
 /// the node entries it publishes, for a caller that needs the node schedule
 /// whole whatever its node phase consumed.
 pub(crate) fn stream_node_phase<T>(
@@ -2717,7 +2727,8 @@ pub(crate) fn parallel_scan_blobs_raw<S: Send, R: Send>(
 /// for a later pass among them, and reads it back once this returns.
 ///
 /// The walk refuses a partially indexed file. Its framing and partial-index
-/// refusals outrank every worker error, as when the walk completed first, so
+/// refusals outrank every worker error (a defect in pbfhogg excepted),
+/// as when the walk completed first, so
 /// `merge` must keep its effects private until this returns successfully.
 /// `setup` runs on the calling thread before any worker starts, with the
 /// size the walker captured at open, for state the workers share (an ID
@@ -2970,8 +2981,8 @@ pub(crate) fn parallel_project_accumulate<S: Send>(
 }
 
 /// Accumulate through a streaming header walk. A full framing refusal
-/// outranks worker errors, and after a clean walk the existing unordered
-/// worker failure rule applies. The accumulator stays private until success.
+/// outranks worker errors (a defect in pbfhogg excepted), and after a clean
+/// walk the existing unordered worker failure rule applies. The accumulator stays private until success.
 /// The pool's verdict comes back inside [`Streamed`], beside the walk's tag
 /// skip count, so a caller can report a clean walk's skips whatever the
 /// workers did. A partially indexed file is refused whatever `claims` says.
@@ -3538,7 +3549,7 @@ mod tests {
             super::publish_selected,
             |_, _, rx| -> crate::Result<()> {
                 drop(rx);
-                Err(crate::Error::internal("the consumer's setup failed"))
+                Err(crate::Error::invalid_data("the consumer's setup failed"))
             },
         );
         let err = match streamed {
@@ -3594,7 +3605,7 @@ mod tests {
                 assert_eq!(entry.blob_index(), Some(1));
                 assert_eq!(count, 1);
                 merged = true;
-                Err(crate::Error::internal("speculative merge refusal"))
+                Err(crate::Error::invalid_data("speculative merge refusal"))
             },
             &host,
         )
@@ -3607,6 +3618,40 @@ mod tests {
         assert_eq!(err.blob_index(), Some(indexed as u64 + 1));
         assert_eq!(err.byte_offset(), Some(crate::ByteOffset(tail_offset)));
         assert_eq!(err.source_path(), Some(path.as_path()));
+    }
+
+    /// A walk refusal stands in for a consumer's ordinary failure, never for
+    /// a defect: whoever reads "the file is partially indexed" would not
+    /// learn that pbfhogg went wrong too.
+    #[test]
+    fn a_consumer_defect_outranks_a_walk_refusal() {
+        use crate::Error;
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let settle = |walk: Error, work: Error| {
+            super::stream_discovery(
+                &host.invocation,
+                None,
+                move |_: &mut super::Publisher<'_, ()>| Err::<(), _>(walk),
+                move |rx| {
+                    drop(rx);
+                    Err::<(), _>(work)
+                },
+            )
+            .map(drop)
+            .unwrap_err()
+            .to_string()
+        };
+        let refusal = || Error::invalid_data("walk");
+        for defect in [
+            Error::internal("defect"),
+            Error::panicked("pool", "boom".into()),
+        ] {
+            let text = defect.to_string();
+            assert_eq!(settle(refusal(), defect), text);
+        }
+        assert_eq!(settle(refusal(), Error::invalid_data("work")), "walk");
+        assert_eq!(settle(Error::internal("first"), refusal()), "first");
     }
 
     /// A node blob, then a way blob whose indexdata claims nodes.

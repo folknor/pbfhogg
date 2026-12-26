@@ -13,21 +13,19 @@
 //!
 //! The opens, in order, per strategy (see `Strategy::opens`):
 //!
-//! - simple, sorted: the sortedness probe, the schedule walk, the header
-//!   read, then per kind (nodes, ways, relations) the fused pass's
+//! - simple, sorted: the header read, the schedule walk, then per kind
+//!   (nodes, ways, relations) the fused pass's
 //!   descriptor (these fixtures carry indexdata ID ranges the fused planner
 //!   admits; a kind it refuses takes a classify and a write descriptor
 //!   instead).
-//!   Without indexdata: the probe, the schedule walk, the header read, the
+//!   Without indexdata: the header read, the schedule walk, the
 //!   node classify (which observes every kind's ID range), the node write
 //!   and the fused way and relation passes.
-//! - simple, unsorted: the probe, the schedule walk, the classify phases'
-//!   shared descriptor, the header read and the write pass, with or without
-//!   indexdata.
-//! - complete and smart, sorted or not: the indexdata front read, pass 1's
-//!   header read, pass 1's schedule walk (its descriptor shared by the
-//!   three classify phases), smart's pass 2 descriptor, the header read and
-//!   the write pass.
+//! - simple, unsorted: the header read, the schedule walk, the classify
+//!   phases' shared descriptor and the write pass, with or without indexdata.
+//! - complete and smart, sorted or not: the indexdata front read, the header
+//!   read, pass 1's schedule walk (its descriptor shared by the three classify
+//!   phases), smart's pass 2 descriptor and the write pass.
 //! - multi-extract, simple (cleaned or not) on a sorted input: the probe
 //!   and the schedule walk, whose descriptor serves every phase; on an
 //!   unsorted input also the file-order write pass. Without indexdata, on a
@@ -73,11 +71,11 @@ impl Strategy {
     /// non-empty.
     fn opens(self, sorted: bool) -> u64 {
         match (self, sorted) {
-            (Self::Simple, true) => 6,
-            (Self::Simple, false) => 5,
+            (Self::Simple, true) => 5,
+            (Self::Simple, false) => 4,
             // Complete and smart take one route whatever the sort flag.
-            (Self::Complete, _) => 5,
-            (Self::Smart, _) => 6,
+            (Self::Complete, _) => 4,
+            (Self::Smart, _) => 5,
         }
     }
 }
@@ -135,13 +133,13 @@ impl Route {
     /// and write-pass preads buffered.
     fn transports(self) -> &'static str {
         if !self.indexed && self.sorted {
-            return if self.multi { "DBB" } else { "DBDBBBB" };
+            return if self.multi { "DBB" } else { "DBBBBB" };
         }
         match (self.multi, self.strategy, self.sorted) {
-            (false, Strategy::Simple, true) => "DBDBBB",
-            (false, Strategy::Simple, false) => "DBBDB",
-            (false, Strategy::Complete, _) => "DDBDB",
-            (false, Strategy::Smart, _) => "DDBBDB",
+            (false, Strategy::Simple, true) => "DBBBB",
+            (false, Strategy::Simple, false) => "DBBB",
+            (false, Strategy::Complete, _) => "DDBB",
+            (false, Strategy::Smart, _) => "DDBBB",
             (true, Strategy::Simple, true) => "DB",
             (true, Strategy::Simple, false) => "DBB",
             (true, Strategy::Complete | Strategy::Smart, _) => "DDBB",
@@ -150,13 +148,12 @@ impl Route {
 
     fn opens(self) -> u64 {
         if !self.indexed && self.sorted {
-            // Single region: the probe, the schedule walk, the header read,
-            // the observing node classify, the node write (some node blobs
+            // Single region: the header read, the schedule walk, the observing node classify, the node write (some node blobs
             // hold a selected node and share no ID, yet one at least is
             // reread), and the fused way and relation passes. Multi: the
             // probe, the schedule walk (every classify and fused pass's
             // descriptor) and the node write pass.
-            return if self.multi { 3 } else { 7 };
+            return if self.multi { 3 } else { 6 };
         }
         if !self.multi {
             return self.strategy.opens(self.sorted);
@@ -384,8 +381,8 @@ fn simple_reads_only_the_pinned_input() {
 }
 
 /// Simple extract over blobs without indexdata: sorted, the node classify
-/// observes what the later kinds plan by, and each of its seven opens is
-/// derived from the pin; unsorted, the same five opens as indexed input.
+/// observes what the later kinds plan by, and each of its opens is derived
+/// from the pin; unsorted, the same opens as indexed input.
 #[test]
 fn simple_on_unindexed_input_reads_only_the_pinned_input() {
     for sorted in [true, false] {

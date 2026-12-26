@@ -454,7 +454,7 @@ pub(crate) fn merge_changes_to(
     // once (`stream::Encoder`), `n` emit chunks, and a sort split `n` ways.
     // Under `Auto` the jobs are unbounded, as the executor's width allows.
     let executor = host.executor.borrowed();
-    let lanes = parallelism.fixed().unwrap_or(usize::MAX);
+    let lanes = parallelism.fixed_threads().unwrap_or(usize::MAX);
 
     // The one whole-body executor install in the library. Everywhere else
     // `install` wraps only a parallel computation, so that no `PbfWriter`

@@ -1491,7 +1491,7 @@ fn assemble_osc(
             crate::tunables::DERIVE_GZIP_WORKERS_FALLBACK,
         );
         let worker_count = parallelism
-            .fixed()
+            .fixed_threads()
             .map_or(auto_workers, |cap| cap.min(auto_workers));
         let gz = ParallelGzipWriter::new(buf, DEFAULT_CHUNK_SIZE, worker_count, &host.invocation);
         write_document(gz, paths, counts)

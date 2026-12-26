@@ -70,6 +70,7 @@ use crate::{Element, ElementKind};
 
 use super::super::Result;
 use super::super::clean::{clean_metadata, clean_partial_metadata};
+use crate::commands::input_front::InputFront;
 use crate::commands::pbf_output::{
     ensure_node_capacity_local, ensure_relation_capacity_local, flush_local,
 };
@@ -84,9 +85,7 @@ use super::common::{
 use super::membership::{
     BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of, restrict,
 };
-use super::multi::{
-    RegionFraming, node_blob_regions, open_region_writers, probe_header, union_bbox,
-};
+use super::multi::{RegionFraming, node_blob_regions, open_region_writers, union_bbox};
 use super::node_frames::{self, RegionFrame};
 use super::polygon::RegionClassifier;
 use super::smart::{CompletionMember, completion_members, push_parent_edges};
@@ -170,7 +169,7 @@ pub(super) fn try_extract_multi_dependent(
     // Nothing below reads the header's sort flag: every phase installs into
     // order-independent memberships and the write pass runs in file order,
     // the single-region engines' write order on sorted and unsorted input.
-    let header = probe_header(input, direct_io, host)?;
+    let header = InputFront::open(input, direct_io, host)?.into_header()?;
 
     let n = regions.len();
     host.invocation.marker("MULTI_DEP_EXTRACT_START");

@@ -108,7 +108,10 @@
 //!   cancelled. The whole output can have been written by then.
 //! - [`Sealed`](crate::ErrorKind::Sealed): the host's invocation had ended.
 //! - [`Internal`](crate::ErrorKind::Internal) and
-//!   [`Panicked`](crate::ErrorKind::Panicked): a defect in pbfhogg.
+//!   [`Panicked`](crate::ErrorKind::Panicked): a defect in pbfhogg, or a panic
+//!   in a callback it was given. Not every panic becomes an error: one can also
+//!   go on in the thread that made the call, and one in the work given to the
+//!   host's [`Executor`](crate::host::Executor) is handled as that says.
 //!
 //! # Example
 //!

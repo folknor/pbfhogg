@@ -1240,8 +1240,13 @@ mod tests {
         assert_eq!(
             route_sorted_indexed(Some(u64::MAX), 25 * GB),
             ResolvedBackend::External,
-            "a store big enough to overflow the pct math must saturate \
-             toward external, never wrap into a sparse verdict"
+            "a store big enough to overflow the pct math must not wrap \
+             into a sparse verdict"
+        );
+        assert_eq!(
+            route_sorted_indexed(Some(u64::MAX), u64::MAX),
+            ResolvedBackend::External,
+            "nor may a budget as extreme"
         );
         assert_eq!(
             route_sorted_indexed(Some(0), 1),

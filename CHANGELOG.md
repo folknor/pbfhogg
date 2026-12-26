@@ -6,8 +6,9 @@ A program can now say in `Cargo.toml` which part of the library it needs, and th
 operations behind nearly all commands are a documented library API. Who has to act:
 
 - Scripts that read the numbers of blobs from `inspect` or `check --index`, or
-  that check the `schema_version` of `inspect --json`. The command line has every
-  command, as before.
+  that check the `schema_version` of `inspect --json`, and config files of
+  `extract --config` with keys that pbfhogg does not know. The command line has
+  every command, as before.
 - Programs that name `pbfhogg::write::options`, or use `WriteOptions` or the default
   or helpers of `OutputBackend` from `pbfhogg::write`. Other code
   that reads and writes PBFs stays as it is.
@@ -28,6 +29,11 @@ Geocode indexes built with 0.7 can still be read.
   0. They counted only data blobs. The text report has the same numbers.
 - `check --index` numbers a blob in the same way, in its report and in `--json`,
   as `check --ids` and error messages do.
+- `extract --config` refuses a key that it does not know, in the config or in one of
+  its extracts, and a `directory` that is not a string. It ignored them, so that a
+  misspelled key, or an `output_header` from a config for osmium, gave outputs other
+  than asked for without a word. A `description` is accepted, and so is an
+  `output_format` of `pbf` or `osm.pbf`.
 
 **Library: features**
 
@@ -347,6 +353,16 @@ In `geojson`:
   left the object alive.
 - A symlink that appears at the place of an output file while the output is being
   synced is refused, as at any other time. It was replaced.
+- An error about a header that cannot be decoded names the file in `extract` and
+  `tags-filter`, and so does an error of `cat --type` about an element that it cannot
+  write again.
+- pbfhogg makes no worker pool of more than 1024 threads, whatever `ElementReader::decode_threads`,
+  `Parallelism::Fixed` or `-j` asks for. With an enormous number `par_map_reduce`
+  could panic, and others tried to start that many.
+- An internal error, or a panic, that ends the work on the blobs is no longer hidden
+  when the file is also refused for how its blobs are laid out, such as indexdata that
+  only some of them have. `check` could say that it had stopped for the second, and
+  nothing of the first.
 
 ### Changed
 
@@ -386,6 +402,8 @@ In `geojson`:
   indexdata that the run did not make sure of, on a line of their own.
 - The summary of `degrade` gives only the number of blobs for a run that copies
   them, where it used to say `0 elements`.
+- A second writer for one output is refused as `InvalidArgument`, not as an internal
+  error: `BoundOutput::writer`, `BoundOutput::pbf_writer` and `BoundOutputDir::writer`.
 - Library builds without profiling enabled no longer require `hotpath` or
   `hotpath-macros`. Enabling `hotpath` elsewhere in an application's dependency
   graph no longer instruments pbfhogg implicitly.

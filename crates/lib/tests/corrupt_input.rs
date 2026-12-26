@@ -705,6 +705,121 @@ fn check_refs_rejects_unreadable_leading_header() {
     );
 }
 
+/// Every route of `extract` and `filter_by_tags` names the file and the blob
+/// when the leading header does not decode inside a sound frame, sorted or
+/// not: whether it is sorted is what the header would have said.
+#[cfg(feature = "subset")]
+#[test]
+fn subset_operations_locate_an_unreadable_leading_header() {
+    use pbfhogg::subset::{
+        ExtractOptions, ExtractStrategy, FilterByTagsOptions, References, extract, filter_by_tags,
+    };
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("bad-header.osm.pbf");
+    let pbf = crate::common::adversarial::mutate_blob_payload(&write_one_block_pbf(), 0, |p| {
+        *p = vec![0x80];
+    });
+    std::fs::write(&input, &pbf).unwrap();
+    let assert_located = |what: &str, result: pbfhogg::Result<()>| {
+        let err = result.expect_err(what);
+        assert!(
+            matches!(err.kind(), ErrorKind::WireFormat { .. }),
+            "{what}: {err:?}"
+        );
+        assert_eq!(err.source_path(), Some(input.as_path()), "{what}: {err}");
+        assert_eq!(err.blob_index(), Some(0), "{what}: {err}");
+        assert_eq!(err.byte_offset(), Some(pbfhogg::ByteOffset(0)), "{what}");
+    };
+    let output = dir.path().join("out.osm.pbf");
+    let bbox: pbfhogg::geo::Bbox = "-1,-1,1,1".parse().unwrap();
+    for strategy in [
+        ExtractStrategy::Simple,
+        ExtractStrategy::CompleteWays,
+        ExtractStrategy::Smart,
+    ] {
+        let options = ExtractOptions {
+            strategy,
+            ..Default::default()
+        };
+        assert_located(
+            &format!("extract {strategy:?}"),
+            extract(
+                &input,
+                crate::common::out(&output),
+                &bbox.into(),
+                &options,
+                &crate::common::test_host(),
+            )
+            .map(drop),
+        );
+    }
+    for references in [References::Omit, References::Include] {
+        let options = FilterByTagsOptions {
+            references,
+            ..Default::default()
+        };
+        assert_located(
+            &format!("filter_by_tags {references:?}"),
+            filter_by_tags(
+                &input,
+                crate::common::out(&output),
+                &["w/highway".parse().unwrap()],
+                &options,
+                &crate::common::test_host(),
+            )
+            .map(drop),
+        );
+    }
+}
+
+/// `concatenate` with a kind selected decodes a blob without indexdata. An
+/// element of it that cannot be written again is refused at that blob: here a
+/// node whose user is not in the string table, which the decode of the block
+/// does not look at.
+#[cfg(feature = "transform")]
+#[test]
+fn a_typed_concatenate_locates_an_element_it_cannot_reencode() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("bad-user.osm.pbf");
+    let mut pbf = write_header_only_pbf();
+    let blob_offset = pbf.len() as u64;
+    // Node 1 at (0, 0) with user string 9, in a block with one string.
+    let node = [0x08, 0x02, 0x22, 0x02, 0x28, 0x09, 0x40, 0x00, 0x48, 0x00];
+    let mut block = vec![0x0A, 0x02, 0x0A, 0x00, 0x12, 0x0C, 0x0A, 0x0A];
+    block.extend_from_slice(&node);
+    let mut blob = vec![0x0A, block.len() as u8];
+    blob.extend_from_slice(&block);
+    pbf.extend_from_slice(&crate::common::adversarial::raw_frame("OSMData", &blob));
+    std::fs::write(&input, &pbf).unwrap();
+
+    let err = pbfhogg::transform::concatenate(
+        &[input.as_path()],
+        crate::common::out(dir.path().join("out.osm.pbf")),
+        &pbfhogg::transform::ConcatenateOptions {
+            type_filter: pbfhogg::TypeFilter {
+                nodes: true,
+                ways: false,
+                relations: false,
+            },
+            allow_unindexed: true,
+            ..Default::default()
+        },
+        &crate::common::test_host(),
+    )
+    .map(drop)
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            ErrorKind::InvalidData { .. } | ErrorKind::StringtableIndexOutOfBounds { .. }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(err.source_path(), Some(input.as_path()), "{err}");
+    assert_eq!(err.blob_index(), Some(1), "{err}");
+    assert_eq!(err.byte_offset(), Some(pbfhogg::ByteOffset(blob_offset)));
+}
+
 /// A schedule builder never accepts an entry whose blob body extends
 /// past EOF, to fail later at `read_exact_at` in a pread worker: the
 /// `HeaderWalker` every builder walks with refuses the frame first,

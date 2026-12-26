@@ -306,7 +306,7 @@ fn append_capped_missing_refs(
 // pool `parallel_project_phase` runs), while the walk records the way and
 // relation blobs; each later phase dispatches through
 // `parallel_project_phase` once the walk has ended. A refusal from the
-// walk outranks every phase error. Workers pread
+// walk outranks every phase error, a defect in pbfhogg excepted. Workers pread
 // and decompress each blob and validate it through a projection on the block
 // validator instead of building a block (`read::project_ids`: the node IDs,
 // each way's ID and `refs` position, each relation's ID and member-array
@@ -981,7 +981,8 @@ pub(super) fn check_refs_inner(
     // every blob, judging what it can. Afterwards `node_ids` is complete.
     //
     // The sets are reserved from the file's size inside the stream, so a
-    // walk refusal outranks everything the phase did; observed IDs outside
+    // walk refusal outranks everything the phase did but a defect in
+    // pbfhogg; observed IDs outside
     // the reservation (above it, or negative) are inserted after each phase
     // joins. A regional extract retains global IDs; its file size is not a
     // validity ceiling.

@@ -346,6 +346,12 @@ pub struct ExtractSlot {
 /// refused, because only the caller knows the working directory that
 /// anchors it. Pass an absolute `config_path` to rebase absolute outputs.
 ///
+/// An entry can also have a `description`, a string that is not used, and an
+/// `output_format`, which must be `pbf` or `osm.pbf`. Any other key is refused:
+/// the result would not be what the config asks for. `osmium extract` ignores
+/// keys it does not know, and knows some that are refused here
+/// (`output_header`, `multipolygon`).
+///
 /// A failure names the file it is about: the config itself, or the polygon
 /// file an entry names.
 pub fn parse_extract_config(
@@ -365,10 +371,15 @@ fn parse_extract_config_text(
     let value: serde_json::Value = serde_json::from_str(data)
         .map_err(|e| Error::invalid_data_with("invalid extract config JSON", e))?;
 
-    let directory = value
-        .get("directory")
-        .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from);
+    if let Some(config) = value.as_object() {
+        refuse_unknown_keys(config, CONFIG_KEYS, || "the config".to_owned())?;
+    }
+    let directory = match value.get("directory") {
+        Some(directory) => Some(PathBuf::from(directory.as_str().ok_or_else(|| {
+            Error::invalid_data("the config's 'directory' must be a string")
+        })?)),
+        None => None,
+    };
 
     let extracts_arr = value
         .get("extracts")
@@ -411,6 +422,7 @@ fn parse_extract_config_text(
     let mut output_paths: Vec<std::path::PathBuf> = Vec::with_capacity(extracts_arr.len());
 
     for (i, entry) in extracts_arr.iter().enumerate() {
+        check_entry_keys(entry, i)?;
         let output_name = entry
             .get("output")
             .and_then(serde_json::Value::as_str)
@@ -443,6 +455,53 @@ fn parse_extract_config_text(
     }
 
     Ok(slots)
+}
+
+const CONFIG_KEYS: &[&str] = &["directory", "extracts"];
+const ENTRY_KEYS: &[&str] = &[
+    "output",
+    "bbox",
+    "polygon",
+    "polygon_file",
+    "description",
+    "output_format",
+];
+
+/// Refuse an entry that asks for something the run would not do: a key that
+/// is not known, or an output format that is not the one written.
+fn check_entry_keys(entry: &serde_json::Value, index: usize) -> Result<()> {
+    let object = entry
+        .as_object()
+        .ok_or_else(|| Error::invalid_data(format!("extract[{index}] must be an object")))?;
+    refuse_unknown_keys(object, ENTRY_KEYS, || format!("extract[{index}]"))?;
+    if object.get("description").is_some_and(|d| !d.is_string()) {
+        return Err(Error::invalid_data(format!(
+            "extract[{index}] 'description' must be a string"
+        )));
+    }
+    if let Some(format) = object.get("output_format")
+        && !matches!(format.as_str(), Some("pbf" | "osm.pbf"))
+    {
+        return Err(Error::invalid_data(format!(
+            "extract[{index}] 'output_format' is {format}; only \"pbf\" and \"osm.pbf\" can be written"
+        )));
+    }
+    Ok(())
+}
+
+fn refuse_unknown_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    known: &[&str],
+    whose: impl Fn() -> String,
+) -> Result<()> {
+    match object.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(Error::invalid_data(format!(
+            "{} has the key '{key}', which is not supported; the supported keys are: {}",
+            whose(),
+            known.join(", ")
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Place one configured output under the `-d` override, or say why it cannot
@@ -2478,6 +2537,63 @@ mod tests {
             Path::new("/new"),
         );
         assert_eq!(rel.ok(), Some(PathBuf::from("/new/a.pbf")));
+    }
+
+    /// What the config asks for and pbfhogg does not do is refused, not
+    /// left out of the result in silence.
+    #[test]
+    fn config_refuses_what_it_does_not_know() {
+        let dir = crate::path_guard::tests::scratch();
+        let entry = |extra: &str| {
+            format!(r#"{{"extracts":[{{"output":"a.osm.pbf","bbox":[0,0,1,1]{extra}}}]}}"#)
+        };
+        for (json, says) in [
+            (
+                entry(r#","output_header":{"generator":"x"}"#),
+                "extract[0] has the key 'output_header'",
+            ),
+            (
+                entry(r#","multipolygon":[]"#),
+                "extract[0] has the key 'multipolygon'",
+            ),
+            (
+                entry(r#","outptu":"b.osm.pbf""#),
+                "extract[0] has the key 'outptu'",
+            ),
+            (
+                entry(r#","description":{}"#),
+                "'description' must be a string",
+            ),
+            (entry(r#","output_format":"osm.bz2""#), "'output_format'"),
+            (entry(r#","output_format":1"#), "'output_format'"),
+            (
+                r#"{"extracts":[7]}"#.to_owned(),
+                "extract[0] must be an object",
+            ),
+            (
+                r#"{"directroy":"out","extracts":[]}"#.to_owned(),
+                "the config has the key 'directroy'",
+            ),
+            (
+                r#"{"directory":7,"extracts":[]}"#.to_owned(),
+                "'directory' must be a string",
+            ),
+        ] {
+            let path = write_temp_json(&dir, "config.json", &json);
+            crate::test_support::assert_err_kind!(
+                parse_extract_config(&path, None),
+                crate::ErrorKind::InvalidData { msg, .. } if msg.contains(says),
+                "{json}"
+            );
+        }
+        for extra in [
+            r#","description":"the island""#,
+            r#","output_format":"pbf""#,
+            r#","output_format":"osm.pbf""#,
+        ] {
+            let path = write_temp_json(&dir, "config.json", &entry(extra));
+            assert_eq!(parse_extract_config(&path, None).unwrap().len(), 1);
+        }
     }
 
     #[test]

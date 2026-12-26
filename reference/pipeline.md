@@ -186,10 +186,10 @@ completed phases use (`run_stream_unordered`), and run the way and
 relation phases over the recorded schedules once the walk has ended. No
 check sizes an ID set from a claimed maximum: the sets are reserved from
 the size the walker captured at open (`check::id_alloc_bound`), inside the
-stream, so a walk refusal outranks everything. The pair keeps its node
-phase's per-check outcome until the walk has ended cleanly; only a read
-failure that ends the pair (not a finding, while the ID check reads nodes)
-is returned at once, so a cancelled walk yields to it.
+stream, so a walk refusal outranks everything but a defect in pbfhogg. The pair keeps its node
+phase's per-check outcome until the walk has ended cleanly; only a defect, or
+a read failure that ends the pair (not a finding, while the ID check reads
+nodes), is returned at once, so a cancelled walk yields to it.
 
 Two-pass tags-filter runs pass 1 on the stream through `stream_catalog`:
 the route sees every data blob, the ones the tag index skips included,
@@ -249,6 +249,13 @@ precedence, including a partial-index refusal located at an earlier
 unindexed frame on routes that refuse partial indexdata. Worker and merge
 refusals still surface in file order. Effects are staged until both the
 walk and the ordered pass succeed.
+
+On every streamed route one thing comes before a refusal by the walk: a
+consumer's failure that is a defect in pbfhogg, an internal error or a caught
+panic (`Error::is_defect`). A refusal of the input would hide it. Only a defect
+that reached the consumer counts, and it has to be the consumer's error: the
+check pair, which keeps its node phase's failures for later, looks for one
+before it does.
 
 ### Blob Filtering (pre-decode)
 
@@ -1126,7 +1133,7 @@ Limits of the rule, both accepted with auto as the default:
 ### renumber
 
 Multi-stage parallel rewrite using rank-indexed `IdSet` bitsets (not hashmaps) for old→new ID mapping (`crates/lib/src/commands/renumber/`):
-1. **Pass 1** (`pass1.rs`) - parallel wire-format node rewriter, sized from the host, uncapped, running on the schedule walk's stream (`scan::classify::stream_discovery` with renumber's own walker, `O_DIRECT` under direct reads, opened on the producer thread): each node blob is issued with its base new ID as the walk finds it, on the dispatching ordered pool, its workers started before the first task is pulled (`run_ordered_streams_started`); that pull admits the buffered walk's header helpers. The walk runs to the end of the file whatever pass 1 does; a framing refusal outranks the node range refusal, which outranks pass 1's errors in blob order, and the node output is staged until the run publishes. The partial descriptor batch is flushed at the first way or relation, but pass 1's task source ends only with the walk, so the last node tasks can wait for the walk's tail. Every worker records seen node IDs in one shared `IdSet` pre-allocated from the file size, through atomic inserts; IDs outside the pre-allocation travel with their blob's result and are inserted after the pass.
+1. **Pass 1** (`pass1.rs`) - parallel wire-format node rewriter, sized from the host with no cap of its own, running on the schedule walk's stream (`scan::classify::stream_discovery` with renumber's own walker, `O_DIRECT` under direct reads, opened on the producer thread): each node blob is issued with its base new ID as the walk finds it, on the dispatching ordered pool, its workers started before the first task is pulled (`run_ordered_streams_started`); that pull admits the buffered walk's header helpers. The walk runs to the end of the file whatever pass 1 does; a defect in pbfhogg that pass 1 met comes first, then a framing refusal, then the node range refusal, then pass 1's other errors in blob order, and the node output is staged until the run publishes. The partial descriptor batch is flushed at the first way or relation, but pass 1's task source ends only with the walk, so the last node tasks can wait for the walk's tail. Every worker records seen node IDs in one shared `IdSet` pre-allocated from the file size, through atomic inserts; IDs outside the pre-allocation travel with their blob's result and are inserted after the pass.
 2. **Stage 2** (`stage2.rs`, `wire_rewrite.rs`) - parallel way assembly at host width on the counted ordered pool, over the way schedule the completed walk returned; records way IDs in a second shared, pre-allocated `IdSet` the same way, and remaps node refs via rank-indexed lookup. The set's storage does not grow with the worker count.
 3. **Relations** (`relations.rs`) - sequential collect of relation IDs on its own thread beside the way rewrite (step 2), admitted after it so every earlier refusal outranks the scan's, then parallel rewrite remapping member refs across all three kinds.
 
@@ -1173,7 +1180,8 @@ Both read each blob through a projection on the block validator (`crates/lib/src
   streams every blob except those claiming ways into the node prepass. The
   prepass validates those blobs, collects node IDs and retains node
   projections within its memory budget. The walk's framing and partial-index
-  refusals take precedence over errors from that pass. Later passes use the
+  refusals take precedence over errors from that pass, a defect in pbfhogg
+  excepted. Later passes use the
   walk's file handle and route the prepass blobs by decoded kinds and node ID
   ranges. With `--agreement`, a way reference pass adds referenced IDs to
   the key set. The store build joins projected or reread nodes in rank

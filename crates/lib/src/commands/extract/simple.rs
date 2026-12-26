@@ -4,6 +4,7 @@
 
 use crate::ElementKind;
 use crate::commands::clean::CleanAttrs;
+use crate::commands::input_front::InputFront;
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
 use crate::write::OutputBackend;
@@ -30,19 +31,20 @@ pub(super) fn extract_simple(
     frame_limits: Option<super::node_frames::Limits>,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
-    // Check if input is sorted - if so, classify + write in a single file pass.
-    // We need a quick header check without keeping the reader open. Use BlobReader
-    // to read just the first blob (header).
-    let is_sorted = crate::BlobReader::open_in(input, options.direct_reads, host)?
-        .leading_header()?
-        .to_headerblock()?
-        .is_sorted();
-
-    if is_sorted {
-        return extract_simple_single_pass(input, output, region, options, frame_limits, host);
+    let header = InputFront::open(input, options.direct_reads, host)?.into_header()?;
+    if header.is_sorted() {
+        return extract_simple_single_pass(
+            input,
+            &header,
+            output,
+            region,
+            options,
+            frame_limits,
+            host,
+        );
     }
 
-    extract_simple_two_pass(input, output, region, options, host)
+    extract_simple_two_pass(input, &header, output, region, options, host)
 }
 
 // Unsorted fallback: classify every kind, then one write pass in file order.
@@ -59,6 +61,7 @@ pub(super) fn extract_simple(
 #[allow(clippy::too_many_lines)]
 fn extract_simple_two_pass(
     input: &PinnedInput,
+    header: &crate::HeaderBlock,
     output: &crate::output::BoundOutput,
     region: &Region,
     options: &ExtractOptions,
@@ -69,7 +72,6 @@ fn extract_simple_two_pass(
         ref clean,
         compression,
         backend,
-        direct_reads: direct_io,
         header: ref overrides,
         ..
     } = options;
@@ -239,19 +241,12 @@ fn extract_simple_two_pass(
     host.invocation.marker("SIMPLE_UNSORTED_PASS2_START");
     let outside_way_node_ids = IdSet::new();
 
-    let mut header_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-    let header_blob = header_reader.leading_header()?;
-    let source = header_reader.source().cloned();
-    let header = header_blob
-        .to_headerblock()
-        .map_err(|e| header_blob.locate_error(source.as_ref(), e))?;
-    drop(header_reader);
-    let coords = crate::owned::WayCoords::of_input(&header);
+    let coords = crate::owned::WayCoords::of_input(header);
     let bbox = region.bbox();
     let mut writer = writer_from_header(
         output,
         compression,
-        &header,
+        header,
         &super::output_facts(set_bounds, bbox, coords),
         overrides,
         backend.unwrap_or(OutputBackend::Buffered),
@@ -345,6 +340,7 @@ fn extract_simple_two_pass(
 #[allow(clippy::too_many_lines)]
 fn extract_simple_single_pass(
     input: &PinnedInput,
+    header: &crate::HeaderBlock,
     output: &crate::output::BoundOutput,
     region: &Region,
     options: &ExtractOptions,
@@ -356,7 +352,6 @@ fn extract_simple_single_pass(
         ref clean,
         compression,
         backend,
-        direct_reads: direct_io,
         header: ref overrides,
         ..
     } = options;
@@ -408,16 +403,12 @@ fn extract_simple_single_pass(
         .collect();
 
     // Open writer.
-    let mut header_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-    let header_blob = header_reader.leading_header()?;
-    let header = header_blob.to_headerblock()?;
-    drop(header_reader);
-    let coords = crate::owned::WayCoords::of_input(&header);
+    let coords = crate::owned::WayCoords::of_input(header);
     let bbox = region.bbox();
     let mut writer = writer_from_header(
         output,
         compression,
-        &header,
+        header,
         &super::output_facts(set_bounds, bbox, coords),
         overrides,
         backend.unwrap_or(OutputBackend::Buffered),

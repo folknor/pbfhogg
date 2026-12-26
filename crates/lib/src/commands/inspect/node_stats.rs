@@ -577,13 +577,13 @@ fn measure_node_coordinates_inner(
     // header walk runs with helpers from that demand on. An indexed walk
     // delivers the node-claimed blobs, one without usable claims
     // every blob; either way the full walk's refusal of a later mixed index
-    // outranks the workers' errors.
+    // outranks the workers' errors, a defect in pbfhogg excepted.
     classify::stream_project_accumulate(
         (&pin).into(),
         filter,
         claims,
         // `None` keeps the classify pool's own host-derived sizing.
-        options.parallelism.fixed(),
+        options.parallelism.fixed_threads(),
         init,
         project,
         |WorkerState { accum, .. }| total.merge(&accum),

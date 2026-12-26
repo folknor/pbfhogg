@@ -545,14 +545,15 @@ impl Completion {
         self.lock().session
     }
 
-    /// `Reserved -> Writing`; a second session on one output is an error.
+    /// `Reserved -> Writing`. A second session on one output is a mistake in
+    /// the caller's order of calls, and leaves the first as it was.
     fn begin(&self, destination: &Path) -> Result<()> {
         let mut state = self.lock();
         if state.session == Session::Reserved {
             state.session = Session::Writing;
             Ok(())
         } else {
-            Err(Error::internal(format!(
+            Err(Error::invalid_argument(format!(
                 "output {} already has a writing session",
                 destination.display()
             )))
@@ -3300,10 +3301,11 @@ impl BoundOutput {
     /// kernel calls.
     ///
     /// # Errors
-    /// `host` runs another invocation (invalid argument); the output already
-    /// has a writing session; `backend` needs a feature that is not compiled
-    /// in; the staging file cannot be opened or the header written. The
-    /// session is failed in each of the last three.
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) if `host` runs
+    /// another invocation or the output already has a writing session, which
+    /// is left as it is, or if `backend` needs a feature that is not compiled
+    /// in; the staging file cannot be opened or the header written. The session
+    /// is failed in each of the last three.
     pub fn pbf_writer(
         &self,
         compression: crate::write::compression::Compression,
@@ -3341,8 +3343,9 @@ impl BoundOutput {
     /// `ErrorKind::Cancelled`.
     ///
     /// # Errors
-    /// The output already has a writing session, or the staging file cannot
-    /// be opened (the error names the destination).
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) if the output
+    /// already has a writing session, which is left as it is; the staging file
+    /// cannot be opened (the error names the destination).
     pub fn writer(&self) -> Result<OutputWriter> {
         self.output.writer_under(&self.invocation)
     }
@@ -3532,7 +3535,8 @@ impl BoundOutputDir {
     /// fill, and the [`DirWriter::finish`] that lets it be published.
     ///
     /// # Errors
-    /// The output already has a writing session.
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) if the output
+    /// already has a writing session, which is left as it is.
     pub fn writer(&self) -> Result<DirWriter> {
         let target = &self.dir.target;
         target.session.begin(&target.dest)?;
@@ -4266,14 +4270,16 @@ mod tests {
         let first = out.writer().unwrap();
         crate::test_support::assert_err_kind!(
             out.writer(),
-            crate::ErrorKind::Internal { msg, .. } if msg.contains("already has a writing session"),
+            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("already has a writing session"),
             "a second writer would truncate the first"
         );
         crate::test_support::assert_err_kind!(
             out.output.begin_write(),
-            crate::ErrorKind::Internal { msg, .. } if msg.contains("already has a writing session"),
+            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("already has a writing session"),
         );
-        drop(first);
+        // The refusal leaves the session it met alone.
+        first.finish().unwrap();
+        out.publish().unwrap();
     }
 
     /// No session, no publication: writing through `path` behind the

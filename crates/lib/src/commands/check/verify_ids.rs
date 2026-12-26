@@ -724,7 +724,8 @@ fn verify_ids_streaming_parallel(
 /// every claimed blob's frame offset, recorded on the walk's thread whether
 /// or not the blob is read, or from an unindexed blob's group spans at
 /// `(frame offset, group)`. A file is one or the other: the walk refuses a
-/// partial index, and that refusal outranks the pool's result.
+/// partial index, and that refusal outranks the pool's result (a defect in pbfhogg
+/// excepted).
 ///
 /// The error a damaged file reports is the first payload failure in file
 /// order, where the kind-phased scan reported the first in its node, way,

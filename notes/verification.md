@@ -227,3 +227,60 @@ Reported by: the implementer of the `geojson` entry points (2026-12-26).
 
 Kind: coverage gap.
 
+## VER-189 - The cancellation inventory counts modules, not operations
+
+Reported by: the implementer of making `commands` private and its spar partner
+(2026-12-26); read from source.
+
+`crates/lib/tests/cancel.rs` and the source-policy rule `command_modules` count
+modules. A further operation in a module that is swept already, or one put in a
+helper such as `prepared` or `relation_closure`, is noticed by nothing: the
+`cat` scenario runs `concatenate` alone, so `transform::merge` and `reindex`
+have no cancellation scenario. One idea, not done: an audit holding the
+functions the group modules re-export, hidden `degrade` included, against the
+scenarios that call them; it has to tell operations from parsers and option
+types and needs a new notion in the registry.
+
+The rule also does not prove that `sweeps!` makes a test of every name, does
+not follow a command placed outside `crates/lib/src/commands/` (the geocode
+builder is one), does not expand macros, takes `src/lib.rs` for the library's
+root, and refuses any attribute on the `sweeps!` call, which is stricter than
+needed. `geocode_builder` is taken out of the sweep list by a filter and a
+`+ 1`, and is the rule's exception; naming the scenarios outside `commands`
+separately was thought of and not done.
+
+Kind: coverage gap.
+
+## VER-190 - verify cannot judge hidden creates and modifies in a change file
+
+Reported by: the implementer of the count-overflow fix and its spar partner
+(2026-12-26).
+
+- `crates/verify/src/checks/apply_model.rs` refuses a change file with a create
+  or modify whose `visible` is not `true`, as undefined in pbfhogg. It is
+  defined: `visible="false"` is a deletion. So `brokkr run verify apply-changes`
+  cannot judge such a file, nor the pairing of filtering changes and then
+  applying them. `reference/verify.md` states the exclusion. Spellings other
+  than `true` and `false` stay out of reach, since libosmium refuses them.
+- Denmark's change file holds no hidden create or modify, so
+  `verify tags-filter --input-kind osc` passed with none of them; other datasets
+  were not looked at. A small fixed fixture inside the check, as `merge-changes`
+  has, would cover them.
+
+Kind: coverage gap.
+
+## VER-191 - Refusal paths no test drives
+
+Reported by: the implementers of making `commands` private and of the
+count-overflow fix (2026-12-26).
+
+- A sum that does not fit in `apply_changes` while the scanner waits at the
+  node-to-way barrier under `locations_on_ways`, with way work to come. By
+  reading, the refusal takes the path of every other drain failure, which
+  `fault_apply_changes.rs` tests.
+- A negative number of seconds, and the date meaning the same, in
+  `--output-header osmosis_replication_timestamp=`. The `time-filter` cutoff has
+  such a test.
+
+Kind: coverage gap.
+

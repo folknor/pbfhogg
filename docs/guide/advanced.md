@@ -117,7 +117,17 @@ Extract multiple regions in one run over the input using a JSON config file:
 pbfhogg extract input.osm.pbf --config regions.json --simple
 ```
 
-The config file defines multiple extract regions, each with a name, output path, and bounding box or polygon. Every strategy shares its passes across all regions, sorted input or not, with or without `--clean`. On sorted input `--simple` reads a kind once when its indexdata ID ranges are disjoint, otherwise twice (once to classify, once to write); on unsorted input it classifies every kind, then writes every region in one pass in file order. The complete-ways (default) and `--smart` strategies classify nodes, ways and relations once for all regions, resolve way and relation dependencies per region in shared membership tables, and then write every region in one pass over the input. Each region's output is the one its single-region extract with the same strategy writes. The shared route writes every region through a buffered writer, so `--direct-io` does not reach its outputs.
+```json
+{
+  "directory": "/data/extracts",
+  "extracts": [
+    { "output": "denmark.osm.pbf", "bbox": [8.09, 54.80, 12.69, 57.73] },
+    { "output": "hamburg.osm.pbf", "polygon_file": "hamburg.geojson" }
+  ]
+}
+```
+
+Each entry of `extracts` has an `output` path and one region: `bbox`, `polygon` (a GeoJSON object) or `polygon_file`. It can also have a `description`, a text that is not used, and an `output_format`, which must be `pbf` or `osm.pbf`. Any other key is refused, in an entry and beside `directory` and `extracts`. Every strategy shares its passes across all regions, sorted input or not, with or without `--clean`. On sorted input `--simple` reads a kind once when its indexdata ID ranges are disjoint, otherwise twice (once to classify, once to write); on unsorted input it classifies every kind, then writes every region in one pass in file order. The complete-ways (default) and `--smart` strategies classify nodes, ways and relations once for all regions, resolve way and relation dependencies per region in shared membership tables, and then write every region in one pass over the input. Each region's output is the one its single-region extract with the same strategy writes. The shared route writes every region through a buffered writer, so `--direct-io` does not reach its outputs.
 
 Use `-d` to override the output directory for all extracts:
 

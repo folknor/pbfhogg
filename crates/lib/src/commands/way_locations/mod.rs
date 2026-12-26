@@ -406,11 +406,11 @@ pub(in crate::commands) fn store_estimate_bytes(node_count: u64, saw_way: bool) 
 /// Whether the estimated store exceeds [`AUTO_STORE_BUDGET_PCT`] of a known
 /// page-cache budget. An estimate that is not available never does.
 ///
-/// Saturating `u64` arithmetic, unlike [`exact_store_exceeds`]: the estimate
-/// sums claims, which are unbounded, and an extreme one saturates to over.
+/// Widened, so that neither an extreme estimate, which sums claims, nor an
+/// extreme budget can turn the verdict.
 pub(in crate::commands) fn estimate_exceeds(store_bytes: Option<u64>, budget_bytes: u64) -> bool {
     store_bytes.is_some_and(|store| {
-        store.saturating_mul(100) > budget_bytes.saturating_mul(AUTO_STORE_BUDGET_PCT)
+        u128::from(store) * 100 > u128::from(budget_bytes) * u128::from(AUTO_STORE_BUDGET_PCT)
     })
 }
 
@@ -450,6 +450,19 @@ fn exact_store_exceeds(referenced_count: u64, anon: u128, budget: u64) -> (bool,
 /// referenced IDs and 101 million shared IDs. See
 /// `reference/performance/add-locations-to-ways.md`, "Memory terms before
 /// ALTW routing".
+///
+/// The located export uses the budget to refuse, having no other index to turn
+/// to, and there too a host at or below the allowance is not judged. That is
+/// deliberate: the refusal is there to avoid a run that pages all the time,
+/// not a wrong result, says nothing of whether a run it lets pass fits in
+/// memory, and where it is made without need costs the caller the export.
+/// Judging against all of the available memory, with or without a change to
+/// the range just above the allowance, was weighed and refused. The
+/// allowance stands for the ID sets and everything else in memory, and giving
+/// it back without pricing those would call memory page cache that is not:
+/// the sets' size follows from the chunks of the ID space the refs touch, not
+/// from the size of the store. A rule for small hosts has to charge the sets
+/// that pass 0 made and needs a measured figure for the rest.
 pub(in crate::commands) fn page_cache_budget_bytes(available: Option<u64>) -> Option<u64> {
     available
         .filter(|&bytes| bytes > AUTO_ANON_HEADROOM_BYTES)
@@ -707,8 +720,8 @@ fn insert_admitted_refs(refs: &[i64], referenced: &IdSet, shared: Option<&IdSet>
 /// the first worker, and keep that coverage for the whole pass: an ID stays
 /// on one side of it, which the repeat detection across the atomic sets and
 /// the spill owners depends on. A refusal from the walk outranks every
-/// worker error, and the sets stay private until the walk, the workers and
-/// the owners have all finished.
+/// worker error (a defect in pbfhogg excepted), and the sets stay private until
+/// the walk, the workers and the owners have all finished.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn collect_way_referenced_node_ids(
     input: &PinnedInput,

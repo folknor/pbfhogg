@@ -183,6 +183,14 @@ two short invocations favoured the base. All three had very slow first cells, in
 both arms. There is no consistent sign of a slowdown that would call for looking at
 the thread change again.
 
+The same change as it landed, `752ab565` against `6dedd05c`, `apply-diff`
+germany `--osc 4705`, bygg, 10 rounds, 2026-12-26, invocation
+`6daacfa3d09a4238ab7ceb8902941fe4`: inconclusive too. From round 6 on the drive
+slowed both arms from about 2.7 s to between 4.8 and 10.3 s. In the five clean
+rounds before that the walls lie between 2.6 and 3.0 s on both arms and the
+change is faster in 3 of 5. No sign of a slowdown beyond noise, and not worth
+another run: the command is bound by the drive here.
+
 ### Workspace prototypes
 
 These local prototypes used `7785aa1d` before the worker change, with

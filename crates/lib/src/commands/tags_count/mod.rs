@@ -362,7 +362,13 @@ fn count_tags_inner(
 
     host.invocation.marker("TAGSCOUNT_START");
 
-    let table = count_blobs(&pin, &plan, &selection, options.parallelism.fixed(), host)?;
+    let table = count_blobs(
+        &pin,
+        &plan,
+        &selection,
+        options.parallelism.fixed_threads(),
+        host,
+    )?;
 
     host.invocation.marker("TAGSCOUNT_DRAIN_START");
     let mut counts = table.into_counts(

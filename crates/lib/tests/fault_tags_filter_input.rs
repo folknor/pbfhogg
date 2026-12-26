@@ -14,10 +14,9 @@
 //! The opens, in order (see `Route::opens`):
 //!
 //! - two-pass: the indexdata probe (not under `invert` or
-//!   `distrust_metadata`), pass 1's header read, pass 1's schedule walk (the
+//!   `distrust_metadata`), the header read, and pass 1's schedule walk (the
 //!   run's only walk: the closure, way-dependency and pass-2 schedules are
-//!   cut from its catalog, and its descriptor serves every pool), and pass
-//!   2's header read.
+//!   cut from its catalog, and its descriptor serves every pool).
 //! - `-R`: the probe (under the same condition, and only for expressions
 //!   that leave some kind out, as every route's here do: no `n/`) and the
 //!   pipelined reader.
@@ -75,15 +74,15 @@ impl Route {
         if self.omit_referenced {
             return probe + 1;
         }
-        probe + 3
+        probe + 2
     }
 
     /// The transport of each open on a direct run, following the
-    /// tags-filter row of `crates/cli/src/io_reach.rs`: the probe, the header reads and the
+    /// tags-filter row of `crates/cli/src/io_reach.rs`: the probe, the header read and the
     /// `-R` stream direct, the two-pass schedule walk buffered.
     fn transports(self) -> String {
         let probe = if self.probes() { "D" } else { "" };
-        let rest = if self.omit_referenced { "D" } else { "DBD" };
+        let rest = if self.omit_referenced { "D" } else { "DB" };
         format!("{probe}{rest}")
     }
 
@@ -250,7 +249,7 @@ fn check_route(route: Route, expected_opens: u64) {
 
 #[test]
 fn two_pass_reads_only_the_pinned_input() {
-    check_route(Route::TWO_PASS, 4);
+    check_route(Route::TWO_PASS, 3);
     // No relation selected: no closure and no way-dependency phase, which
     // open nothing anyway.
     check_route(
@@ -258,7 +257,7 @@ fn two_pass_reads_only_the_pinned_input() {
             relations: false,
             ..Route::TWO_PASS
         },
-        4,
+        3,
     );
     // Forced on an input without indexdata: the probe still runs.
     check_route(
@@ -266,7 +265,7 @@ fn two_pass_reads_only_the_pinned_input() {
             unindexed: true,
             ..Route::TWO_PASS
         },
-        4,
+        3,
     );
 }
 
@@ -278,14 +277,14 @@ fn two_pass_without_the_probe_reads_only_the_pinned_input() {
             relations: false,
             ..Route::TWO_PASS
         },
-        3,
+        2,
     );
     check_route(
         Route {
             distrust: true,
             ..Route::TWO_PASS
         },
-        3,
+        2,
     );
     check_route(
         Route {
@@ -293,7 +292,7 @@ fn two_pass_without_the_probe_reads_only_the_pinned_input() {
             relations: false,
             ..Route::TWO_PASS
         },
-        3,
+        2,
     );
 }
 

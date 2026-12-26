@@ -317,7 +317,7 @@ pub(crate) fn filter_changes_to(
     // The workers run on the host's executor; a fixed parallelism caps how
     // many of them run at once there (`stream::Encoder`), not a pool of the
     // call's own. Under `Auto` they are unbounded.
-    if let Some(n) = parallelism.fixed() {
+    if let Some(n) = parallelism.fixed_threads() {
         host.invocation.counter("tagsfilter_worker_count", n);
     }
     let inputs = [input];
@@ -326,7 +326,7 @@ pub(crate) fn filter_changes_to(
         inputs: &inputs,
         is_gz,
         readers: 1,
-        lanes: parallelism.fixed().unwrap_or(usize::MAX),
+        lanes: parallelism.fixed_threads().unwrap_or(usize::MAX),
         executor: host.executor.borrowed(),
         cancel: &host.invocation,
     };

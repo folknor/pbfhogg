@@ -14,9 +14,9 @@
 //! The node phase reads the node blobs as the walk publishes them, while
 //! the walk records the rest, as the reference check alone does. Its
 //! outcome is applied to the two checks once the walk has ended cleanly; a
-//! walk refusal outranks it, except that a read failure ending the pair
-//! (one that is not a finding, while the ID check reads nodes) is returned
-//! as it was before the walk streamed, even when the walk was cancelled.
+//! walk refusal outranks it, a defect in pbfhogg excepted. A cancelled walk
+//! yields to a read failure that ends the pair (one that is not a finding,
+//! while the ID check reads nodes).
 //! Within a kind's phase, which of several failing blobs is met first is a
 //! draw of the unordered pool, as for the reference check alone; the ID
 //! check alone now reports the first in file order, so on a file with
@@ -133,28 +133,19 @@ impl IdAndReferenceOutcomes {
         references: Result<CheckOutcome<ReferenceReport>>,
     ) -> Result<Self> {
         match (ids, references) {
-            (Err(error), _) if is_defect(&error) => Err(error),
-            (_, Err(error)) if is_defect(&error) => Err(error),
+            (Err(error), _) if error.is_defect() => Err(error),
+            (_, Err(error)) if error.is_defect() => Err(error),
             (Err(error), Err(_)) => Err(error),
             (ids, references) => Ok(Self { ids, references }),
         }
     }
 }
 
-/// Whether `error` is a defect in pbfhogg rather than something wrong with the
-/// input or the system. The pair never lets another error stand in for one.
-fn is_defect(error: &crate::Error) -> bool {
-    matches!(
-        error.kind(),
-        crate::ErrorKind::Internal { .. } | crate::ErrorKind::Panicked { .. }
-    )
-}
-
 /// Keep the first failure of a check, or the first defect after it.
 fn note_failure(failed: &mut Option<crate::Error>, error: crate::Error) {
     if failed
         .as_ref()
-        .is_none_or(|first| is_defect(&error) && !is_defect(first))
+        .is_none_or(|first| error.is_defect() && !first.is_defect())
     {
         *failed = Some(error);
     }
@@ -317,10 +308,9 @@ fn pair_inner(
     // One walk, which both checks would have made identically, with the
     // shared node phase on its stream while it records the rest: a walk
     // finding stops both, a walk error is the ID check's where it is live.
-    // The node phase hands back as an error only what ends the pair (a read
-    // failure that is not a finding while the ID check reads nodes), so a
-    // cancelled walk yields to it, as the call returned it before the walk
-    // was streamed; every other node-phase outcome is applied once the walk
+    // The node phase hands back as an error only what ends the pair (a defect
+    // in pbfhogg, or a read failure that is not a finding while the ID check
+    // reads nodes), so a cancelled walk yields to it; every other node-phase outcome is applied once the walk
     // has ended cleanly. The reference sets are reserved from the walk's
     // size inside the stream, so nothing about them can fail.
     host.invocation.marker("CHECKPAIR_NODES_START");
@@ -375,6 +365,11 @@ fn pair_inner(
                     Some(ready),
                 )
             };
+            // A defect of either check ends the pair whatever the walk finds
+            // later: kept inside the result, it would be lost with it.
+            if let Some(defect) = run.take_defect() {
+                return Err(defect);
+            }
             match run.phase {
                 Err(error) if ids_reads_nodes && StoppedCheck::from_error(&error).is_none() => {
                     Err(error)
@@ -596,6 +591,15 @@ impl PhaseRun {
             phase: Ok(()),
         }
     }
+
+    /// The defect in pbfhogg this phase met, if it met one: the read's own,
+    /// else the reference check's.
+    fn take_defect(&mut self) -> Option<crate::Error> {
+        if self.phase.as_ref().is_err_and(crate::Error::is_defect) {
+            return std::mem::replace(&mut self.phase, Ok(())).err();
+        }
+        self.refs_failed.take_if(|error| error.is_defect())
+    }
 }
 
 /// Merge one blob's judgement into its phase: the ID check's at its
@@ -665,7 +669,7 @@ impl Settle<'_, '_> {
             *self.refs = RefsState::Done(Err(error));
         }
         if let Err(error) = phase {
-            if is_defect(&error) {
+            if error.is_defect() {
                 return Err(error);
             }
             match StoppedCheck::from_error(&error) {
@@ -1021,7 +1025,7 @@ fn unindexed_pass(
         refs = RefsState::Done(Err(error));
     }
     if let Err(error) = phase {
-        if is_defect(&error) {
+        if error.is_defect() {
             return Err(error);
         }
         match StoppedCheck::from_error(&error) {
@@ -1035,7 +1039,7 @@ fn unindexed_pass(
             }
             None if ids_reads => {
                 return Err(match refs {
-                    RefsState::Done(Err(defect)) if is_defect(&defect) => defect,
+                    RefsState::Done(Err(defect)) if defect.is_defect() => defect,
                     _ => error,
                 });
             }
@@ -1149,6 +1153,35 @@ mod tests {
             let text = failed.as_ref().expect("a failure").to_string();
             assert!(text.contains(kept), "{text}");
         }
+    }
+
+    /// The node phase looks for a defect before it defers its failures, in
+    /// both places it keeps them, and leaves every other failure deferred.
+    #[test]
+    fn a_defect_is_found_wherever_a_phase_keeps_it() {
+        let run = |phase: crate::error::Result<()>, refs_failed| {
+            let mut run = PhaseRun::new(ElementKind::Node, false, true);
+            run.phase = phase;
+            run.refs_failed = refs_failed;
+            let defect = run.take_defect().map(|e| e.to_string());
+            let kept = [run.phase.err(), run.refs_failed].map(|e| e.map(|e| e.to_string()));
+            (defect, kept)
+        };
+        let data = || Error::invalid_data("data");
+        let text = |t: &str| Some(t.to_owned());
+        assert_eq!(run(Ok(()), None), (None, [None, None]));
+        assert_eq!(
+            run(Err(data()), Some(data())),
+            (None, [text("data"), text("data")])
+        );
+        assert_eq!(
+            run(Err(Error::internal("read")), Some(data())),
+            (text("read"), [None, text("data")])
+        );
+        assert_eq!(
+            run(Err(data()), Some(Error::internal("judge"))),
+            (text("judge"), [text("data"), None])
+        );
     }
 
     /// A phase that ends in a defect ends the call, also where only the

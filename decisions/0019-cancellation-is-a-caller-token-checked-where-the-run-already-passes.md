@@ -40,6 +40,11 @@ returns `ErrorKind::Cancelled` (`Error::is_cancelled`).
   into its output directory - is not interrupted inside; the next
   boundary observes the token. That is the trade: an untripped token must
   cost nothing measurable, so the worst-case latency is one such phase.
+  One kind of in-memory phase has checkpoints of its own: a walk of a
+  worklist whose length only the data bounds, today that of the relations in
+  relations (`EdgeStore::walk`). It counts the entries it takes and the edges
+  it looks at, and checks once in many thousand. That is no precedent for the
+  loops that decode elements.
 - **A blocked wait learns of a trip by a waker, not a timer.** Where a run
   can park with no peer left to wake it (the apply-changes drain, the
   merge-changes credit wait), the wait registers a crate-private waker on

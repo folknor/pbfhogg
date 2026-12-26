@@ -636,6 +636,20 @@ impl Error {
         chain_has_panic(self)
     }
 
+    /// Whether this error says that pbfhogg went wrong, or a callback it was
+    /// given, rather than the input or the system: an internal error, looked
+    /// for through `io::Error` carriers, or a caught panic, wherever it is in
+    /// the chain. Where a run has several errors to choose from, none of
+    /// another sort may stand in for one of these.
+    pub(crate) fn is_defect(&self) -> bool {
+        let internal = match self.kind() {
+            ErrorKind::Internal { .. } => true,
+            ErrorKind::Io(io) => carried_error(io).is_some_and(Error::is_defect),
+            _ => false,
+        };
+        internal || self.is_panic()
+    }
+
     /// Whether this error is a cancellation: the run stopped because its
     /// [`Invocation`](crate::host::Invocation) token was tripped, not because
     /// something failed. Looks through `io::Error` carriers (the writers'
@@ -889,7 +903,9 @@ pub enum ErrorKind {
     },
     /// A panic on a thread the run owns (a worker, a writer thread, a
     /// decode task), caught at its join or `catch_unwind` and returned as
-    /// this run's failure. Never a refusal of the input: it is a defect.
+    /// this run's failure. Never a refusal of the input: it is a defect, in
+    /// pbfhogg or in a callback it was given. Not every panic is caught: one
+    /// can also go on in the thread that made the call.
     /// See [`Error::is_panic`] for finding one under wrapping.
     Panicked {
         /// Which thread or task panicked (`"writer thread"`,
@@ -1816,6 +1832,33 @@ mod tests {
         assert!(!invalid_data("x").is_panic());
         assert!(!Error::from(io::Error::other("plain")).is_panic());
         assert!(!Error::external(io::Error::other("plain")).is_panic());
+    }
+
+    /// A defect is one of two kinds, behind carriers and context too. An
+    /// internal error that is only the cause of another is not.
+    #[test]
+    fn a_defect_is_an_internal_error_or_a_panic() {
+        let carried = |e: Error| {
+            let e = Error::from(io::Error::other(io::Error::from(e)));
+            assert!(matches!(e.kind(), ErrorKind::Io(_)));
+            e
+        };
+        for defect in [
+            || Error::internal("broken"),
+            || panic_error("worker", Box::new("boom")),
+        ] {
+            assert!(defect().is_defect());
+            assert!(defect().context("pass 1").is_defect());
+            assert!(carried(defect()).is_defect());
+        }
+        for other in [
+            invalid_data("x"),
+            Error::from(io::Error::other("disk")),
+            carried(invalid_data("x")),
+            Error::invalid_data_with("x", Error::internal("cause")),
+        ] {
+            assert!(!other.is_defect(), "{other:?}");
+        }
     }
 
     fn invalid_data(msg: &'static str) -> Error {

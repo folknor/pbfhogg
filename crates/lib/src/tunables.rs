@@ -57,6 +57,15 @@
 // reports no parallelism. Each call-site family has its own triple.
 // ---------------------------------------------------------------------------
 
+/// The most threads any one worker pool is sized to, whatever the caller or
+/// its `host::Resources` asks for. Pools reserve handles, channel slots and
+/// windows from the count before they start a thread, so an absurd one
+/// (`usize::MAX`) would panic on the reservation, and a merely huge one would
+/// start threads until the system refuses. Set above what any machine we
+/// know of can use. It bounds the counts only: every worker needs memory, and
+/// this many can still need more than there is.
+pub(crate) const MAX_WORKER_THREADS: usize = 1024;
+
 /// Cores left out of the default decode-worker count at the pipelined and
 /// hand-rolled decode pools (`sized_workers` reserve argument).
 pub(crate) const DECODE_WORKERS_RESERVED: usize = 2;

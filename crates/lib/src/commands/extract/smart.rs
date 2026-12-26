@@ -2,6 +2,7 @@
 
 use crate::block_builder::{BlockBuilder, MemberData};
 use crate::commands::clean::CleanAttrs;
+use crate::commands::input_front::InputFront;
 use crate::read::block::{ClassificationRelation, SelectionBlock};
 use crate::read::input::PinnedInput;
 use crate::write::OutputBackend;
@@ -29,6 +30,8 @@ use super::{ExtractOptions, ExtractStats, Region};
 
 /// Output of pass 1 ID collection, shared between complete-ways and smart strategies.
 pub(super) struct Pass1Result {
+    /// The input's header, from which the writer's is made.
+    pub(super) header: crate::HeaderBlock,
     pub(super) bbox_node_ids: IdSet,
     pub(super) matched_way_ids: IdSet,
     /// The node refs of matched ways that are not in `bbox_node_ids`. The
@@ -229,9 +232,7 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
     // The leading header is decoded and parsed before the walk, so a
     // malformed one is refused ahead of any classify work; the walk below
     // only frames it. Its sort flag picks nothing: see the doc above.
-    let mut blob_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-    blob_reader.leading_header()?.to_headerblock()?;
-    drop(blob_reader);
+    let header = InputFront::open(input, direct_io, host)?.into_header()?;
     let filter = spatial_blob_filter(&BboxInt::from_bbox(region.bbox()));
 
     // Phase 1: nodes (bbox check) -> bbox_node_ids
@@ -537,6 +538,7 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         .map(|slot| slot.span(&way_extents, &relation_extents))
         .collect::<Result<Vec<_>>>()?;
     Ok(Pass1Result {
+        header,
         bbox_node_ids,
         matched_way_ids,
         outside_way_node_ids,
@@ -700,16 +702,12 @@ pub(super) fn extract_smart(
     host.invocation.marker("SMART_PASS3_START");
     host.invocation.marker("SMART_PASS3_SETUP_START");
 
-    let mut header_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-    let header_blob = header_reader.leading_header()?;
-    let header = header_blob.to_headerblock()?;
-    drop(header_reader);
-    let coords = crate::owned::WayCoords::of_input(&header);
+    let coords = crate::owned::WayCoords::of_input(&result.header);
     let bbox = region.bbox();
     let mut writer = writer_from_header(
         output,
         compression,
-        &header,
+        &result.header,
         &super::output_facts(set_bounds, bbox, coords),
         overrides,
         backend.unwrap_or(OutputBackend::Buffered),

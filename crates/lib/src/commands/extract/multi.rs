@@ -12,6 +12,7 @@ use crate::{Element, ElementKind};
 use super::super::Result;
 use super::super::clean::{clean_metadata, clean_partial_metadata};
 use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::input_front::InputFront;
 use crate::commands::pbf_output::{
     ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
     flush_local,
@@ -64,7 +65,7 @@ pub(super) fn try_extract_multi_single_pass(
         header: ref overrides,
         ..
     } = options;
-    let header = probe_header(input, direct_io, host)?;
+    let header = InputFront::open(input, direct_io, host)?.into_header()?;
     // A sorted header takes the kind-by-kind route below: fused where the
     // planner admits, raw copies, each kind written after its classify. On
     // any other header the single extract classifies every kind and then
@@ -1092,22 +1093,6 @@ fn unsorted_write(
 // ---------------------------------------------------------------------------
 // Pieces shared with the dependency engine (multi_dep.rs)
 // ---------------------------------------------------------------------------
-
-/// The multi-region run's leading `OsmHeader`, read as a single extract
-/// reads it (`leading_header`): an empty input, a leading data blob or an
-/// unreadable first blob is refused here, as each single extract would
-/// refuse it. Every input takes the shared run, sorted or not.
-pub(super) fn probe_header(
-    input: &PinnedInput,
-    direct_io: bool,
-    host: &crate::host::Entered<'_>,
-) -> Result<crate::HeaderBlock> {
-    let mut reader = crate::BlobReader::open_in(input, direct_io, host)?;
-    let blob = reader.leading_header()?;
-    let source = reader.source().cloned();
-    blob.to_headerblock()
-        .map_err(|e| blob.locate_error(source.as_ref(), e))
-}
 
 /// The smallest box holding every region's blob-selection box, for the
 /// blob-level spatial skip.

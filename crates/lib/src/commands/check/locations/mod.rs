@@ -1057,7 +1057,8 @@ fn record_partition_costs(
 /// The pass runs on the walk's stream rather than after a completed walk:
 /// on a cold Germany file (bygg, `95688da8`) the walk alone took 1.29 s of a
 /// 5.06 s run, ahead of a 0.85 s pass. The walk's framing and partial-index
-/// refusals still outrank the pass's errors, and nothing here leaves the
+/// refusals still outrank the pass's errors, a defect in pbfhogg
+/// excepted, and nothing here leaves the
 /// pass before both have succeeded.
 fn prepass(
     input: &PinnedInput,

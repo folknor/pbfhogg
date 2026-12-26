@@ -1375,7 +1375,8 @@ fn degrade_decode_path(
     } else {
         // The node phase runs on the header walk's stream. Everything it does
         // is provisional, the output's opening included: a refusal from the
-        // full walk outranks its errors, and its frames reach only the staged
+        // full walk outranks its errors (a defect in pbfhogg excepted), and
+        // its frames reach only the staged
         // output, which a failed run discards.
         host.invocation.marker("DEGRADE_NODES_START");
         let ((file, bound, mut opened, streamed), rest) = crate::scan::classify::stream_node_phase(

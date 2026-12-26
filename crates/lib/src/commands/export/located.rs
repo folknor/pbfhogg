@@ -170,8 +170,10 @@ impl LocateAndExportWaysStats {
 /// If the host knows of more than 3 GiB of available memory, the table may take only
 /// a part of what goes beyond, or the call fails before it is made. This is judged
 /// first by an estimate that counts every node in the indexdata, so a file with mostly
-/// nodes that are in no way can be refused without need. If the host knows of less
-/// memory, or of none, nothing is judged.
+/// nodes that are in no way can be refused without need. If the host knows of 3 GiB
+/// or less, or of no figure, nothing is judged: the call then runs whatever the size
+/// of the table, and can be very slow if that is more than the memory holds. So with
+/// a little more than 3 GiB a table can be refused that is tried with a little less.
 ///
 /// The call removes `scratch` and all that is in it when it ends, or reports in the
 /// diagnostics that it could not. So a file that `output` writes to, or stages, must

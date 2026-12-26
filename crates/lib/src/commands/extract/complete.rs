@@ -53,16 +53,12 @@ pub(super) fn extract_complete_ways(
     host.invocation.marker("COMPLETE_PASS2_START");
     host.invocation.marker("COMPLETE_PASS2_SETUP_START");
 
-    let mut header_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-    let header_blob = header_reader.leading_header()?;
-    let header = header_blob.to_headerblock()?;
-    drop(header_reader);
-    let coords = crate::owned::WayCoords::of_input(&header);
+    let coords = crate::owned::WayCoords::of_input(&result.header);
     let bbox = region.bbox();
     let mut writer = writer_from_header(
         output,
         compression,
-        &header,
+        &result.header,
         &super::output_facts(set_bounds, bbox, coords),
         overrides,
         backend.unwrap_or(OutputBackend::Buffered),

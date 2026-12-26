@@ -2061,6 +2061,7 @@ pub(crate) fn sized_workers(
     r.parallelism()
         .map(|n| n.get().saturating_sub(reserve).max(min))
         .unwrap_or(fallback)
+        .min(crate::tunables::MAX_WORKER_THREADS)
 }
 
 /// How many worker threads a command may run its worker pools with.
@@ -2075,6 +2076,9 @@ pub(crate) fn sized_workers(
 /// [`Host::executor`] at every setting, `Fixed(n)` caps how many of those jobs
 /// run at once (and, for the first two, their reader threads at `n`); `Auto`
 /// leaves the jobs to the executor's width.
+///
+/// pbfhogg makes no pool of more than 1024 threads, whatever `n` is, and runs no
+/// more of those jobs at once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Parallelism {
     /// The command sizes its own pools from the host.
@@ -2104,9 +2108,20 @@ impl Parallelism {
         }
     }
 
-    /// The cap, or `auto()` - the command's own sizing - when none was asked for.
+    /// [`Self::fixed`] as a number of threads to start: at most
+    /// [`MAX_WORKER_THREADS`](crate::tunables::MAX_WORKER_THREADS). What sizes
+    /// a pool takes this one.
+    pub(crate) fn fixed_threads(self) -> Option<usize> {
+        self.fixed()
+            .map(|n| n.min(crate::tunables::MAX_WORKER_THREADS))
+    }
+
+    /// The cap, or `auto()` - the command's own sizing - when none was asked
+    /// for; under the same ceiling either way.
     pub(crate) fn resolve(self, auto: impl FnOnce() -> usize) -> usize {
-        self.fixed().unwrap_or_else(auto)
+        self.fixed()
+            .unwrap_or_else(auto)
+            .min(crate::tunables::MAX_WORKER_THREADS)
     }
 }
 #[derive(Clone)]
@@ -2202,6 +2217,24 @@ mod tests {
         let invocation = Invocation::new();
         invocation.on_check(|_, _| {});
         invocation.on_check(|_, _| {});
+    }
+
+    /// Every way a thread count comes in has the same ceiling, and
+    /// [`Parallelism::fixed`] still says what was asked for.
+    #[test]
+    fn no_thread_count_passes_the_ceiling() {
+        let max = crate::tunables::MAX_WORKER_THREADS;
+        let absurd = Parallelism::from_jobs(usize::MAX);
+        assert_eq!(absurd.fixed(), Some(usize::MAX));
+        assert_eq!(absurd.fixed_threads(), Some(max));
+        assert_eq!(absurd.resolve(|| 1), max);
+        assert_eq!(Parallelism::Auto.resolve(|| usize::MAX), max);
+        assert_eq!(Parallelism::from_jobs(3).resolve(|| 1), 3);
+        let host = Fixed {
+            parallelism: NonZeroUsize::new(usize::MAX),
+            memory_available: None,
+        };
+        assert_eq!(sized_workers(&host, 2, 1, 4), max);
     }
 
     #[cfg(target_os = "linux")]

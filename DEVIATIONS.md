@@ -739,6 +739,25 @@ coordinate outside the domain keeps one domain check for every coordinate
 pbfhogg reads. None of this changes a polygon osmium supports, as
 a closed, non-crossing single geometry.
 
+## extract: multi-extract config keys
+
+**osmium behavior:** `osmium extract --config` looks up the keys it knows and
+ignores all others. An entry can have an `output_header` with header fields for
+that output, an `output_format`, a region as `multipolygon`, and a
+`description`, which `--verbose` prints.
+
+**pbfhogg behavior:** A key that is not known is refused, in the config and in
+its entries, and so is a `directory` that is not a string. `description` is
+accepted, a string that is not used, and so is an `output_format` of `pbf` or
+`osm.pbf`. `output_header` and `multipolygon` are refused. A GeoJSON
+object can have members that pbfhogg does not know. Of a key given twice, the last one counts.
+
+**Impact:** A config with a misspelled key, or one for osmium that uses what
+pbfhogg does not have, fails before any output is made.
+
+**Rationale:** Ignored, such a key means outputs that are not what the config
+asks for, without a word about it.
+
 ## extract: multi-extract config path roots
 
 **osmium behavior:** A relative top-level `directory` is resolved from the

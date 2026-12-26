@@ -397,7 +397,7 @@ pub(crate) fn filter_by_tags_to<'a>(
         )?;
     }
 
-    if let Some(n) = options.parallelism.fixed() {
+    if let Some(n) = options.parallelism.fixed_threads() {
         host.invocation.counter("tagsfilter_worker_count", n);
     }
     if options.references != References::Omit {
@@ -549,7 +549,7 @@ fn tags_filter_single_pass(
     host.invocation.marker("TAGSFILTER_SCAN_START");
     let reader = ElementReader::open_in(input, options.direct_reads, host)?;
     // `Auto` keeps the reader's own sizing of its decode pool.
-    let reader = match options.parallelism.fixed() {
+    let reader = match options.parallelism.fixed_threads() {
         Some(threads) => reader.decode_threads(threads),
         None => reader,
     };
@@ -764,7 +764,7 @@ fn tags_filter_two_pass(
         ..
     } = options;
     let remove_tags = options.references == References::IncludeWithoutTags;
-    let jobs = parallelism.fixed();
+    let jobs = parallelism.fixed_threads();
     let mut stats = FilterByTagsStats::default();
 
     // --- Pass 1: Collect match results and way dependencies ---
@@ -805,13 +805,12 @@ fn tags_filter_two_pass(
     // 4.6 s per walk on bygg), so each later walk cost a full cold read.
     // Pass 1 reads the blobs the walk selects as it publishes them, so the
     // walk overlaps the reads; the walk's file serves every pool after it.
+    // The header is read, and refused if it cannot be, before pass 1. (The
+    // output header, and its warning about undeclared enrichment, is built
+    // from it before pass 2.)
+    let header =
+        crate::commands::input_front::InputFront::open(input, direct_io, host)?.into_header()?;
     let (mut noted_unindexed, input_file, catalog, reservation) = {
-        // Refuse a file without a readable header before pass 1. (The output
-        // header, and its warning about undeclared enrichment, is built
-        // before pass 2.)
-        let mut header_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-        header_reader.set_parse_indexdata(true);
-        let header_blob = header_reader.leading_header()?;
         // Default mode selects by ID: a matched ID includes every record of
         // it, and only the matching records' references are collected. On a
         // history file the versions of one object routinely disagree about
@@ -819,7 +818,7 @@ fn tags_filter_two_pass(
         // direct matches with dangling references. `-R` decides per record
         // and is exact on history; osmium documents the same restriction
         // but does not enforce it.
-        if header_blob.to_headerblock()?.has_historical_information() {
+        if header.has_historical_information() {
             return Err(crate::Error::invalid_data(
                 "tags-filter without omit-referenced selects objects by ID, and the input \
                  PBF declares HistoricalInformation: the versions of one object can disagree \
@@ -827,14 +826,14 @@ fn tags_filter_two_pass(
                  snapshot first (time-filter) and filter that.",
             ));
         }
-        drop(header_reader);
 
         // Pass 1 on the header walk's stream: the walk keeps every data
         // blob in the catalog and publishes the ones the tag index does not
         // rule out, which the pool reads as they come; header-only, so it
         // pulls no body of a blob the tag index skips into the page cache.
         // The walk refuses a partially indexed file (see `filter_by_tags_to`),
-        // and its refusals outrank every pass-1 error. The way-ref set is
+        // and its refusals outrank every pass-1 error but a defect in
+        // pbfhogg. The way-ref set is
         // reserved from the file's size (`way_ref_reservation`) inside the
         // stream, before the first worker, since no node claim is complete
         // until the walk ends.
@@ -1023,10 +1022,6 @@ fn tags_filter_two_pass(
     // and peak memory is already modest, so neither shape was taken.
     host.invocation.marker("TAGSFILTER_PASS2_START");
 
-    let mut header_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-    let header_blob = header_reader.leading_header()?;
-    let header = header_blob.to_headerblock()?;
-    drop(header_reader);
     let coords = crate::owned::WayCoords::of_input(&header);
     let mut writer = writer_from_header(
         output,
@@ -1354,31 +1349,9 @@ fn collect_relation_member_closure(
     if worklist.is_empty() {
         return Ok(());
     }
-    host.invocation.check()?;
-    let edges = edges.sorted();
-    host.invocation.check()?;
-    // Pops and examined edges both count toward the next cancellation
-    // check: one pop can scan a long child list of known relations.
-    let mut steps: u32 = 0;
-    let mut step = || -> Result<()> {
-        steps += 1;
-        if steps >= crate::tunables::RELATION_CLOSURE_CHECK_EVERY {
-            steps = 0;
-            host.invocation.check()?;
-        }
-        Ok(())
-    };
-    while let Some(id) = worklist.pop() {
-        step()?;
-        included_relation_ids.insert(id);
-        for child in edges.children(id) {
-            step()?;
-            if !direct_relation_ids.get(child) && reached.insert_if_new(child) {
-                worklist.push(child);
-            }
-        }
-    }
-    drop(edges);
+    edges.walk(worklist, &host.invocation, |id| {
+        !direct_relation_ids.get(id) && reached.insert_if_new(id)
+    })?;
 
     relation_phase(
         shared_file,
@@ -1389,7 +1362,9 @@ fn collect_relation_member_closure(
         jobs,
         |refs| merge_members(&refs),
         host,
-    )
+    )?;
+    included_relation_ids.merge(reached);
+    Ok(())
 }
 
 /// One OsmData blob from pass 1's header walk: its schedule entry (with the

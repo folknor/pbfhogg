@@ -628,7 +628,7 @@ fn renumber_external_to<'a>(
     node_id_set.pre_allocate(reservation);
 
     // Both rewrite stages take the decode-worker width from the host,
-    // uncapped. Fixed at 4 and 6 workers they ran exactly that many threads
+    // with no cap of their own. Fixed at 4 and 6 workers they ran exactly that many threads
     // busy, thread-starved rather than bound by per-element work
     // (reference/performance/renumber.md, "Host-sized rewrite stages"). Pass
     // 1 was then capped at 12 on the belief, from Germany, that it waited on
@@ -653,9 +653,10 @@ fn renumber_external_to<'a>(
     // 1, with its base new ID, as it finds it; the way and relation
     // schedules come back once it ends. Pass 1's width cannot follow the
     // node blob count, unknown until then: a worker with no blob idles.
-    // Precedence is the completed walk's: a framing refusal anywhere in the
-    // file first, then the node range refusal, then pass 1's own errors in
-    // blob order, then the count check. Pass 1's output is staged until the
+    // Precedence: a defect in pbfhogg that pass 1 met first, then the
+    // completed walk's: a framing refusal anywhere in the file, then the node
+    // range refusal, then pass 1's own errors in blob order, then the count
+    // check. Pass 1's output is staged until the
     // run publishes, so blocks written before a later refusal are dropped
     // with it.
     host.invocation.marker("RENUMBER_EXT_PASS1_START");
@@ -694,8 +695,13 @@ fn renumber_external_to<'a>(
         node_total: pass1_total_nodes,
         node_range,
     } = found;
-    node_range?;
-    let mut pass1 = pass1?;
+    let mut pass1 = match pass1 {
+        Err(error) if error.is_defect() => return Err(error),
+        pass1 => {
+            node_range?;
+            pass1?
+        }
+    };
     if pass1.written != pass1_total_nodes {
         return Err(Error::internal(format!(
             "pass1 node count mismatch: schedule reported {pass1_total_nodes}, \

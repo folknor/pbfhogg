@@ -1264,7 +1264,7 @@ fn close_relations(
     pulled: &mut ElementIds,
     host: &crate::host::Entered<'_>,
 ) -> Result<Option<Observed>> {
-    let mut seeds: Vec<i64> = Vec::new();
+    let mut worklist: Vec<i64> = Vec::new();
     let mut edges = EdgeStore::default();
     let mut store_failed: Option<Error> = None;
     collect_relation_members(
@@ -1277,7 +1277,11 @@ fn close_relations(
         |position, refs, seen| {
             insert_all(&mut pulled.node_ids, refs.nodes);
             insert_all(&mut pulled.way_ids, refs.ways);
-            seeds.extend(refs.relations);
+            for id in refs.relations {
+                if !ids.relation_ids.get(id) && pulled.relation_ids.insert_if_new(id) {
+                    worklist.push(id);
+                }
+            }
             if store_failed.is_none()
                 && let Err(e) = edges.extend(&refs.edges)
             {
@@ -1297,17 +1301,10 @@ fn close_relations(
     host.invocation.counter("getid_relation_edges", edges.len());
     host.invocation
         .counter("getid_relation_edge_bytes", edges.mapped_bytes());
-    let edges = edges.sorted();
-    let mut added = false;
-    let mut worklist = seeds;
-    while let Some(id) = worklist.pop() {
-        if ids.relation_ids.get(id) || !pulled.relation_ids.insert_if_new(id) {
-            continue;
-        }
-        added = true;
-        worklist.extend(edges.children(id));
-    }
-    drop(edges);
+    let added = !worklist.is_empty();
+    edges.walk(worklist, &host.invocation, |id| {
+        !ids.relation_ids.get(id) && pulled.relation_ids.insert_if_new(id)
+    })?;
 
     // Two relation reads, never a frontier traversal that rereads only the
     // blobs each nesting level reaches: the relation reads take under

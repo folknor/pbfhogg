@@ -141,49 +141,6 @@ established.
   refusals and stage errors say "force" or "even when forced"
   (`commands/altw/external/mod.rs`), which are command line terms.
 
-## CMD-129 - Some extract routes report a bad header without the file name
-
-Reported by: the scout and the implementer of the `subset` extract entry points
-(2026-12-25); read from source, not reproduced.
-
-In `commands/extract/`, `complete.rs`, `smart.rs` and two places in
-`simple.rs` call `to_headerblock()?` with no `locate_error`, where
-`multi::probe_header` and the unsorted simple route add the location.
-`Blob::to_headerblock` passes none to the decoder, so a leading header that
-does not decode inside a sound frame should give a library caller, and the
-command line, an error that does not name the file.
-
-Unverified, the same shape in cat: `write_type_passthrough`
-(`commands/cat/mod.rs`) locates decoding and size errors of a blob without
-indexdata, but not those of `process_block` and `flush_local`, so an error in
-metadata or coordinates there may name neither file nor blob.
-
-## CMD-131 - A huge worker count panics or starts that many threads
-
-Reported by: the spar on the `subset` filter entry points (2026-12-25); read
-from source, not run.
-
-`ElementReader::decode_threads(n)` only raises 0 to 1, and `par_map_reduce`
-(`read/reader.rs`) then does `Vec::with_capacity(worker_count)`, so
-`usize::MAX` panics with a capacity overflow and a count such as 100,000 tries
-to start that many threads. No upper limit exists. By reading only, the same
-reservation may be reachable in the geocode builder (`pass1_5.rs`,
-`decode_threads`) and the parallel gzip writer (`write/parallel_gzip.rs`).
-The same reservation was removed from `JoinedPool::build`.
-
-## CMD-132 - The extract config ignores keys it does not know
-
-Reported by: the scouts of the extract entry points (2026-12-25); read from
-source, not run.
-
-`parse_extract_config` (`commands/extract/mod.rs`) looks up `output`, `bbox`,
-`polygon`, `polygon_file` and `directory`, and nothing refuses other keys.
-`osmium extract` takes a per-extract `output_header` object, so a config moved
-over from osmium that sets one, or one with a mistyped key, would run and
-silently write other headers than asked for. Neither DEVIATIONS.md nor the
-parity pages record the gap. `extract_many` likewise applies one set of options
-to every region. Open: refuse unknown keys, or support `output_header`.
-
 ## CMD-133 - A polygon ring of a few decimicrodegrees has no orientation
 
 Reported by: the spar on the extract entry points (2026-12-25); read from
@@ -243,25 +200,6 @@ from source.
   `node_stats`, so that stored runs stay comparable.
 - In the paired check, `CHECKPAIR_SCAN_END` is written on more of the paths on
   which the ID check fails than before, but still not on all.
-
-## CMD-137 - getid's relation closure may not look for cancellation
-
-Reported by: the scouts of the `subset` filter entry points (2026-12-25);
-unverified, no latency measured.
-
-`close_relations` in `commands/getid/mod.rs` sorts the edges and walks the
-closure without a cancellation checkpoint in the walk, where the walk of
-tags-filter looks every so many steps.
-
-## CMD-138 - A second writing session on one output is reported as Internal
-
-Reported by: the scouts of the `subset` filter entry points (2026-12-25);
-unverified, not run.
-
-`output.rs` gives `Internal` when a `BoundOutput` that already had a writing
-session gets a second one. It is a mistake of the caller in the order of
-calls, which `InvalidArgument` is documented for. Which kind is meant is not
-established.
 
 ## CMD-140 - time-filter takes one timestamp, osmium up to two
 
@@ -332,8 +270,40 @@ points (2026-12-25); read from source.
   `reference/performance/tags-filter.md`. Comments in `scan/classify.rs` and
   `way_locations/mod.rs` name `tags_filter::collect_way_node_dependencies`,
   which is in `tags_filter::pbf`.
-- The comment above `sweeps!` in `crates/lib/tests/cancel.rs` counts three
-  tests per module; the macro makes four.
+- The module comment of `crates/lib/tests/common/pinned_cell.rs` has a
+  stranded half sentence, "The command's", before the paragraph about caller
+  pins.
+- `docs/cli/commands.md`, "Output header" and "time-filter", says the output's
+  replication timestamp is the earlier of the input's and the cutoff. For an
+  input without one, the output has none, and no sequence number. The library
+  docs say it right.
+- `docs/cli/commands.md`, "time-filter", says no indexdata is read and in the
+  same sentence that a partially indexed file is refused, which takes a look at
+  whether it is there.
+- ADR-0012: "a type that several groups share is at the crate root" does not hold
+  for `host::Host`, `geo::Bbox`, `InputSource` and `RunScratch`; "one shape"
+  leaves out `check_ids_and_references` with its two options structs; "its type
+  then has no `Default` of its own" cannot hold for a `bool` or an `Option`.
+- `reference/testing.md`, "Test binaries", calls `cancel` the inventory of every
+  command. It counts modules, and source policy holds the list.
+- The header of `crates/lib/src/commands/mod.rs` says every declaration names
+  the features that use the module. `input_front` has none, since all groups do.
+- Fixtures of `crates/source-policy/src/rules/test_imports.rs` and
+  `lifecycle.rs` spell paths that never existed or are gone, such as
+  `pbfhogg::cat::run`. They test the reading of tokens, so nothing is wrong
+  with them.
+- `reference/pipeline.md` says `into_blocks_pipelined` returns an iterator
+  where it returns a `Result` around one (`AGENTS.md`, "Architecture", words it
+  the same way, and leaves out `PbfWriter::to_path_parallel`). The same file
+  says every fallible library function returns `pbfhogg::Result`, which
+  `QueryError` and `CompressionError` do not. Its "Compression Summary" and
+  "Author's Production Pipeline" were not read again as a whole and may hold
+  other stale mechanics.
+- `reference/datasets.md`, `reference/verify.md`,
+  `reference/performance/read-pipeline.md`, a comment in
+  `geocode_index/reader.rs` and a devkit fixture
+  (`crates/devkit/fixtures/brokkr-host/data-paths.toml`) still name the
+  maintainer's other projects, which were taken out of `reference/pipeline.md`.
 - `reference/osmium-parity.md` and `docs/cli/osmium-parity.md`, under "Flags
   pbfhogg doesn't have", say there is no history file support, though
   time-filter reads history, and no per-command verbosity, though `getid -v`
@@ -435,21 +405,6 @@ partner (2026-12-26). Questions, not established defects.
   input is opened but after the checks all commands share. A parser of the
   argument, as for `--show`, would give clap's message instead.
 
-## CMD-150 - A defect in pbfhogg may not arrive as the documented error
-
-Reported by: the implementer of the `inspect` entry points and its spar partner
-(2026-12-26); read from source, not tried. Both need a defect in pbfhogg to
-happen at all.
-
-- `stream_discovery` (`scan/classify.rs`) lets a refusal by the header walk
-  outrank whatever the workers found, on every streamed route. A partial index
-  late in a file therefore hides an internal error a worker met earlier, and a
-  check then says "stopped" where there was also a defect.
-- A panicking decode worker gives `ErrorKind::Panicked` in the pipeline `digest`
-  uses, while the pool `count_tags` uses appears to let the panic through to
-  the caller. The shared error list of `pbfhogg::inspect` names `Panicked` as a
-  kind an operation can return, not that every panic becomes one.
-
 ## CMD-151 - An empty blob claiming ways can fail check --ids on an ordered file
 
 Reported by: the implementer of the `inspect` checks (2026-12-26). Documented
@@ -503,19 +458,6 @@ versions differ in place after cutting to 7 decimals, and otherwise give a way a
 location that may be from another time or from a deleted version. The export's
 docs say so; those of `add_locations_to_ways` were not seen to. Open: whether
 both should refuse files with history. One answer should cover both.
-
-## CMD-155 - The sparse-table memory check switches off at 3 GiB or less
-
-Reported by: the implementer of the `geojson` entry points (2026-12-26); read
-from source. A known oddity, its reason given at the code.
-
-`page_cache_budget_bytes` (`commands/way_locations/mod.rs`) gives no budget
-when the host reports no more than the 3 GiB a sparse run reserves for itself,
-so the sparse table of the located export is not judged at all, while one byte
-above that it is judged as strictly as it can be. For a library caller who
-supplies the memory figure through the `Host` this is surprising. The
-`add-locations-to-ways` section of `docs/cli/commands.md` states the rule for
-`auto`.
 
 ## CMD-156 - Unverified risks of the export operations
 
@@ -588,3 +530,215 @@ as the delete alone, and applying it to a base at v10 no longer fails.
 DEVIATIONS.md, "Change stream: version precedence is enforced", records the
 limit. Open: whether simplify should carry the claim, which is a change to a
 command's output with osmium parity in play.
+
+## CMD-161 - Public items of the library that belong to no documented job
+
+Reported by: the implementer of making `commands` private and the
+documentation pass, with their spar partner (2026-12-26). Read from the source
+by hand and with a script over the text, not from rustdoc's output. Open
+questions about the public surface, meant to be worked as one item.
+
+- Public, neither hidden nor documented as part of a job, and made for the
+  start or end of our own binaries' runs: `read::emit_read_counters`,
+  `write::emit_writer_counters`, `write::report_writer_degradations`,
+  `Host::report_io_degradations`, `scratch::find_stale`,
+  `find_stale_in_index`, `report_stale` and `is_within` (used only inside the
+  library), `osc::output_is_gzip`, `Overwrite::from_flag`,
+  `Parallelism::from_jobs`. `docs/guide/advanced.md` describes `find_stale`
+  and `report_stale`. Which of them a library user is meant to call, and
+  whether the rest should be hidden (ADR-0012), is not decided.
+- The module `read` has no module docs, those of `write` speak of private
+  types and an ADR to someone looking for how to write a PBF, and
+  `Diagnostics::summary_writer` has no docs.
+- A reader type has up to three paths (`pbfhogg::Blob`, `pbfhogg::blob::Blob`,
+  `pbfhogg::read::blob::Blob`, and so for `block`, `dense`, `elements` and
+  `reader`); `writer` and `block_builder` have two. The types the operation
+  groups share have one documented path. Not decided.
+- `write::uring_writer` is a public module without a public type.
+  `write::direct_writer::DirectWriter` has a public constructor; whether it is
+  an API of its own is open. `FileWriter` and `FileReader` are named by public
+  signatures and have to stay.
+- `has_indexdata`, `has_indexdata_in` and `has_tagdata` are hidden, need no
+  feature, and the changelog used to recommend them. Whether they become
+  documented API is open (pbfhogg#158 covers only their parameters).
+- A library user has no single documented call for the header of a file and
+  its size, which the hidden `inspect_header` gives from one open. Idea.
+- In the hook build (`pbfhogg_test_hooks`), `Reader::admin_pip_calls` and
+  `reset_admin_pip_calls` are visible in the docs, where other test-only
+  methods are hidden.
+- Not checked: the surface against rustdoc's own output.
+
+## CMD-162 - Claimed numbers are added into counted ones in two library results
+
+Reported by: the implementer of the count-overflow fix, with its spar partner
+(2026-12-26); read from source, not reproduced. A defect a library caller and
+a command line user can see, on input with false indexdata.
+
+- `ApplyChangesStats::base_nodes`, `base_ways` and `base_relations` hold the
+  elements a worker counted and the claims of blobs copied undecoded as one
+  number. The rustdoc says so, but other operations keep claimed numbers in
+  fields of their own (`nodes_copied_claimed` and the like). A one-node blob
+  claiming 20 million nodes makes these fields and the command line's
+  "elements written" wrong by that much, without a word. The items of both
+  routes carry `observed_first`, set where a worker verified the claim; the
+  drain does not look at it for the counts. A fix changes the public struct,
+  the summary and what reads it.
+- `DiffStats::common` is the same: with `suppress_common`, and in
+  `diff_stats`, pairs of equal blobs are counted by their claim. The docs of
+  `diff_stats` say so, the field does not. Inside one unit of work the two are
+  apart (`DiffState::common_claimed`), and `DiffState::finish` adds them up, so
+  a field of its own needs them apart in `DiffStats::add` too.
+
+The removed BUG-005 recorded an agreement to leave the mixing; that was before
+the ruling that claimed numbers are never added to counted ones.
+
+## CMD-163 - diff says "Files are identical" when it compared only part
+
+Reported by: the spar partner of the count-overflow fix (2026-12-26); read from
+source. A defect in user-visible output.
+
+`DiffStats::write_summary` prints "Files are identical (N common elements)"
+whenever no difference was found. With `diff --type way` the nodes may differ
+all the same, and without a filter metadata and way locations are still not
+compared. "No differences among the compared elements" would be true. The
+verifier (`crates/verify/src/diff_summary.rs`, `checks/diff.rs`) with its
+fixture test, `cli_diff.rs` and `cli_merge_join_trust.rs` read the old text.
+
+## CMD-164 - The digest docs promise an equivalence with diff that does not hold
+
+Reported by: the spar partner of the count-overflow fix (2026-12-26); read from
+source. A defect in user documentation.
+
+`docs/cli/commands.md`, "digest", says two files get the same `content` digest
+exactly when `diff --suppress-common` reports them identical, and the same for
+`content-locations`. That holds only where the comparison succeeds and the
+indexdata is true: `diff -c` skips equal blobs by their claims, and refuses
+claims that do not fit in 64 bits.
+
+## CMD-165 - README statements that are false
+
+Reported by: a newcomer's review of the 0.8.0 documents (2026-12-26); each
+point checked against the sources.
+
+- The planet table names `extract --complete` (no such flag),
+  `multi-extract ... -c` (no such command; the flag is now `--config`) and
+  `tags-filter -i` (now `--invert-match`). These are old measurements under
+  old spellings. `docs/cli/commands.md` also still lists `multi-extract` among
+  the commands.
+- "Every command, bounded memory, no compromises" stands against the README's
+  own goal for 1.0 further down.
+- "All write commands accept `--compression`": `merge-changes`, `export`,
+  `build-geocode-index` and `diff --format osc` have none.
+- "Pass `--force` for the slower fallback": `renumber` has no `--force`, and
+  for `build-geocode-index` it also grants overwrite, where
+  `--allow-unindexed` is the flag meant.
+- `--simplify` is said to refuse an out-of-order list of diffs. It refuses only
+  where an object's version goes backwards.
+- `inspect --indexed` is described as checking whether a PBF has indexdata. It
+  looks at the first data blob, so a partially indexed file passes.
+- `digest` with `--form content` stands beside a description that covers header
+  and elements. That form leaves the header out.
+
+## CMD-166 - Guide and library pages that say false or unbacked things
+
+Reported by: a newcomer's review of the 0.8.0 documents and its scout
+(2026-12-26). Checked against the sources unless said.
+
+- `README.md`, `LIBRARY.md` ("BlobHeader extensions" too),
+  `docs/guide/index.md`, `docs/guide/advanced.md` and `crates/cli/README.md`
+  say every blob gets type, ID range, bounding box and tag keys. Only node
+  blobs get a box, empty and mixed blobs get no index, and oversized tag data
+  is dropped.
+- `docs/index.md` and `docs/guide/index.md` advertise "25+ CLI commands" (there
+  are far fewer), the second lists `merge`, which is no command, and says all
+  commands are cross-validated against osmium, which `degrade`, `digest` and
+  the geocode commands are not.
+- `docs/index.md` gives Denmark timings with no commit or host.
+- `docs/guide/advanced.md`: every memlock shortfall gives exit 3 (kernels before
+  5.12 and a second writer can give 2; `configuration.md` has it right);
+  `sparse` works on any PBF (an unindexed input needs `--force`); every region
+  of an extract config has a name (none is read); the default of `tags-filter`
+  gives complete output (references the input lacks stay missing); the
+  `build-geocode-index` example on a download needs `--allow-unindexed`.
+  `PageCachePolicy::Keep` "leaves the page cache alone" is worded more broadly
+  than the paragraph further down, which says scratch is still evicted.
+- `docs/guide/advanced.md` names `Frames` and `map_frames_ordered`, which a
+  consumer cannot reach, and writes `Parallelism::Fixed(1)`, which takes a
+  `NonZeroUsize`.
+- Unverified: "O_DIRECT requires a real filesystem (not tmpfs)", in
+  `advanced.md`, `install.md`, `configuration.md`, `writing.md` and
+  `docs/cli/commands.md`. No reason is given and it was not tried.
+- `LIBRARY.md` and `docs/guide/writing.md` state "compatible with all tools",
+  "better ratio" and convergence to a serialization floor as general truths,
+  and `for_each_pipelined` as the fastest ordered read, without a measurement
+  that supports them for any input.
+- `docs/guide/index.md` extracts from and updates `denmark.osm.pbf` without
+  saying it must be indexed; a plain download is refused.
+- `crates/cli/README.md` has performance figures that differ from the main
+  README's, with no commit or host.
+
+## CMD-167 - Library docs that leave out what a caller trips over
+
+Reported by: a newcomer's review of the 0.8.0 documents (2026-12-26); checked
+against the sources.
+
+- The example on `subset::extract` uses `Smart`, and the one on `extract_many`
+  the default complete ways, both without `allow_unindexed`, so both are
+  refused on an ordinary download. The module's example sets it.
+- `inspect.rs`: the table row for reference checks suggests ways and relations,
+  and relations are off by default. "Calling an operation" leaves out the
+  `ElementId` of `find_element` and the two options structs of
+  `check_ids_and_references`.
+- `changes.rs`, "keep only the changes with certain tags": every delete is kept.
+- `geojson.rs`: the table does not say that `locate_and_export_ways` needs a
+  sorted, indexed input.
+- The examples of the crate root read `tests/test.osm.pbf`, which an
+  application using the library does not have.
+
+## CMD-168 - Refusals of a sum that does not fit say little
+
+Reported by: the implementer of the count-overflow fix, with its spar partner
+(2026-12-26); read from source.
+
+- `apply_changes`, `remove_by_id` and `diff` name neither the file nor the
+  place of the blob, where `sort` and `merge` name both. `check --index` finds
+  the false claims.
+- `JoinStats::merge` (`commands/way_locations/mod.rs`) adds missing locations
+  and blob counts through the same checked additions as claimed counts, and
+  would say "indexdata count claims too large" for them. They cannot overflow
+  in practice.
+- `diff` checks the whole count of a unit after handing its text over, so a
+  caller's writer can hold the text of a unit whose counts are then refused.
+  The docs of `diff` allow for text before a failure.
+
+## CMD-169 - Diagnostics of a time given as text
+
+Reported by: the implementer of making `commands` private (2026-12-26); read
+from source.
+
+- `--output-header osmosis_replication_timestamp=2026-13-01T00:00:00Z` is
+  refused as "expected UNIX seconds or ...", without saying the month is wrong,
+  where `time-filter` says so. Both use one parser; `header_overrides.rs` drops
+  its message.
+- A number of seconds beyond 64 bits is refused by `time-filter` as neither
+  spelling, though it is one: `parse_seconds_or_rfc3339`
+  (`crates/lib/src/timestamp.rs`) drops the integer parser's error.
+
+## CMD-170 - Small risks found in passing, none reproduced
+
+Reported by: the scout and spar partner of the count-overflow fix (2026-12-26).
+
+- Unverified: `percentiles_u32` (`apply_changes/stats.rs`) indexes by
+  `len * 95 / 100` and `len * 99 / 100`, and the inspect report by
+  `(n - 1) * 99 / 100`. On a 32-bit target these multiplications overflow past
+  some tens of millions of entries.
+- Unverified, test builds only: `PbfWriter::drop` has a `debug_assert!` under
+  `cfg(test)` that the writer was flushed. `apply_changes`, `sort` and `merge`
+  return a refusal raised while they write without flushing or giving up the
+  writer (`finish_passthrough` does give it up), so a unit test of the library
+  should panic instead of getting the error.
+- Unverified: a directory output is judged by all its rules before the staged
+  tree is synced, not again before the rename, since that walks the tree. A
+  symlink that appears at the destination during the sync is moved aside as the
+  previous output; a mount point there may fail the rename. ADR-0017 records
+  the gap.

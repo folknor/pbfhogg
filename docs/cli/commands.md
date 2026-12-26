@@ -303,7 +303,8 @@ never silently means something new:
 
 `-j, --jobs <N>` has one rule on every command that has it: `0` (the default) sizes the worker
 pools automatically, `1` runs one worker (the command's sequential path where
-it has one), `N` caps the worker pools at `N` threads. The worker count does
+it has one), `N` caps the worker pools at `N` threads, and none gets more than
+1024. The worker count does
 not include a command's own reader, scanner or drain threads, which run beside
 the workers at any `-j`. "Automatically" is each command's own sizing (a reserve of cores for
 its scanner, drain or writer threads, a minimum, a fallback when the host
@@ -1925,6 +1926,8 @@ See
 [indexdata-trust.md](https://github.com/folknor/pbfhogg/blob/main/reference/indexdata-trust.md).
 
 Supports multi-extract via `--config` with a JSON config file specifying multiple regions.
+The [multi-extract guide](../guide/advanced.md#multi-extract) shows its form. A key it does not
+know is refused.
 Every strategy takes one shared route, sorted input or not, announced by a
 `[multi-extract] single-pass` line. On sorted input `--simple` (cleaned or
 not) selects and writes every region in one read of a kind with disjoint ID

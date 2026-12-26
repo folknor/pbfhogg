@@ -149,17 +149,18 @@ impl<R: Read + Send> ElementReader<R> {
         self
     }
 
-    /// Sets the number of threads in the decode pool used by
+    /// Sets the number of decode threads used by
     /// [`for_each_pipelined`](Self::for_each_pipelined),
-    /// [`for_each_block_pipelined`](Self::for_each_block_pipelined), and
-    /// [`into_blocks_pipelined`](Self::into_blocks_pipelined).
+    /// [`for_each_block_pipelined`](Self::for_each_block_pipelined),
+    /// [`into_blocks_pipelined`](Self::into_blocks_pipelined) and
+    /// [`par_map_reduce`](Self::par_map_reduce).
     ///
     /// When not set, the count comes from the reader's host resources (the
     /// machine probe without a host), reserving threads for the I/O reader
-    /// and the consumer. The minimum is clamped to 1. The pool is dedicated
-    /// to the read, not the host's `Executor`.
+    /// and the consumer. A count below 1 or above 1024 is clamped to it. The
+    /// threads are dedicated to the read, not the host's `Executor`.
     pub fn decode_threads(mut self, n: usize) -> Self {
-        self.decode_threads = Some(n.max(1));
+        self.decode_threads = Some(n.clamp(1, crate::tunables::MAX_WORKER_THREADS));
         self
     }
 
@@ -1745,6 +1746,41 @@ mod tests {
             .for_each_pipelined(|_| pipelined_count += 1)
             .unwrap();
         assert_eq!(pipelined_count, 2);
+    }
+
+    /// A thread count no machine has is a request for as many as there may
+    /// be.
+    #[test]
+    fn decode_threads_is_clamped_at_both_ends() {
+        let max = crate::tunables::MAX_WORKER_THREADS;
+        for (asked, set) in [(0, 1), (3, 3), (max, max), (usize::MAX, max)] {
+            let reader = ElementReader::for_tests(Cursor::new(build_pbf(1))).unwrap();
+            assert_eq!(reader.decode_threads(asked).decode_threads, Some(set));
+        }
+    }
+
+    /// Such a count gets as far as starting a thread, which is refused here so
+    /// that the test needs none: it panicked on the room for the handles.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn par_map_reduce_survives_an_absurd_thread_count() {
+        let invocation = crate::host::Invocation::new();
+        invocation
+            .faults()
+            .scoped_spawn_refuse_at
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let refused = ElementReader::for_tests(Cursor::new(build_pbf(2)))
+            .unwrap()
+            .invocation(invocation)
+            .decode_threads(usize::MAX)
+            .par_map_reduce(|_| 1_u64, || 0, |a, b| a + b)
+            .unwrap_err();
+        assert!(
+            refused
+                .report()
+                .contains(crate::test_hooks::INJECTED_SCOPED_SPAWN_REFUSAL),
+            "{refused:?}"
+        );
     }
 
     // The `par_map_reduce` frame pump admits blobs against `ByteBudget` before

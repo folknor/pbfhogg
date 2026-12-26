@@ -1207,8 +1207,9 @@ fn write_type_passthrough(
                         &tf,
                         &clean,
                         &mut refs_buf,
-                    )?;
-                    flush_local(&mut bb, &mut output_blocks)?;
+                    )
+                    .map_err(locate)?;
+                    flush_local(&mut bb, &mut output_blocks).map_err(locate)?;
                     if declared.way_enrichment()
                         && output_blocks
                             .iter()

@@ -1,19 +1,20 @@
 //! The two-read relation-membership closure for default (reference-including)
-//! `tags-filter`. Getid uses the same closure algorithm with a separate
-//! scoped ID/member scan. The scan here keeps the full validation contract.
+//! `tags-filter`. Getid uses the same [`EdgeStore`] and the same walk of it
+//! with a separate scoped ID/member scan. The scan here keeps the full
+//! validation contract.
 //!
 //! A closure over relations in relations takes at most two reads of the
 //! relation blobs, whatever the nesting depth, as osmium's
 //! `find_relations_in_relations` and `find_nodes_and_ways_in_relations`:
 //! the first ([`relation_phase`] with `seed_edges`) collects the members of
 //! a frozen starting set and every relation-to-relation edge of the other
-//! relations into an [`EdgeStore`]; the caller walks the closure in memory
-//! with an explicit worklist; the second ([`relation_phase`] without
-//! `seed_edges`) runs only when the walk reached a relation outside the
-//! starting set, and collects those relations' node and way members. Each
-//! command keeps its own walk, because what "reached" means for its output
-//! differs (getid keeps requested IDs out of its pulled set; tags-filter
-//! keeps direct matches and reached relations apart for provenance).
+//! relations into an [`EdgeStore`]; [`EdgeStore::walk`] follows them in
+//! memory with an explicit worklist; the second ([`relation_phase`] without
+//! `seed_edges`) runs only when a relation outside the starting set was
+//! reached, and collects those relations' node and way members. What
+//! "reached" means for its output is each command's own (getid keeps
+//! requested IDs out of its pulled set; tags-filter keeps direct matches and
+//! reached relations apart for provenance): the walk asks it of every ID.
 
 use crate::MemberId;
 use crate::error::Error;
@@ -230,8 +231,52 @@ impl EdgeStore {
         Ok(())
     }
 
+    /// Follow the edges from the relations in `worklist`, each of which
+    /// `reach` has already accepted, and release the store. `reach` is asked
+    /// of every child met and marks it: true for one not reached before, which
+    /// is then followed in turn, so a cycle ends and nothing is followed
+    /// twice.
+    ///
+    /// The one place of a closure where neither a blob is read nor a pool
+    /// runs, so it looks for a cancellation itself: around the sort, and every
+    /// [`RELATION_CLOSURE_CHECK_EVERY`](crate::tunables::RELATION_CLOSURE_CHECK_EVERY)
+    /// steps. IDs taken off the list and edges examined both count, since one
+    /// relation can have a long list of children that are all known.
+    pub(crate) fn walk(
+        self,
+        mut worklist: Vec<i64>,
+        invocation: &crate::host::Invocation,
+        mut reach: impl FnMut(i64) -> bool,
+    ) -> Result<()> {
+        if worklist.is_empty() {
+            return Ok(());
+        }
+        invocation.check()?;
+        let edges = self.sorted();
+        invocation.check()?;
+        let mut steps: u32 = 0;
+        let mut step = || -> Result<()> {
+            steps += 1;
+            if steps >= crate::tunables::RELATION_CLOSURE_CHECK_EVERY {
+                steps = 0;
+                invocation.check()?;
+            }
+            Ok(())
+        };
+        while let Some(id) = worklist.pop() {
+            step()?;
+            for child in edges.children(id) {
+                step()?;
+                if reach(child) {
+                    worklist.push(child);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The store sorted by parent, ready for [`Self::children`].
-    pub(crate) fn sorted(mut self) -> Self {
+    fn sorted(mut self) -> Self {
         if let Some(map) = self.map.as_mut() {
             map.as_chunks_mut::<16>().0[..self.len].sort_unstable();
         }
@@ -239,7 +284,7 @@ impl EdgeStore {
     }
 
     /// The children of `parent`, from a [`Self::sorted`] store.
-    pub(crate) fn children(&self, parent: i64) -> impl Iterator<Item = i64> + '_ {
+    fn children(&self, parent: i64) -> impl Iterator<Item = i64> + '_ {
         let key = parent.to_be_bytes();
         let records = self.records();
         let from = records.partition_point(|r| r[..8] < key[..]);
@@ -291,6 +336,60 @@ mod tests {
         }
         assert_eq!(store.children(7).count(), 0);
         assert_eq!(EdgeStore::default().sorted().children(1).count(), 0);
+    }
+
+    /// The walk follows every edge once, through a cycle, a self-loop and a
+    /// descendant met twice, and does not follow what `reach` refuses.
+    #[test]
+    fn a_walk_reaches_each_relation_once() {
+        let mut store = EdgeStore::default();
+        store
+            .extend(&[
+                (1, -2),
+                (-2, 1),
+                (-2, 3),
+                (3, 3),
+                (3, 4),
+                (1, 4),
+                (4, 9),
+                (9, 5),
+            ])
+            .unwrap();
+        let mut asked = Vec::new();
+        let mut reached = std::collections::BTreeSet::from([1]);
+        let invocation = crate::host::Invocation::new();
+        store
+            .walk(vec![1], &invocation, |id| {
+                asked.push(id);
+                id != 9 && reached.insert(id)
+            })
+            .unwrap();
+        assert_eq!(reached.into_iter().collect::<Vec<_>>(), [-2, 1, 3, 4]);
+        asked.sort_unstable();
+        assert_eq!(asked, [-2, 1, 3, 3, 4, 4, 9]);
+    }
+
+    /// A walk sees a cancellation within its step bound, along a chain and
+    /// through one relation's long list of known children alike.
+    #[test]
+    fn a_walk_stops_soon_after_a_cancellation() {
+        let every = crate::tunables::RELATION_CLOSURE_CHECK_EVERY;
+        let long = i64::from(every) * 4;
+        let chain: Vec<(i64, i64)> = (0..long).map(|id| (id, id + 1)).collect();
+        let star: Vec<(i64, i64)> = (1..=long).map(|id| (0, id)).collect();
+        for (edges, follow) in [(chain, true), (star, false)] {
+            let mut store = EdgeStore::default();
+            store.extend(&edges).unwrap();
+            let invocation = crate::host::Invocation::new();
+            let mut asked = 0_u32;
+            let stopped = store.walk(vec![0], &invocation, |_| {
+                asked += 1;
+                invocation.cancel();
+                follow
+            });
+            assert!(stopped.unwrap_err().is_cancelled());
+            assert!(asked <= every, "{asked} steps after the cancellation");
+        }
     }
 
     /// Negative parents and children, the extremes and magnitude twins

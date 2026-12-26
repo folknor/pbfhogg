@@ -1112,12 +1112,16 @@ exception, not a tier - should not survive across many PRs.
   runs a callback with each checkpoint's 1-based ordinal and may block;
   `Invocation::checks_passed` counts them. Library tests trip the token from
   the callback (`crates/lib/tests/cancel.rs`): its registry gives every
-  public library command module at least one fixture scenario and names
-  the modes it leaves out, is checked against the module declarations,
-  and each module gets its own sweep tests (tripped before the start,
-  sampled ordinals capped at 64 per scenario, census, refused thread
-  spawns), so no test's time is the whole registry's. The spawn sweep
-  arms `FaultPlan::scoped_spawn_refuse_at`, consulted by `threads::Scope`
+  command module in `crates/lib/src/commands/` at least one fixture scenario
+  and names the modes it leaves out, and each module gets its own sweep
+  tests, as does the geocode builder, which is outside the registry. The
+  source-policy rule `command_modules`
+  (`crates/source-policy/src/rules/command_modules.rs`) requires every
+  module declared in `crates/lib/src/commands/mod.rs` to be swept or to be
+  in its list of helpers, and keeps `commands` private to the crate. The
+  sweeps (tripped before the start, sampled ordinals capped at 64 per
+  scenario, census, refused thread spawns) are per module, so no test's
+  time is the whole registry's. The spawn sweep arms `FaultPlan::scoped_spawn_refuse_at`, consulted by `threads::Scope`
   before every scoped spawn, at sampled ordinals of the scenario's counting
   run, and requires each reached refusal to come back as a typed I/O error
   carrying the injected message, with no unwind, nothing published, no

@@ -2405,7 +2405,8 @@ Filter a history PBF to a snapshot at a given timestamp.
 pbfhogg time-filter [OPTIONS] --output <OUTPUT> <FILE> <TIMESTAMP>
 ```
 
-The timestamp can be UNIX seconds or RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+The timestamp can be UNIX seconds (a signed 64-bit number) or RFC3339 UTC
+(`YYYY-MM-DDTHH:MM:SSZ`).
 
 Element timestamps are judged in whole seconds, rounded down, so a version
 is eligible when its timestamp falls within or before the cutoff second (a

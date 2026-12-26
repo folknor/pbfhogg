@@ -113,7 +113,9 @@ which `reference/indexdata-trust.md` states for add-locations-to-ways.
 The same question elsewhere, read from source. `sort`, `merge` and others let a
 claimed count stop at the maximum, where add-locations-to-ways and `inspect`
 refuse. Both are documented; whether one
-rule should hold for all is open.
+rule should hold for all is open. Counted numbers of elements and bytes are
+added without a check in the decode of `inspect`; overflowing them would take
+2^64 elements.
 
 ## CMD-125 - Filtering a change file by tags can drop a deletion
 
@@ -285,6 +287,8 @@ from source.
   `CHECKREFS_*`, `CHECKPAIR_*`, `checkloc_partitions` and
   `checkloc_blob_decodes`; and the module names `verify_ids`, `refs`, `index`
   and `locations`, `tests/tags_count.rs` and several test names.
+- Likewise the markers `NODESTATS_START` and `NODESTATS_END` and the module
+  `node_stats`, so that stored runs stay comparable.
 - In the paired check, `CHECKPAIR_SCAN_END` is written on more of the paths on
   which the ID check fails than before, but still not on all.
 
@@ -426,9 +430,9 @@ points (2026-12-25); read from source.
   (`way_locations/mod.rs`) links `add_locations_to_ways`, which that module
   does not import and which a build with `geojson` alone does not compile. The
   private docs of that build were not rendered.
-- The comment on `CoordStats::total_bits_weighted`
-  (`commands/inspect/node_stats.rs`) speaks of a weighted average. Every block
-  counts the same, partial ones included.
+- "Direct sparse ALTW sink" in `reference/performance/export.md` says the
+  staged output publishes the GeoJSON only if join and export succeed. That is
+  the command's doing now, not the library's. It is a dated record.
 - The table of claims in `reference/indexdata-trust.md` lists `tags-count` and
   `inspect tags` as if they were two operations.
 
@@ -480,6 +484,17 @@ partner (2026-12-26). Questions, not established defects.
   `commands/check/index.rs` asks whether indexdata is there, the walk whether
   it can be read). Both are documented. Whether they should use the same words
   is not settled.
+- `find_element` does not check a decoded blob against the kind it claims,
+  where most operations refuse as `IndexdataMismatch`. Kept so that a suspect
+  file can be looked at; a file with false claims can then answer with no sign
+  of it. Documented.
+- When one blob has a kind that contradicts its claim and a coordinate that
+  does not fit, the kind is reported. Which of several damaged blobs
+  `measure_node_coordinates` reports is not fixed, since the workers race. The
+  docs promise neither.
+- An unknown key of `inspect --get` is refused in `run_inspect`, before the
+  input is opened but after the checks all commands share. A parser of the
+  argument, as for `--show`, would give clap's message instead.
 
 ## CMD-150 - A defect in pbfhogg may not arrive as the documented error
 
@@ -506,3 +521,131 @@ indexdata claims. An empty blob claiming ways before a node blob makes
 `check --ids` fail a file in which no element is out of order, and
 `distrust_blob_indexes` avoids it. By `reference/indexdata-trust.md` only a
 hand-made file has such a blob; that was not checked.
+
+## CMD-152 - Two export hints send the user the wrong way
+
+Reported by: the implementer of the `geojson` entry points (2026-12-26); read
+from source, not run.
+
+- `export` of a file without way locations hints only "use --type node to
+  export nodes only" (`export_error` in `crates/cli/src/lib.rs`), also to
+  someone who asked for `--type way`. The other way out, `--type way
+  --resolve-way-locations -o FILE` on a sorted input with indexdata, is not
+  named.
+- Harmful: when `export --resolve-way-locations` misses nodes, the hint is to
+  pass `--ignore-missing-nodes` (`crates/cli/src/exit_code.rs`). For a file
+  that already has locations on its ways and has lost its untagged nodes, that
+  replaces good locations by (0, 0). The right advice there is to leave out
+  `--resolve-way-locations`. `docs/cli/commands.md` warns of it, the hint does
+  not.
+
+## CMD-153 - export says too little when it fails late or on metadata
+
+Reported by: the implementer of the `geojson` entry points (2026-12-26); read
+from source, not run.
+
+- If the output of `export` is in place but its directory could not be synced
+  (`OutputError::Unsynced`), `run_export` returns before printing the summary,
+  and so without the number of missing locations that the published file holds
+  as (0, 0). With `--resolve-way-locations` this is older; plain `export`
+  printed its summary before publication until `f17442fe`.
+- In `export --metadata`, an error about a user name that cannot be resolved
+  does not name the element, where one about a time does (`write_properties`
+  in `commands/export/properties.rs`).
+
+## CMD-154 - Location lookup on a file with history can give a way the wrong place
+
+Reported by: the implementer of the `geojson` entry points and its spar
+partner (2026-12-26); read from source, not run. An open question.
+
+Neither `locate_and_export_ways` (`export --resolve-way-locations`) nor
+`add_locations_to_ways` matches the versions of a node by time. They fail if two
+versions differ in place after cutting to 7 decimals, and otherwise give a way a
+location that may be from another time or from a deleted version. The export's
+docs say so; those of `add_locations_to_ways` were not seen to. Open: whether
+both should refuse files with history. One answer should cover both.
+
+## CMD-155 - The sparse-table memory check switches off at 3 GiB or less
+
+Reported by: the implementer of the `geojson` entry points (2026-12-26); read
+from source. A known oddity, its reason given at the code.
+
+`page_cache_budget_bytes` (`commands/way_locations/mod.rs`) gives no budget
+when the host reports no more than the 3 GiB a sparse run reserves for itself,
+so the sparse table of the located export is not judged at all, while one byte
+above that it is judged as strictly as it can be. For a library caller who
+supplies the memory figure through the `Host` this is surprising. The
+`add-locations-to-ways` section of `docs/cli/commands.md` states the rule for
+`auto`.
+
+## CMD-156 - Unverified risks of the export operations
+
+Reported by: the spar partner of the `geojson` entry points (2026-12-26).
+None was run or measured.
+
+- A run on a FIFO whose writer has stalled may not end after a failed write,
+  since a blocked read is not interrupted. The FIFO test covers success only.
+- Memory for one very large way: the cap on a worker's text does not cover the
+  positions, those kept before the first hit of the box, the cache of escaped
+  strings or the PBF form of the way.
+- An `io::Error` from the caller's writer that carries a `pbfhogg::Error` comes
+  back as that error's own kind (the conversion from `io::Error` in
+  `error.rs`), so it can look like a fault of the input. No caller that does
+  this is known.
+
+## CMD-157 - inspect --show rounds coordinates that every other output cuts
+
+Reported by: the implementer of the `inspect` entry points (2026-12-26).
+Observed, not changed.
+
+`inspect --show` prints coordinates with `{:.7}` of the degree value
+(`commands/inspect/find_element.rs`), which rounds, while other outputs cut to
+7 decimals. A file with the usual granularity of 100 and no offsets shows no
+difference.
+
+## CMD-158 - The inspect report and its docs use words that do not fit
+
+Reported by: the implementers of the `inspect` entry points and their spar
+partner (2026-12-26); read from source.
+
+- The text report calls every blob of nodes `DenseNodes`, also one with plain
+  nodes, and calls the size of whole frames `compressed`, also for
+  uncompressed ones. In JSON the key `compressed_bytes` means frame bytes in
+  one place and body bytes in another.
+- The report says "blocks" and "segments" where the library says "blobs" and
+  "runs".
+- `inspect --indexed --json` prints an object without `schema_version`, though
+  the CLI reference speaks of the schema of `inspect --json`.
+- A library caller who sets the hidden `direct_reads` of
+  `summarize_blob_indexes` gets the diagnostic `inspect.direct_io_ignored`,
+  which speaks of a fallback to a decode that the library operation does not
+  have. The text would have to come from the command line.
+- The docs of `parallelism` in `CountTagsOptions`, and perhaps in other
+  options, say the result does not depend on it. Which error is returned can,
+  when several blobs are damaged.
+- A file whose first data blob has no indexdata and a later one has is refused
+  by the probe with `partial: false`. The docs of
+  `ErrorKind::MissingIndexdata` say what that means; the public docs of the
+  `inspect` operations do not.
+
+## CMD-159 - inspect --extended can be slow on a block of many empty strings
+
+Reported by: the implementer of the `inspect` report (2026-12-26); read from
+source, not run. Older than that change.
+
+`UserNames::names` (`commands/inspect/types.rs`) finds a user's string index in
+the list of empty strings of a block by a linear search, once for each element.
+A block with very many empty strings would make the run slow; only a hand-made
+file is known to have one. The list is sorted, so a binary search would do.
+
+## CMD-160 - Simplifying changes before applying them can lose a version check
+
+Reported by: the spar on the `changes` entry points (2026-12-25).
+
+`apply-changes` refuses a change set whose highest claimed version of an object
+is below the base element's, deletes included. `merge-changes --simplify` emits
+final records only, so `modify v9` followed by an unversioned delete comes out
+as the delete alone, and applying it to a base at v10 no longer fails.
+DEVIATIONS.md, "Change stream: version precedence is enforced", records the
+limit. Open: whether simplify should carry the claim, which is a change to a
+command's output with osmium parity in play.

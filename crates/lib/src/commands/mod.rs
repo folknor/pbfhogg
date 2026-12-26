@@ -3,13 +3,17 @@
 //! Every declaration names the features (groups of commands) that use the
 //! module, never `commands`, which is only their sum.
 //!
+//! All of it is private to the crate. Each group has a public module
+//! (`crate::changes`) that re-exports its operations, documented, and what
+//! the command line alone needs of them, hidden.
+//!
 //! Output files are written only through `crate::output`, unless the caller hands
 //! over a writer, and scratch only through `crate::scratch`; the crate root denies
 //! the methods clippy.toml lists.
 
-// The commands. `crates/lib/tests/cancel.rs` reads the declarations up to
-// "Used by one group" as the inventory of commands. Each group has a public
-// module (`crate::changes`), and its commands are private to the crate.
+// The commands. The source-policy rule `command_modules` holds that each module
+// declared in this file is swept by `crates/lib/tests/cancel.rs`, or is in the
+// rule's own list of helpers.
 #[cfg(feature = "transform")]
 pub(crate) mod altw;
 #[cfg(feature = "changes")]
@@ -106,9 +110,6 @@ pub(crate) mod split;
 pub(crate) mod tag_select;
 #[cfg(any(feature = "transform", feature = "geojson"))]
 pub(crate) mod way_locations;
-
-pub use crate::read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
-pub use crate::timestamp::{TimestampError, parse_rfc3339_utc};
 
 // Alias for crate::Result kept for short `super::Result` imports inside command
 // implementations.

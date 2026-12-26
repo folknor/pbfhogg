@@ -314,20 +314,20 @@ mod tests {
                 &["pbfhogg::inspect::count_tags"],
             ),
             (
-                "use pbfhogg::{\n    writer::PbfWriter,\n    commands::parse_rfc3339_utc,\n};",
-                &["pbfhogg::commands::parse_rfc3339_utc"],
+                "use pbfhogg::{\n    writer::PbfWriter,\n    subset::parse_cutoff,\n};",
+                &["pbfhogg::subset::parse_cutoff"],
             ),
             (
-                "use {\n    std::path::Path,\n    pbfhogg::commands::parse_rfc3339_utc,\n};",
-                &["pbfhogg::commands::parse_rfc3339_utc"],
+                "use {\n    std::path::Path,\n    pbfhogg::subset::parse_cutoff,\n};",
+                &["pbfhogg::subset::parse_cutoff"],
             ),
             (
                 "use { pbfhogg::{ writer::PbfWriter, cat::run } };",
                 &["pbfhogg::cat::run"],
             ),
             (
-                "use pbfhogg /* note */ :: commands::parse;",
-                &["pbfhogg::commands::parse"],
+                "use pbfhogg /* note */ :: subset::parse_ids;",
+                &["pbfhogg::subset::parse_ids"],
             ),
             ("use r#pbfhogg::r#cat::run;", &["pbfhogg::cat::run"]),
             (

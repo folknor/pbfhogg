@@ -4,7 +4,7 @@
 //! repack command runs via the compiled `pbfhogg` binary through
 //! `CliInvoker`; output is verified by reading the resulting PBF with the
 //! stable-allowlist reader helpers. No imports from
-//! `pbfhogg::commands::repack` or any other internal module - a rewrite of
+//! `pbfhogg::transform` - a rewrite of
 //! `crates/lib/src/commands/repack/` cannot break these tests by type changes alone.
 
 #![allow(clippy::unwrap_used)]

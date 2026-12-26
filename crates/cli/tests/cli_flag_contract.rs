@@ -509,7 +509,7 @@ const REFUSALS: &[(&[&str], &str)] = &[
     ),
     (
         &["time-filter", "IN", "-o", "OUT", "2026-01-01T-1:00:00Z"],
-        "UNIX seconds",
+        "invalid numeric timestamp component",
     ),
     (
         &[

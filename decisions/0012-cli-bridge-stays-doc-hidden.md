@@ -1,6 +1,6 @@
 # ADR-0012: Document library entry points and keep CLI plumbing hidden
 
-Date: 2026-08-20 (revised 2026-12-25)
+Date: 2026-08-20 (revised 2026-12-26)
 Status: Accepted
 
 ## Decision
@@ -15,8 +15,12 @@ any downstream crate can call it and a signature change can break callers.
 A group's operations are functions in one public module named after its
 feature: `changes` brings `pbfhogg::changes`. Its docs open with what the
 group is for, a table of its operations and the errors they share. The
-modules that implement the commands are no path to them. Every operation has
-one shape:
+modules that implement the commands are private to the crate, and so is
+`commands`, which holds them. The command line reaches a command as any other
+caller does, through the group's module. Where the library has the parser
+of an argument that one command takes, it is hidden there too: `snapshot_at`
+takes seconds, and `parse_cutoff` beside it reads the argument of
+`time-filter`. Every documented operation has one shape:
 
 - the inputs, the output, what else the call cannot do without (a scratch
   directory, tag expressions), `&XOptions`, `&Host`;

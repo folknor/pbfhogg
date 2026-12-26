@@ -8,9 +8,10 @@
 //! authoritative. Tokens are per invocation: tripping one stops only the runs
 //! that observe it.
 //!
-//! A registry gives every public library command module fixture scenarios
-//! (and states the modes it leaves out), checked against the module
-//! declarations; each module gets its own sweep tests. The mid-run sweep
+//! A registry gives every command module of the library fixture scenarios
+//! (and states the modes it leaves out). The source-policy rule
+//! `command_modules` holds the list of them to the module declarations; each
+//! module gets its own sweep tests. The mid-run sweep
 //! trips the token from the checkpoint hook at sampled checkpoint ordinals
 //! of each scenario, in process, so "mid-run" needs no signal and no timing.
 //! Module completeness is not entry or mode completeness: the registry
@@ -1005,7 +1006,7 @@ fn time_filter_history(
     .map(drop)
 }
 
-/// Inventory ownership is by public library command module, not CLI spelling.
+/// Coverage is by library command module, not CLI spelling.
 /// Library tests cannot depend on pbfhogg-cli (which depends on this library).
 /// Modes are declared here rather than inferred from scenario display names.
 struct CommandCoverage {
@@ -1239,42 +1240,18 @@ fn registry_tail() -> Vec<CommandCoverage> {
     ]
 }
 
-/// An added public command module must acquire either scenarios or an explicit
-/// exclusion. Every declaration counts, whatever feature gates it: this module
-/// is mounted only where all of them are on. Private helper modules are
-/// deliberately outside this command inventory.
+/// The swept modules are the registered ones, each with scenarios and a word on
+/// the modes they leave out. That no command module is missing from the
+/// `sweeps!` call is for the source-policy rule `command_modules`, which reads
+/// the declarations.
 #[test]
-fn cancellation_registry_accounts_for_public_library_command_modules() {
+fn every_swept_command_module_has_scenarios_and_names_what_they_leave_out() {
     use std::collections::BTreeSet;
 
-    // A command is a public module, or one of those declared first, which are
-    // private to the crate where their group has a public module of its own.
-    let source = include_str!("../src/commands/mod.rs");
-    let (commands, _) = source
-        .split_once("// Used by one group.")
-        .expect("the commands come before the modules they share");
-    let public = source
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("pub mod "));
-    let private = commands
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("pub(crate) mod "));
-    let inventory: BTreeSet<_> = public
-        .chain(private)
-        .map(|declaration| {
-            declaration
-                .strip_suffix(';')
-                .expect("public module declaration shape")
-        })
-        .collect();
-    assert!(!inventory.is_empty(), "command inventory must not be empty");
     let registry = command_registry();
+    assert!(!registry.is_empty(), "no command module is swept");
     let registered: BTreeSet<_> = registry.iter().map(|entry| entry.module).collect();
     assert_eq!(registered.len(), registry.len(), "duplicate command module");
-    assert_eq!(
-        inventory, registered,
-        "unaccounted or removed command module"
-    );
     let swept: BTreeSet<_> = SWEPT
         .iter()
         .copied()

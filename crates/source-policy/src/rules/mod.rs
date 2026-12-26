@@ -2,6 +2,7 @@
 //! carries its own in-memory fixtures.
 
 pub mod any_error;
+pub mod command_modules;
 pub mod counters;
 pub mod detached_threads;
 pub mod duration_literals;

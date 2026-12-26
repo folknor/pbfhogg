@@ -1178,14 +1178,6 @@ fn parse_output_header(value: &str) -> Result<pbfhogg::OutputHeaderEntry, String
         .map_err(|e| e.to_string())
 }
 
-/// `time-filter`'s cutoff: UNIX seconds or an RFC 3339 UTC timestamp.
-fn parse_timestamp(input: &str) -> Result<i64, String> {
-    if let Ok(value) = input.parse::<i64>() {
-        return Ok(value);
-    }
-    pbfhogg::commands::parse_rfc3339_utc(input).map_err(|e| format!("{e} (or UNIX seconds)"))
-}
-
 /// `renumber --start-id`: one value for all three kinds, or
 /// `node,way,relation`.
 #[derive(Clone, Copy, Debug)]
@@ -2167,7 +2159,7 @@ enum Command {
         #[command(flatten)]
         output: OutputArg,
         /// Snapshot cutoff timestamp (UNIX seconds or RFC3339 UTC: YYYY-MM-DDTHH:MM:SSZ)
-        #[arg(value_parser = parse_timestamp)]
+        #[arg(value_parser = pbfhogg::subset::parse_cutoff, allow_negative_numbers = true)]
         timestamp: i64,
         #[command(flatten)]
         compression: CompressionArg,

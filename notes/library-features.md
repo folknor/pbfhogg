@@ -54,7 +54,7 @@ What our own projects would name with defaults off:
 
 ## Documented APIs come with it
 
-The command functions are hidden from the docs (ADR-0012). Someone who enables
+The command functions were hidden from the docs. Someone who enables
 `subset` and cannot find extract in the documentation has been given nothing.
 So 0.8.0 also documents the main entry points of each group, with their
 options, results, errors and an example each. CLI plumbing stays hidden, and
@@ -81,30 +81,14 @@ get the allowance so new children and single-group code stay checked.
 The OSC writer, sorted overlay and batch replay compile with `changes`,
 sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
-These were steps 1 to 6 and 8 to 10. Of step 7, the entry points of all groups
-are designed and documented, in the shape that ADR-0012 has. `degrade` has no
-documented function (ADR-0012).
+The entry points of all groups are designed and documented, in the shape that
+ADR-0012 has. `degrade` has no documented function (ADR-0012). `commands` is
+private to the crate, which the source-policy rule `command_modules` holds, and
+the parser of `time-filter`'s cutoff is a hidden item of `subset`. These were
+steps 1 to 10.
 
 Still to do:
 
-7. Make `commands` private to the crate. All five groups have their public modules,
-   and only the timestamp parser below still has a caller through `pbfhogg::commands`. It
-   needs a hidden home. What there is:
-   - `parse_rfc3339_utc` and `TimestampError`, re-exported by `commands/mod.rs`
-     from the private `timestamp.rs`. The CLI's `parse_timestamp` is the one caller
-     through `pbfhogg::commands`;
-   - `has_indexdata`, `has_indexdata_in` and `has_tagdata`, which `commands/mod.rs`
-     also re-exports. They have hidden paths at the crate root, from `read::probe`,
-     and nothing needs the second;
-   - comments and test fixtures that spell the path: the module docs of
-     `cli_degrade` and `cli_repack`, and the parser path in
-     `crates/source-policy/src/rules/test_imports.rs`.
-
-   `cancel.rs` in the library's tests reads the declarations in
-   `commands/mod.rs`, public ones and `pub(crate)` ones, as its inventory. None
-   is `pub` any more. If the search for public ones goes, the inventory still has to
-   notice one that is added, or refuse it. `mod commands` in `lib.rs` keeps its gate on the
-   five groups, and loses `#[doc(hidden)]`.
 11. Docs: LIBRARY.md with the read and write declaration beside the default
     one, the install guide, AGENTS.md, `reference/pipeline.md` (stale on both
     consumers), and docs.rs settings so gated public APIs render.

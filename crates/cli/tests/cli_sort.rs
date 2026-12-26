@@ -5,9 +5,9 @@
 //! with the stable-allowlist writer helpers; the sort command runs
 //! via the compiled `pbfhogg` binary through `CliInvoker`; output
 //! is verified by reading the resulting PBF with the stable-allowlist
-//! reader helpers. No imports from `pbfhogg::transform` or any
-//! other internal module - a rewrite of `crates/lib/src/commands/sort/` cannot
-//! break these tests by type changes alone.
+//! reader helpers. No imports from `pbfhogg::transform` - a
+//! rewrite of `crates/lib/src/commands/sort/` cannot break these tests by type
+//! changes alone.
 
 use std::path::Path;
 

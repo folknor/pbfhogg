@@ -239,6 +239,12 @@ fn gates_of(attrs: &[Attribute], inner: bool) -> Result<(Vec<Meta>, Option<Strin
     Ok((gates, paths.pop()))
 }
 
+/// Whether `attrs` make rustc read a module from another file than the one
+/// its name says; an error on a form [`gates_of`] does not read.
+pub(super) fn redirects(attrs: &[Attribute]) -> Result<bool, String> {
+    Ok(gates_of(attrs, false)?.1.is_some())
+}
+
 fn line(node: &impl Spanned) -> usize {
     node.span().start().line
 }

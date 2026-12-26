@@ -151,19 +151,6 @@ says. Whether it should build its own input instead was not considered.
 
 Kind: coverage gap.
 
-## VER-183 - The cancellation inventory depends on a comment in commands/mod.rs
-
-Reported by: the scout of the `subset` entry points (2026-12-25); read from
-source.
-
-`cancellation_registry_accounts_for_public_library_command_modules`
-(`crates/lib/tests/cancel.rs`) reads `commands/mod.rs` as text. It counts every
-`pub mod` line, and `pub(crate) mod` lines only above the comment "// Used by
-one group.". A new private command declared below that comment and not
-registered is in neither list, so nothing fails.
-
-Kind: coverage gap.
-
 ## VER-184 - repack, degrade and add-locations-to-ways promises no library test holds
 
 Reported by: the implementer of the last `transform` entry points (2026-12-25);
@@ -202,6 +189,41 @@ checked beyond test names.
 - `check_ids` alone takes damaged blobs in file order, after what the header
   walk refuses, so it should name the same fault every run. Its docs do not
   promise that and no test was looked for.
+- `inspect --show` prints after the run is decided, so a run cancelled at the
+  last moment no longer prints and then fails. No test covers it.
+- `FoundElement` has no census ticket on purpose. The test shows that the
+  invocation can be sealed while one is kept, which it could with a ticket too.
+- No test replaces the input between the two reads of `inspect_get` (the report
+  shares the code and has one), gives a blob all of the construction, timestamp
+  and coordinate faults at once, gives `summarize_blob_indexes` indexdata that
+  is there and cannot be read, or checks the report text's block numbers behind
+  a frame of an unknown type.
+
+Kind: coverage gap.
+
+## VER-187 - verify has no check for inspect beyond inspect tags
+
+Reported by: the implementers of the `inspect` entry points (2026-12-26).
+
+`brokkr run verify` compares none of `inspect --show`, `inspect --nodes` or the
+report with another tool. The count and ranges of nodes, and the report's
+counts, box, timestamps and order, could be compared with `osmium fileinfo -e
+-j`, and one element with `osmium getid -f opl`; both were done by hand on the
+indexed Denmark file and agreed. The histogram and the packed bytes of
+`--nodes` have no other tool to compare with.
+
+Kind: coverage gap.
+
+## VER-188 - Failure paths of the export operations that no test drives
+
+Reported by: the implementer of the `geojson` entry points (2026-12-26).
+
+- No test cancels from inside the writer, at a chosen write or at the flush,
+  for `export` or `locate_and_export_ways`. The cancel sweeps trip at
+  checkpoints and look at files and scratch, not at what a writer has got.
+- No test has a writing failure in `locate_and_export_ways` together with a
+  refused element. Missing nodes against refused elements is ordered by a CLI
+  test, and missing nodes against writing failures by a library test.
 
 Kind: coverage gap.
 

@@ -2,7 +2,7 @@
 
 use crate::block_builder::HeaderBuilder;
 use crate::error::{Error, Result};
-use crate::timestamp::parse_rfc3339_utc;
+use crate::timestamp::parse_seconds_or_rfc3339;
 
 /// What becomes of one field of the output's header.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -121,19 +121,14 @@ impl std::str::FromStr for OutputHeaderEntry {
             });
         }
         Ok(match key.kind {
-            // Integer seconds or RFC 3339, the same two spellings
-            // time-filter's cutoff takes.
             HeaderOverrideKind::Timestamp => {
-                Self::ReplicationTimestamp(Some(match value.parse::<i64>() {
-                    Ok(seconds) => seconds,
-                    Err(_) => parse_rfc3339_utc(value).map_err(|_| {
-                        Error::invalid_argument(format!(
-                            "invalid {}: '{value}' (expected UNIX seconds or \
-                             YYYY-MM-DDTHH:MM:SSZ, or nothing to omit the field)",
-                            key.name
-                        ))
-                    })?,
-                }))
+                Self::ReplicationTimestamp(Some(parse_seconds_or_rfc3339(value).map_err(|_| {
+                    Error::invalid_argument(format!(
+                        "invalid {}: '{value}' (expected UNIX seconds or \
+                         YYYY-MM-DDTHH:MM:SSZ, or nothing to omit the field)",
+                        key.name
+                    ))
+                })?))
             }
             HeaderOverrideKind::SequenceNumber => {
                 Self::ReplicationSequenceNumber(Some(value.parse::<i64>().map_err(|_| {

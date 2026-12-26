@@ -5,8 +5,8 @@
 //! `time-filter` command runs via the compiled `pbfhogg` binary
 //! through `CliInvoker`; output is verified by reading the
 //! resulting PBF with the stable-allowlist reader helpers, with
-//! the stats summary inspected through stderr (the CLI emits it
-//! via `eprintln!`). No imports from `pbfhogg::time_filter::*` -
+//! the stats summary inspected through stderr, where the CLI's
+//! diagnostics go. No imports from `pbfhogg::subset` -
 //! a rewrite of `crates/lib/src/commands/time_filter/` cannot break these
 //! tests by type changes alone.
 
@@ -81,6 +81,72 @@ fn snapshot_keeps_latest_version_at_cutoff() {
             },
         ]
     );
+}
+
+/// Seconds before 1970 are an argument like any other, not a flag, and name
+/// the same second as its date does.
+#[test]
+fn a_cutoff_before_1970_is_taken_in_either_spelling() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("history.osm.pbf");
+    let mut bb = BlockBuilder::new();
+    for (version, second) in [(1, -2), (2, -1), (3, 0)] {
+        bb.add_node(
+            1,
+            100_000_000,
+            200_000_000,
+            std::iter::empty::<(&str, &str)>(),
+            Some(&Metadata {
+                version,
+                timestamp: second,
+                changeset: 1,
+                uid: 1,
+                user: "u",
+                visible: true,
+            }),
+        );
+    }
+    let mut writer = PbfWriter::new(std::fs::File::create(&input).unwrap(), Compression::None);
+    let header = HeaderBuilder::new()
+        .sorted()
+        .historical()
+        .replication_timestamp(100)
+        .replication_sequence_number(7)
+        .build()
+        .unwrap();
+    writer.write_header(&header).unwrap();
+    writer
+        .write_primitive_block(bb.take().unwrap().unwrap())
+        .unwrap();
+    writer.flush().unwrap();
+
+    for (name, cutoff) in [("seconds", "-1"), ("date", "1969-12-31T23:59:59Z")] {
+        let output = dir.path().join(format!("{name}.osm.pbf"));
+        let invocation_scratch = pbfhogg_test_scratch::scratch();
+        CliInvoker::new(&invocation_scratch)
+            .arg("time-filter")
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .arg(cutoff)
+            .assert_success();
+        assert_eq!(
+            read_nodes_with_metadata(&output),
+            vec![NodeSnapshot {
+                id: 1,
+                version: 2,
+                milli_timestamp: -1000
+            }],
+            "{cutoff}"
+        );
+        let header = read_header(&output);
+        assert_eq!(header.osmosis_replication_timestamp(), Some(-1), "{cutoff}");
+        assert_eq!(
+            header.osmosis_replication_sequence_number(),
+            None,
+            "{cutoff}"
+        );
+    }
 }
 
 #[test]

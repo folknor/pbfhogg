@@ -5,7 +5,7 @@
 //! `CliInvoker`; output is verified by reading the resulting PBF with
 //! the stable-allowlist reader helpers and (where useful) by piping the
 //! output through `pbfhogg sort` to confirm it round-trips back to the
-//! original element set. No imports from `pbfhogg::commands::degrade` -
+//! original element set. No imports from `pbfhogg::transform` -
 //! a rewrite of `crates/lib/src/commands/degrade/` cannot break these tests by
 //! type changes alone.
 

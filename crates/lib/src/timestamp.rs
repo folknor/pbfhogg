@@ -87,10 +87,11 @@ pub(crate) fn format_rfc3339_utc(secs: i64) -> std::result::Result<String, Times
 }
 
 /// Why a timestamp could not be parsed by [`parse_rfc3339_utc`], or formatted
-/// for an output a pbfhogg reader must read back. A neutral leaf: the caller decides whether the bad timestamp is an invalid argument
-/// (the CLI cutoff) or invalid data (an OSC attribute).
+/// for an output a pbfhogg reader must read back. A neutral leaf: the caller
+/// decides whether the bad timestamp is an invalid argument (time-filter's
+/// cutoff) or invalid data (an OSC attribute).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TimestampError(&'static str);
+pub(crate) struct TimestampError(&'static str);
 
 impl std::fmt::Display for TimestampError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -101,16 +102,18 @@ impl std::fmt::Display for TimestampError {
 impl std::error::Error for TimestampError {}
 impl crate::error::Leaf for TimestampError {}
 
+/// The text does not have the shape of a date and time at all.
+const FORMAT_ERR: TimestampError = TimestampError("timestamp must be YYYY-MM-DDTHH:MM:SSZ");
+
 /// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, the OSM XML
 /// timestamp format) into Unix epoch seconds.
 ///
 /// Inverse of `format_epoch_secs` for years 0000 to 9999. Strict: exactly
 /// 20 bytes, `Z` suffix, every component ASCII digits (no sign), no
 /// fractional seconds or offsets (OSM planet/OSC files never carry either).
-/// Used by the OSC parser for element `timestamp` attributes and by the CLI
-/// for `time-filter`'s cutoff and the replication-timestamp header override.
-pub fn parse_rfc3339_utc(input: &str) -> std::result::Result<i64, TimestampError> {
-    const FORMAT_ERR: TimestampError = TimestampError("timestamp must be YYYY-MM-DDTHH:MM:SSZ");
+/// The OSC parser reads element `timestamp` attributes with it, which have no
+/// other spelling. An argument goes through [`parse_seconds_or_rfc3339`].
+pub(crate) fn parse_rfc3339_utc(input: &str) -> std::result::Result<i64, TimestampError> {
     if input.len() != 20 {
         return Err(FORMAT_ERR);
     }
@@ -176,6 +179,24 @@ pub fn parse_rfc3339_utc(input: &str) -> std::result::Result<i64, TimestampError
     let days = era * 146_097 + doe - 719_468;
 
     Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Parse a timestamp a person gives as an argument, into Unix epoch seconds:
+/// any `i64`, or what [`parse_rfc3339_utc`] reads. The error says what is wrong
+/// with a date, and names both spellings for what is neither.
+///
+/// The one rule for `time-filter`'s cutoff and for the replication timestamp of
+/// an output header.
+pub(crate) fn parse_seconds_or_rfc3339(input: &str) -> std::result::Result<i64, TimestampError> {
+    input.parse().or_else(|_| {
+        parse_rfc3339_utc(input).map_err(|error| {
+            if error == FORMAT_ERR {
+                TimestampError("timestamp must be UNIX seconds or YYYY-MM-DDTHH:MM:SSZ")
+            } else {
+                error
+            }
+        })
+    })
 }
 
 #[cfg(test)]

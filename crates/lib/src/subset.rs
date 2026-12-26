@@ -127,6 +127,9 @@ pub use crate::commands::time_filter::{SnapshotAtOptions, SnapshotAtStats, snaps
 // The ID arguments and files of the command line.
 #[doc(hidden)]
 pub use crate::commands::getid::{parse_ids, read_id_file, read_ids_from_pbf};
+// The cutoff argument of the command line's `time-filter`.
+#[doc(hidden)]
+pub use crate::commands::time_filter::parse_cutoff;
 // The config file of the command line's `extract --config`.
 #[doc(hidden)]
 pub use crate::commands::extract::{ExtractSlot, parse_extract_config};

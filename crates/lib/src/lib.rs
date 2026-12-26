@@ -171,8 +171,7 @@ pub mod changes;
     feature = "inspect",
     feature = "geojson"
 ))]
-#[doc(hidden)]
-pub mod commands;
+pub(crate) mod commands;
 #[cfg(any(feature = "changes", feature = "inspect", test))]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod content;

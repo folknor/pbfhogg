@@ -203,6 +203,11 @@
     has no numbers of nodes, and has the number of missing locations, which was only
     in the diagnostics.
 - `pbfhogg::degrade` is no longer public API. The command `degrade` stays.
+- `pbfhogg::commands`, which was hidden from the documentation, is gone. Its
+  operations are in the modules above. `HeaderOverrides`, `FieldOverride`,
+  `OutputHeaderEntry`, `has_indexdata`, `has_indexdata_in` and `has_tagdata`
+  are at the crate root, as before. `parse_rfc3339_utc` and `TimestampError`
+  are no longer public API.
 - `pbfhogg::write::WriteOptions` is gone: each operation has the settings that
   apply to it as fields of its own options. `backend` is an
   `Option<OutputBackend>`. `None`, the default,
@@ -266,6 +271,10 @@
   had another number than in `check --ids` and in error messages. For a list of
   tag keys on a blob that cannot be indexed, it now says that the list cannot be
   verified, not that it cannot be complete.
+- `time-filter` takes a negative number of seconds as its timestamp. It took
+  `-1` for a flag it does not have. For a date with an impossible part, such as
+  month 13, the error is about that part alone, and for anything else it
+  cannot read, it names both spellings.
 - `export` prints its summary when the output file is in its place, not before.
 - `inspect --nodes` refuses a file if a node it decodes has a coordinate that
   does not fit a 32-bit integer of 10^-7 degrees. It counted such a coordinate as

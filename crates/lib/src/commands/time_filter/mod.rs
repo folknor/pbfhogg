@@ -110,6 +110,12 @@ impl SnapshotAtStats {
     }
 }
 
+/// The cutoff argument of the command line: seconds since the Unix epoch, or
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn parse_cutoff(text: &str) -> Result<i64> {
+    crate::timestamp::parse_seconds_or_rfc3339(text).map_err(crate::Error::invalid_argument_from)
+}
+
 /// Write the version of each element of a PBF that was current at a point in
 /// time, as far as the PBF has it, to a new one.
 ///
@@ -1388,6 +1394,42 @@ mod tests {
     use crate::elements::MemberId;
 
     const CUTOFF: i64 = 250;
+
+    /// Any `i64`, or a date within years 0000 to 9999. The error says what is
+    /// wrong with a date, or names both spellings.
+    #[test]
+    fn a_cutoff_is_seconds_or_a_date() {
+        for (text, seconds) in [
+            ("0", 0),
+            ("+7", 7),
+            ("-1", -1),
+            ("1969-12-31T23:59:59Z", -1),
+            ("1970-01-01T00:04:10Z", CUTOFF),
+            ("9223372036854775807", i64::MAX),
+            ("-9223372036854775808", i64::MIN),
+        ] {
+            assert_eq!(parse_cutoff(text).unwrap(), seconds, "{text}");
+        }
+        let neither = "timestamp must be UNIX seconds or YYYY-MM-DDTHH:MM:SSZ";
+        for (text, wrong) in [
+            ("", neither),
+            ("yesterday", neither),
+            ("9223372036854775808", neither),
+            ("-9223372036854775809", neither),
+            ("2026-13-01T00:00:00Z", "invalid month in timestamp"),
+            (
+                "2026-01-01T-1:00:00Z",
+                "invalid numeric timestamp component",
+            ),
+        ] {
+            let error = parse_cutoff(text).unwrap_err();
+            assert!(
+                matches!(error.kind(), crate::ErrorKind::InvalidArgument { .. }),
+                "{text}: {error:?}"
+            );
+            assert_eq!(error.to_string(), wrong);
+        }
+    }
 
     /// What a fixture blob's header says about it.
     #[derive(Clone, Copy, Debug)]

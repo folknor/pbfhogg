@@ -96,6 +96,23 @@ pub(crate) enum KindClaims {
     Refuse,
     /// Carry no claim. The phase believes its schedule unchecked.
     Unchecked,
+    /// Carry no claim, and schedule as if no blob had indexdata or tag keys:
+    /// for a run told not to believe them. The walk still refuses a
+    /// partially indexed file, and still judges and notes missing indexdata
+    /// by what the headers carry.
+    Ignored,
+}
+
+impl KindClaims {
+    /// What a schedule may go by of the claims in a blob's header, for the
+    /// filters, the routes and the recorder: nothing under
+    /// [`KindClaims::Ignored`].
+    fn visible<T>(self, claim: Option<T>) -> Option<T> {
+        match self {
+            Self::Refuse | Self::Unchecked => claim,
+            Self::Ignored => None,
+        }
+    }
 }
 
 impl ScheduledBlob {
@@ -642,14 +659,18 @@ fn visit_schedule(
             {
                 walker.observe_filter_index(meta.index.as_ref());
             }
+            let index = claims.visible(meta.index);
             let skip = if let Some(filter_kind) = kind_filter
-                && let Some(idx) = &meta.index
+                && let Some(idx) = &index
                 && idx.kind != filter_kind
             {
                 true
             } else {
-                let (skip, tag_skip) =
-                    blob_filter_check(meta.index.as_ref(), meta.tagdata.as_deref(), blob_filter);
+                let (skip, tag_skip) = blob_filter_check(
+                    index.as_ref(),
+                    claims.visible(meta.tagdata.as_deref()),
+                    blob_filter,
+                );
                 if skip && tag_skip {
                     blobs_skipped_by_tag += 1;
                 }
@@ -657,7 +678,7 @@ fn visit_schedule(
             };
             if skip {
                 if visit_skipped {
-                    visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index, false);
+                    visit(ScheduledBlob::from_meta(&meta, claims)?, index, false);
                 }
                 continue;
             }
@@ -665,7 +686,7 @@ fn visit_schedule(
             // body running past EOF, located at this blob's frame (see
             // `reference/truncation-handling.md`, shape 4). Every walker-built
             // schedule inherits that, so no builder repeats it.
-            visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index, true);
+            visit(ScheduledBlob::from_meta(&meta, claims)?, index, true);
             scheduled += 1;
         }
         Ok(())
@@ -684,8 +705,8 @@ fn visit_schedule(
 }
 
 /// What one header walk knows about a file's data blobs, by kind: the blobs
-/// of each kind its indexdata claims, or, for a file without indexdata, only
-/// the blobs in file order. A partially indexed file is refused by the walk
+/// of each kind its indexdata claims, or, for a file without indexdata or a
+/// walk under [`KindClaims::Ignored`], only the blobs in file order. A partially indexed file is refused by the walk
 /// (`Frames::refuse_partial_index`), so no file is both; a file with no data
 /// blob is `Indexed` with three empty schedules.
 ///
@@ -704,7 +725,8 @@ pub(crate) enum KindSchedules {
         ways: Vec<ScheduledBlob>,
         relations: Vec<ScheduledBlob>,
     },
-    /// No data blob carries indexdata: every one, in file order, claimless.
+    /// The walk goes by no indexdata, since no data blob carries any or the
+    /// claims are ignored: every data blob, in file order, claimless.
     Unindexed(Vec<ScheduledBlob>),
 }
 
@@ -912,7 +934,7 @@ impl<E: Copy, T: Holds> ObservedFile<E, T> {
 /// indexed `[node, way, relation]`, or 0 for a kind whose blobs carry no
 /// indexdata. It is a *sizing hint only* - indexdata is not verified anywhere,
 /// so a consumer that allocates from it must still cope with an ID that
-/// exceeds it (see `verify_ids`, which reports such an ID rather than
+/// exceeds it (see `check_ids`, which reports such an ID rather than
 /// panicking). It exists so allocations track the file instead of a hard-coded
 /// ceiling that the passage of time invalidates.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -973,7 +995,7 @@ fn split_walk<'a>(
                 walker.observe_filter_index(None);
             }
             let entry = ScheduledBlob::from_meta(&meta, claims)?;
-            recorder.record(entry, meta.index.as_ref());
+            recorder.record(entry, claims.visible(meta.index.as_ref()));
         }
         Ok(())
     })?;
@@ -998,7 +1020,8 @@ fn split_walk<'a>(
 ///
 /// Routing reads the raw indexdata kind, not the entry's enforced claim
 /// (under [`KindClaims::Unchecked`] an entry claims nothing even when its
-/// header carries indexdata).
+/// header carries indexdata). Under [`KindClaims::Ignored`] the walk hands it
+/// no indexdata, so it records every blob as unindexed.
 pub(crate) struct KindRecorder {
     /// Whether node entries are kept, or only counted: a route whose node
     /// phase consumes them as they stream has no use for a second copy.
@@ -1106,7 +1129,7 @@ impl KindRecorder {
 /// Workers pread each scheduled blob's compressed data, decompress, build a
 /// `PrimitiveBlock`, run the `classify` closure, and send the result. The
 /// consumer calls `merge(position, r)` for each result, forwarding the blob's
-/// position in `schedule` so callers that care (e.g. `verify_ids`, which
+/// position in `schedule` so callers that care (e.g. `check_ids`, which
 /// needs cross-blob monotonicity) can index by it. Callers that don't care
 /// ignore it. A caller that needs results in schedule order uses
 /// [`parallel_classify_phase_ordered`], whose window bounds what waits for a
@@ -2437,7 +2460,8 @@ pub(crate) enum PhasedRest {
         ways: Vec<ScheduledBlob>,
         relations: Vec<ScheduledBlob>,
     },
-    /// No data blob carries indexdata, so the node phase received nothing:
+    /// No data blob carries indexdata, or the walk ignores it
+    /// ([`KindClaims::Ignored`]), so the node phase received nothing:
     /// a phase cannot be chosen for a blob whose kind is unknown. Every
     /// blob, in file order, for the caller's unindexed route.
     Unindexed(Vec<ScheduledBlob>),
@@ -3611,6 +3635,38 @@ mod tests {
         writer.write_primitive_block_owned(lying).unwrap();
         writer.flush().unwrap();
         path
+    }
+
+    /// A walk that ignores the claims schedules by none of them: neither the
+    /// kind nor the tag keys of a blob, through either walk.
+    #[test]
+    fn ignored_claims_neither_skip_nor_sort_a_blob() {
+        use super::KindClaims::Ignored;
+        use crate::blob_meta::BlobFilter;
+
+        let dir = crate::path_guard::tests::scratch();
+        let path = write_way_blob_claiming_nodes(dir.path());
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let scheduled = |kind, filter: Option<&BlobFilter>, claims| {
+            let (schedule, _, skipped) =
+                super::schedule_walk(&path, kind, filter, claims, None, &host).unwrap();
+            assert!(schedule.iter().all(|entry| entry.claim().is_none()));
+            (schedule.len(), skipped)
+        };
+        let absent = BlobFilter::new(true, true, true).with_required_tag_keys(vec!["x".into()]);
+        let ways = Some(crate::ElementKind::Way);
+        assert_eq!(scheduled(ways, None, UNCHECKED), (0, 0));
+        assert_eq!(scheduled(ways, None, Ignored), (2, 0));
+        assert_eq!(scheduled(None, Some(&absent), UNCHECKED), (0, 2));
+        assert_eq!(scheduled(None, Some(&absent), Ignored), (2, 0));
+
+        let (schedules, _, _) =
+            super::build_classify_schedules_split(&path, Ignored, &host).unwrap();
+        let super::KindSchedules::Unindexed(blobs) = schedules else {
+            panic!("no claim sorts the blobs by kind");
+        };
+        assert_eq!(blobs.len(), 2);
     }
 
     /// Every block-decoding pool refuses a blob whose decoded elements

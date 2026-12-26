@@ -1,12 +1,16 @@
-//! Look at an OpenStreetMap PBF. Needs the `inspect` feature.
+//! Look at an OpenStreetMap PBF, or check it. Needs the `inspect` feature.
 //!
 //! | To | Call | Command |
 //! |---|---|---|
 //! | count the tags | [`count_tags`] | `inspect tags` |
 //! | compute a digest, to compare what files hold | [`digest`] | `digest` |
+//! | check that the elements are in order and no ID occurs twice | [`check_ids`] | `check --ids` |
+//! | check that what ways and relations refer to is there | [`check_references`] | `check --refs` |
+//! | make both of these checks at once | [`check_ids_and_references`] | `check` |
+//! | check what the blobs claim about themselves | [`check_blob_indexes`] | `check --index` |
+//! | check the locations that ways carry | [`check_way_locations`] | `check --locations` |
 //!
-//! What the commands `check` and `inspect` do besides has no documented
-//! function yet.
+//! What the command `inspect` does besides has no documented function yet.
 //!
 //! # Calling an operation
 //!
@@ -19,6 +23,30 @@
 //! That an operation succeeds does not mean that the input is sound. Each says
 //! what it checks, and what it does with a file without the indexdata that
 //! pbfhogg puts in the PBFs it writes.
+//!
+//! # Checking a file
+//!
+//! A check can end in three ways:
+//!
+//! - It is made to its end. The report says what was found, and `passed` tells
+//!   whether that is nothing. A file that does not pass is no error: the
+//!   operation returns `Ok`.
+//! - It stops, because the indexdata of a blob is wrong or missing in a way that
+//!   could make the rest of its findings false. That is `Ok` as well, with
+//!   [`CheckOutcome::Stopped`]. The file did not pass. [`check_blob_indexes`]
+//!   never stops: finding this is its job.
+//! - It cannot be made, for example because a blob cannot be decoded. That is an
+//!   error, and says nothing about what was to be checked.
+//!
+//! A file that passes one check can fail another, and none of them looks at
+//! everything. That a file passes all of them does not mean that every field of
+//! every element can be decoded, or makes sense.
+//!
+//! To make several checks of one file, pin it once with
+//! [`PinnedInput::pin`](crate::read::input::PinnedInput::pin) and give each the
+//! pin, so that none of them reads another file that has taken its place.
+//! [`PinnedInput`](crate::read::input::PinnedInput) says how far that goes. It
+//! does not help against changes to the file itself.
 //!
 //! # Errors
 //!
@@ -81,6 +109,23 @@
 //! # Ok::<(), pbfhogg::Error>(())
 //! ```
 
+pub use crate::commands::check::index::{
+    BlobIndexReport, BlobIndexViolation, BlobIndexViolationKind, CheckBlobIndexesOptions,
+    check_blob_indexes,
+};
+pub use crate::commands::check::locations::{
+    CheckWayLocationsOptions, LocationAgreement, WayLocationReport, WayLocationViolation,
+    WayLocationViolationKind, check_way_locations,
+};
+pub use crate::commands::check::pair::{IdAndReferenceOutcomes, check_ids_and_references};
+pub use crate::commands::check::refs::{
+    CheckReferencesOptions, MissingCount, MissingReference, ReferenceReport, RelationReferences,
+    check_references,
+};
+pub use crate::commands::check::verify_ids::{
+    CheckIdsOptions, IdKindReport, IdReport, IdViolation, check_ids,
+};
+pub use crate::commands::check::{CheckOutcome, StopReason, StoppedCheck};
 pub use crate::commands::digest::{Digest, DigestForm, DigestOptions, KindDigest, digest};
 pub use crate::commands::tags_count::{
     CountTagsOptions, TagCount, TagCountOrder, TagCounts, count_tags,

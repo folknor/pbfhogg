@@ -34,10 +34,12 @@
 //! that collapse is how a verifier ends up passing the most obviously broken
 //! input it can be handed, so this module reads the raw field's presence
 //! separately from its parsed value. The same reasoning covers a well-formed
-//! tag index attached to a blob whose group mixes element kinds: the scanner
-//! refuses such a blob precisely because it can only see the first element
-//! field, so any key set over it is incomplete - and `tags-filter` skips whole
-//! blobs on that key set.
+//! tag index attached to a blob whose group mixes element fields: the format
+//! allows one, a reader that takes a group for the kind of its first field
+//! misses the rest, and the scanner refuses to describe such a blob - while
+//! `tags-filter` skips whole blobs on the key set it is given. One absence is
+//! reported, though not as a false claim: indexdata missing from a blob of a
+//! file whose other blobs carry it.
 //!
 //! # What "distrust" means here
 //!
@@ -91,170 +93,212 @@ use crate::file_reader::FileReader;
 use crate::read::decompress::decompress_blob_raw;
 use crate::read::frame::{Frames, LeasedFrame};
 use crate::read::input::InputSource;
+use crate::{ByteOffset, ElementKind};
 
-/// Options for [`check_index`].
+/// Options of [`check_blob_indexes`].
 #[derive(Debug, Clone, Copy)]
-pub struct CheckIndexOptions {
-    /// Maximum number of violations to retain in the report. Zero means
-    /// unlimited. Scanning and the violation count continue past it.
-    pub max_errors: usize,
-    /// Read the input with `O_DIRECT`.
-    pub direct_io: bool,
+pub struct CheckBlobIndexesOptions {
+    /// How many violations to describe in
+    /// [`violations`](BlobIndexReport::violations). `None` is all, `Some(0)`
+    /// none, and the default 100. All are counted.
+    pub max_violations: Option<usize>,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    ///
+    /// This covers every read. Whether the system accepts it depends on the
+    /// input: it does not for a pipe.
+    pub direct_reads: bool,
 }
 
-/// One way a blob's stored metadata disagrees with the blob.
+impl Default for CheckBlobIndexesOptions {
+    fn default() -> Self {
+        Self {
+            max_violations: Some(crate::tunables::CHECK_MAX_VIOLATIONS),
+            direct_reads: false,
+        }
+    }
+}
+
+/// What is wrong with the index of a blob: its indexdata, or its list of tag
+/// keys.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IndexViolationKind {
-    /// `indexdata.kind` names a different element kind than the blob holds.
+pub enum BlobIndexViolationKind {
+    /// The indexdata claims another kind of element than the blob holds.
     Kind {
-        claimed: &'static str,
-        observed: &'static str,
+        /// The claim.
+        claimed: ElementKind,
+        /// What the blob holds.
+        observed: ElementKind,
     },
-    /// `indexdata.count` differs from the number of elements in the blob.
-    Count { claimed: u64, observed: u64 },
-    /// `indexdata.min_id` differs from the blob's smallest element ID.
-    MinId { claimed: i64, observed: i64 },
-    /// `indexdata.max_id` differs from the blob's largest element ID.
-    MaxId { claimed: i64, observed: i64 },
-    /// The stored bbox is present and does not contain every coordinate in the
-    /// blob, so a spatial filter can skip a blob holding nodes inside the query
-    /// region. An *absent* bbox is not this: consumers read absence as "no
-    /// spatial information" and decode the blob.
+    /// The indexdata claims a wrong number of elements.
+    Count {
+        /// The claim.
+        claimed: u64,
+        /// How many the blob holds.
+        observed: u64,
+    },
+    /// The indexdata claims a wrong lowest ID.
+    MinId {
+        /// The claim.
+        claimed: i64,
+        /// The lowest in the blob, as a number.
+        observed: i64,
+    },
+    /// The indexdata claims a wrong highest ID.
+    MaxId {
+        /// The claim.
+        claimed: i64,
+        /// The highest in the blob, as a number.
+        observed: i64,
+    },
+    /// The bounding box leaves out a node that it claims to cover. An
+    /// extract that believes it can miss nodes. A box that is larger than it
+    /// has to be is no violation, and neither is having none.
     BboxTooSmall {
-        claimed: [i32; 4],
-        observed: [i32; 4],
+        /// The box in the indexdata.
+        claimed: BlobBbox,
+        /// The smallest box for the nodes that the claim is about: for a claim
+        /// with [`visible_only`](BlobBbox::visible_only) those that are not
+        /// deleted, otherwise all.
+        observed: BlobBbox,
     },
-    /// The stored bbox is present over a node blob with a coordinate outside
-    /// the `i32` decimicrodegree range (about +-214.7 degrees), which no box
-    /// can contain, so the claim is false. Far enough out, the decoder's
-    /// accessors also wrap such a coordinate to an arbitrary position the
-    /// box need not cover, where a spatial filter can skip a blob holding a
-    /// node a decode would place in the query region.
-    BboxOutOfRange { claimed: [i32; 4] },
-    /// The header carries an indexdata for a well-formed blob this crate
-    /// refuses to index at all (a group mixing element kinds). A malformed
-    /// payload is not this: `check_index` fails with an error. Whatever
-    /// the claim says, it cannot be checked and cannot have been produced
-    /// honestly by this crate.
+    /// The blob has a bounding box although a node it claims to cover is
+    /// farther out than any box can reach, at about 214.7 degrees.
+    // Far enough out, the decoder's accessors also wrap such a coordinate to
+    // an arbitrary position the box need not cover, where a spatial filter can
+    // skip a blob holding a node a decode would place in the query region.
+    BboxOutOfRange {
+        /// The box in the indexdata.
+        claimed: BlobBbox,
+    },
+    /// The blob has indexdata, but none can be right for it: it holds elements
+    /// of several kinds or none, or has nodes both singly and packed in one
+    /// group.
     IndexOnUnindexableBlob,
-    /// The header carries an `indexdata` field whose bytes this crate cannot
-    /// read - an unrecognised length, an unknown version byte, or an
-    /// out-of-range element-kind byte.
-    ///
-    /// Every *reader* collapses this to "no index" and decodes the blob, which
-    /// is the safe direction, and that is exactly why the verifier has to
-    /// report it: the one input a verifier most obviously must reject was
-    /// otherwise indistinguishable from a file that made no claim at all.
+    /// The indexdata cannot be read: its length, its version or its kind of
+    /// element is unknown, or its lowest ID is above its highest. Readers go
+    /// on as if there was none.
     MalformedIndexdata,
-    /// The header carries a `tagdata` field whose bytes are not a valid tag
-    /// index. Readers silently ignore it, which costs nothing but means the
-    /// file is not what it says it is.
-    MalformedTagdata,
-    /// The header carries a valid, readable `tagdata` for a well-formed blob
-    /// this crate refuses to index at all (a group mixing element kinds).
-    ///
-    /// This is not cosmetic. A mixed-kind group makes `scan_block_tags` return
-    /// `None` precisely because the scanner would see only the first element
-    /// field, so any tag index over such a blob is at best incomplete - and
-    /// `tags-filter` skips whole blobs on that index, dropping the matches it
-    /// cannot see. A blob that carries `amenity` behind a valid-looking index
-    /// that omits it is a wrong answer with no error anywhere.
-    TagdataOnUnindexableBlob,
-    /// The stored tag index omits keys the blob carries. `tags-filter` skips
-    /// blobs on this index, so an omission drops matches.
-    TagKeysMissing { missing: usize, example: String },
-    /// The stored tag index lists keys the blob does not carry. Sound but
-    /// false: it costs a decode that the index existed to avoid.
-    TagKeysSpurious { spurious: usize, example: String },
-    /// Some data blobs carry readable indexdata and this one has none,
-    /// regardless of payload indexability. Consumers probing the first blob take
-    /// the file as indexed and then fail or misbehave at this blob. A wholly
-    /// unindexed file is not this.
+    /// The list of tag keys cannot be read. Readers go on as if there was none.
+    MalformedTagKeys,
+    /// The blob has a list of tag keys, but pbfhogg makes none for such a blob:
+    /// one of its groups holds several kinds of element, or has nodes both
+    /// singly and packed, or it has no group. Whether the list is right is not
+    /// checked. If not, what filters by it can miss matches.
+    TagKeysOnUnindexableBlob,
+    /// The list leaves out keys that the elements have, so what filters by it
+    /// can miss matches.
+    TagKeysMissing {
+        /// How many it leaves out.
+        missing: usize,
+        /// One of them.
+        example: String,
+    },
+    /// The list has keys that no element has. That costs time, but no
+    /// matches.
+    TagKeysSpurious {
+        /// How many there are.
+        spurious: usize,
+        /// One of them.
+        example: String,
+    },
+    /// The blob has no indexdata, although others have some that can be read.
+    /// Only the first such blob is reported, and it counts as one violation
+    /// for the file. Most of pbfhogg refuses such a file. A blob whose
+    /// indexdata cannot be read is
+    /// [`MalformedIndexdata`](Self::MalformedIndexdata) instead.
     MissingAmongIndexed,
 }
 
-/// A single disagreement, located in the file.
+/// A fault of one blob's index.
+///
+/// As text it is one line that names the blob and the fault.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexViolation {
-    /// Ordinal of the OSMData blob within the file, counting from 0.
-    pub blob_ordinal: u64,
-    /// Byte offset of the blob's frame in the file.
-    pub file_offset: u64,
-    pub kind: IndexViolationKind,
+pub struct BlobIndexViolation {
+    /// Which blob of the file it is. The header is blob 0.
+    pub blob: u64,
+    /// Where the blob starts in the file.
+    pub offset: ByteOffset,
+    /// What is wrong.
+    pub kind: BlobIndexViolationKind,
 }
 
-impl std::fmt::Display for IndexViolation {
+impl std::fmt::Display for BlobIndexViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "blob {} (offset {}): ",
-            self.blob_ordinal, self.file_offset
-        )?;
+        write!(f, "blob {} (offset {}): ", self.blob, self.offset.0)?;
         match &self.kind {
-            IndexViolationKind::Kind { claimed, observed } => {
+            BlobIndexViolationKind::Kind { claimed, observed } => {
                 write!(f, "indexdata claims kind {claimed}, blob holds {observed}")
             }
-            IndexViolationKind::Count { claimed, observed } => {
+            BlobIndexViolationKind::Count { claimed, observed } => {
                 write!(
                     f,
                     "indexdata claims {claimed} elements, blob holds {observed}"
                 )
             }
-            IndexViolationKind::MinId { claimed, observed } => {
+            BlobIndexViolationKind::MinId { claimed, observed } => {
                 write!(
                     f,
                     "indexdata claims min_id {claimed}, blob's smallest ID is {observed}"
                 )
             }
-            IndexViolationKind::MaxId { claimed, observed } => {
+            BlobIndexViolationKind::MaxId { claimed, observed } => {
                 write!(
                     f,
                     "indexdata claims max_id {claimed}, blob's largest ID is {observed}"
                 )
             }
-            IndexViolationKind::BboxTooSmall {
+            BlobIndexViolationKind::BboxTooSmall {
                 claimed: c,
                 observed,
             } => write!(
                 f,
                 "indexdata bbox [{},{},{},{}] does not contain the blob's coordinates \
                  [{},{},{},{}]",
-                c[0], c[1], c[2], c[3], observed[0], observed[1], observed[2], observed[3]
+                c.min_lat,
+                c.max_lat,
+                c.min_lon,
+                c.max_lon,
+                observed.min_lat,
+                observed.max_lat,
+                observed.min_lon,
+                observed.max_lon
             ),
-            IndexViolationKind::BboxOutOfRange { claimed: c } => write!(
+            BlobIndexViolationKind::BboxOutOfRange { claimed: c } => write!(
                 f,
                 "indexdata bbox [{},{},{},{}] cannot contain the blob's coordinates: \
                  some lie outside the decimicrodegree range",
-                c[0], c[1], c[2], c[3]
+                c.min_lat, c.max_lat, c.min_lon, c.max_lon
             ),
-            IndexViolationKind::IndexOnUnindexableBlob => write!(
+            BlobIndexViolationKind::IndexOnUnindexableBlob => write!(
                 f,
                 "indexdata is present for a blob that cannot be indexed \
                  (e.g. a mixed-kind group)"
             ),
-            IndexViolationKind::MalformedIndexdata => write!(
+            BlobIndexViolationKind::MalformedIndexdata => write!(
                 f,
                 "indexdata is present but is not a readable blob index \
                  (unrecognised length, version or element kind)"
             ),
-            IndexViolationKind::MalformedTagdata => {
+            BlobIndexViolationKind::MalformedTagKeys => {
                 write!(f, "tagdata is present but is not a valid tag index")
             }
-            IndexViolationKind::TagdataOnUnindexableBlob => write!(
+            BlobIndexViolationKind::TagKeysOnUnindexableBlob => write!(
                 f,
                 "tagdata is present for a blob that cannot be indexed \
                  (e.g. a mixed-kind group), so the key set \
-                 cannot be complete"
+                 cannot be verified"
             ),
-            IndexViolationKind::TagKeysMissing { missing, example } => write!(
+            BlobIndexViolationKind::TagKeysMissing { missing, example } => write!(
                 f,
                 "tagdata omits {missing} key(s) the blob carries (e.g. {example:?})"
             ),
-            IndexViolationKind::TagKeysSpurious { spurious, example } => write!(
+            BlobIndexViolationKind::TagKeysSpurious { spurious, example } => write!(
                 f,
                 "tagdata lists {spurious} key(s) the blob does not carry (e.g. {example:?})"
             ),
-            IndexViolationKind::MissingAmongIndexed => write!(
+            BlobIndexViolationKind::MissingAmongIndexed => write!(
                 f,
                 "no indexdata, but other blobs in this file carry it: the file is \
                  partially indexed (first such blob shown)"
@@ -263,42 +307,52 @@ impl std::fmt::Display for IndexViolation {
     }
 }
 
-/// Result of an index verification pass.
-#[derive(Debug, Clone, Default)]
-pub struct IndexReport {
-    /// OSMData blobs seen.
+/// What [`check_blob_indexes`] found.
+#[must_use = "a file that fails a check is not an error"]
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlobIndexReport {
+    /// How many blobs there are, without the header and blobs of an unknown
+    /// type.
     pub blobs: u64,
-    /// Blobs whose header carried an `indexdata` field, including unreadable claims.
-    pub blobs_with_index: u64,
-    /// Blobs whose header carried a `tagdata` field.
-    pub blobs_with_tagdata: u64,
-    /// Blobs this crate declines to index at all. Reported for context: a
-    /// blob here without stored metadata is legal, one *with* stored metadata
-    /// is a violation.
+    /// How many of them have indexdata, whether or not it can be read.
+    pub blobs_with_indexdata: u64,
+    /// How many of them have a stored list of tag keys, whether or not it can
+    /// be read. A blob can hold tags and have no such list.
+    pub blobs_with_tag_keys: u64,
+    /// How many of them no indexdata can be right for: see
+    /// [`IndexOnUnindexableBlob`](BlobIndexViolationKind::IndexOnUnindexableBlob).
     pub blobs_unindexable: u64,
-    /// Stored violations, limited by `max_errors` unless it is zero.
-    /// The file-wide partial-index finding takes priority over the last
-    /// per-blob finding when the cap is full.
-    pub violations: Vec<IndexViolation>,
-    /// Total violations found, which may exceed `violations.len()`.
+    /// The first violations, in the order of the file, up to
+    /// [`max_violations`](CheckBlobIndexesOptions::max_violations).
+    ///
+    /// [`MissingAmongIndexed`](BlobIndexViolationKind::MissingAmongIndexed) is
+    /// always the last, and takes the place of another if the list is full,
+    /// unless nothing is to be described.
+    pub violations: Vec<BlobIndexViolation>,
+    /// How many violations there are, described or not. A blob can have
+    /// several.
     pub total_violations: u64,
 }
 
-impl IndexReport {
-    /// True when every stored claim matched the blob it describes.
+impl BlobIndexReport {
+    /// Whether there is no violation. A file without any indexdata and lists of
+    /// tag keys passes, since it claims nothing.
+    #[must_use]
     pub fn passed(&self) -> bool {
         self.total_violations == 0
     }
 
-    /// Build the report as a JSON value.
+    /// The command line's JSON report.
+    #[doc(hidden)]
     pub fn to_json_value(&self, file_name: &str) -> serde_json::Value {
         let violations: Vec<serde_json::Value> = self
             .violations
             .iter()
             .map(|v| {
                 serde_json::json!({
-                    "blob": v.blob_ordinal,
-                    "offset": v.file_offset,
+                    "blob": v.blob,
+                    "offset": v.offset.0,
                     "detail": v.to_string(),
                 })
             })
@@ -306,8 +360,8 @@ impl IndexReport {
         serde_json::json!({
             "file": file_name,
             "blobs": self.blobs,
-            "blobs_with_indexdata": self.blobs_with_index,
-            "blobs_with_tagdata": self.blobs_with_tagdata,
+            "blobs_with_indexdata": self.blobs_with_indexdata,
+            "blobs_with_tagdata": self.blobs_with_tag_keys,
             "blobs_unindexable": self.blobs_unindexable,
             "passed": self.passed(),
             "total_violations": self.total_violations,
@@ -315,7 +369,7 @@ impl IndexReport {
         })
     }
 
-    /// Write the human-readable summary to `out`.
+    /// Write the command line's report to `out`.
     ///
     /// Rendered into a caller-supplied writer rather than the process's
     /// stdout so a write failure - the reader of a pipe going away - comes
@@ -324,6 +378,7 @@ impl IndexReport {
     /// # Errors
     ///
     /// Returns the first error `out` reports.
+    #[doc(hidden)]
     pub fn write_human<W: std::io::Write>(
         &self,
         out: &mut W,
@@ -342,10 +397,10 @@ impl IndexReport {
         writeln!(
             out,
             "Blobs: {} ({} with indexdata, {} with tagdata, {} unindexable)",
-            self.blobs, self.blobs_with_index, self.blobs_with_tagdata, self.blobs_unindexable
+            self.blobs, self.blobs_with_indexdata, self.blobs_with_tag_keys, self.blobs_unindexable
         )?;
         if self.passed() {
-            let note = if self.blobs_with_index == 0 {
+            let note = if self.blobs_with_indexdata == 0 {
                 " (no indexdata claims to verify)"
             } else {
                 ""
@@ -361,10 +416,6 @@ impl IndexReport {
     }
 }
 
-fn bbox_array(b: &BlobBbox) -> [i32; 4] {
-    [b.min_lat, b.max_lat, b.min_lon, b.max_lon]
-}
-
 /// Compare one blob's stored metadata against what the blob actually holds.
 ///
 /// Split out from the read loop so the comparison is unit-testable against
@@ -377,7 +428,7 @@ fn diff_blob(
     stored_present: bool,
     observed: Option<&BlobIndex>,
     boxes: Option<&ObservedBoxes>,
-    out: &mut Vec<IndexViolationKind>,
+    out: &mut Vec<BlobIndexViolationKind>,
 ) {
     let Some(stored) = stored else {
         // `stored` is `None` for two very different files: one that carries no
@@ -387,34 +438,34 @@ fn diff_blob(
         // "decode the blob" - but a verifier that cannot tell them apart passes
         // the single most obviously broken input there is.
         if stored_present {
-            out.push(IndexViolationKind::MalformedIndexdata);
+            out.push(BlobIndexViolationKind::MalformedIndexdata);
         }
         return;
     };
     let Some(observed) = observed else {
-        out.push(IndexViolationKind::IndexOnUnindexableBlob);
+        out.push(BlobIndexViolationKind::IndexOnUnindexableBlob);
         return;
     };
     if stored.kind != observed.kind {
-        out.push(IndexViolationKind::Kind {
-            claimed: stored.kind.as_str(),
-            observed: observed.kind.as_str(),
+        out.push(BlobIndexViolationKind::Kind {
+            claimed: stored.kind,
+            observed: observed.kind,
         });
     }
     if stored.count != observed.count {
-        out.push(IndexViolationKind::Count {
+        out.push(BlobIndexViolationKind::Count {
             claimed: stored.count,
             observed: observed.count,
         });
     }
     if stored.min_id != observed.min_id {
-        out.push(IndexViolationKind::MinId {
+        out.push(BlobIndexViolationKind::MinId {
             claimed: stored.min_id,
             observed: observed.min_id,
         });
     }
     if stored.max_id != observed.max_id {
-        out.push(IndexViolationKind::MaxId {
+        out.push(BlobIndexViolationKind::MaxId {
             claimed: stored.max_id,
             observed: observed.max_id,
         });
@@ -444,15 +495,17 @@ fn diff_blob(
     match stored.bbox_claim(observed, boxes) {
         BboxClaim::Absent | BboxClaim::NotNodes | BboxClaim::Holds => {}
         BboxClaim::TooSmall { claimed, observed } => {
-            out.push(IndexViolationKind::BboxTooSmall {
-                claimed: bbox_array(&claimed),
-                observed: bbox_array(&observed),
-            });
+            // The scan's boxes say nothing of coverage; the one picked for a
+            // claim about the visible records leaves out the others.
+            let observed = if claimed.visible_only {
+                observed.of_visible_records()
+            } else {
+                observed
+            };
+            out.push(BlobIndexViolationKind::BboxTooSmall { claimed, observed });
         }
         BboxClaim::OutOfRange { claimed } => {
-            out.push(IndexViolationKind::BboxOutOfRange {
-                claimed: bbox_array(&claimed),
-            });
+            out.push(BlobIndexViolationKind::BboxOutOfRange { claimed });
         }
     }
 }
@@ -467,16 +520,16 @@ fn diff_blob(
 fn diff_tagdata(
     stored_bytes: Option<&[u8]>,
     observed: Option<&crate::blob_meta::TagIndex>,
-    out: &mut Vec<IndexViolationKind>,
+    out: &mut Vec<BlobIndexViolationKind>,
 ) {
     let Some(bytes) = stored_bytes else { return };
     let Some(stored) = crate::blob_meta::TagIndex::deserialize(bytes) else {
-        out.push(IndexViolationKind::MalformedTagdata);
+        out.push(BlobIndexViolationKind::MalformedTagKeys);
         return;
     };
     let Some(observed) = observed else {
         // The blob is one no tag index can describe (a mixed-kind group; a
-        // malformed payload already failed the ID scan in `check_index`), yet
+        // malformed payload already failed the ID scan in `verify_blob`), yet
         // a well-formed tag index was stored for it.
         //
         // An earlier draft returned here without reporting, on the reasoning
@@ -490,7 +543,7 @@ fn diff_tagdata(
         // carrying a valid-but-incomplete tag index, passing `check --index`,
         // and then being skipped by a `tags-filter -e amenity=...` that
         // believes the index.
-        out.push(IndexViolationKind::TagdataOnUnindexableBlob);
+        out.push(BlobIndexViolationKind::TagKeysOnUnindexableBlob);
         return;
     };
     // Both key lists are strictly ascending, so binary search is sound:
@@ -505,7 +558,7 @@ fn diff_tagdata(
         .map(std::convert::AsRef::as_ref)
         .collect();
     if let Some(first) = missing.first() {
-        out.push(IndexViolationKind::TagKeysMissing {
+        out.push(BlobIndexViolationKind::TagKeysMissing {
             missing: missing.len(),
             example: String::from_utf8_lossy(first).into_owned(),
         });
@@ -516,7 +569,7 @@ fn diff_tagdata(
         .map(std::convert::AsRef::as_ref)
         .collect();
     if let Some(first) = spurious.first() {
-        out.push(IndexViolationKind::TagKeysSpurious {
+        out.push(BlobIndexViolationKind::TagKeysSpurious {
             spurious: spurious.len(),
             example: String::from_utf8_lossy(first).into_owned(),
         });
@@ -525,9 +578,9 @@ fn diff_tagdata(
 
 /// One data blob's findings, from a frame-pool worker, folded in file order.
 struct BlobVerdict {
-    /// Ordinal among the file's OSMData blobs.
-    ordinal: u64,
-    file_offset: u64,
+    /// Ordinal in the file, the header being 0, as every error names a blob.
+    blob: u64,
+    offset: ByteOffset,
     /// The header carried a readable indexdata.
     indexed: bool,
     index_present: bool,
@@ -538,12 +591,15 @@ struct BlobVerdict {
     /// Present but unreadable indexdata is its own finding instead.
     unindexed_candidate: bool,
     /// Index findings first, then tag findings, as they are reported.
-    found: Vec<IndexViolationKind>,
+    found: Vec<BlobIndexViolationKind>,
 }
 
 /// Decode one OSMData blob (a compressed one into `block`, worker scratch)
 /// and diff its payload against its header's claims.
-fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> {
+fn verify_blob(frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> {
+    let blob = frame.id.ordinal.ok_or_else(|| {
+        crate::Error::internal("the blob index check read a frame without a blob number")
+    })?;
     // Unconditional decode: the stored metadata is under test, so it must
     // not be allowed to decide which blobs get looked at.
     // A raw payload is scanned where it lies (a lease on direct input), a
@@ -556,8 +612,7 @@ fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result
     // the key set; the ID result and the tag result stay independent (a
     // block of separate way and relation groups has no index but a complete
     // key set).
-    let malformed =
-        |e: crate::Error| e.context(format!("OsmData blob {ordinal}: malformed payload"));
+    let malformed = |e: crate::Error| e.context("malformed payload");
     let (observed, observed_tags) = crate::blob_meta::scan_index_claims(
         payload,
         frame.tagdata.is_some(),
@@ -581,13 +636,13 @@ fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result
         &mut found,
     );
     if frame.tagdata_present && frame.tagdata.is_none() {
-        found.push(IndexViolationKind::MalformedTagdata);
+        found.push(BlobIndexViolationKind::MalformedTagKeys);
     } else {
         diff_tagdata(frame.tagdata.as_deref(), observed_tags.as_ref(), &mut found);
     }
     Ok(BlobVerdict {
-        ordinal,
-        file_offset: frame.file_offset(),
+        blob,
+        offset: ByteOffset(frame.file_offset()),
         indexed: frame.index.is_some(),
         index_present: frame.index_present,
         tagdata_present: frame.tagdata_present,
@@ -597,28 +652,77 @@ fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result
     })
 }
 
-/// Decompress every OSMData blob and diff its payload against the metadata its
-/// `BlobHeader` claims.
+/// Check that what the blobs of a PBF claim about themselves is true.
 ///
-/// Reads the input front to back through one open, so it takes no pin of its
-/// own and reads a FIFO; a caller that composes it with other checks on the
-/// same input pins once and hands the pin here.
-pub fn check_index<'a>(
+/// pbfhogg stores with a blob what kind of element it holds, how many, and their
+/// lowest and highest ID. It can store a bounding box for nodes too, and in a
+/// list apart from that the keys of the tags. Its operations skip or copy blobs by
+/// this without decoding them. Where it is wrong they can give a wrong result
+/// without an error, unless they are told not to believe it.
+///
+/// This decodes every blob and compares. It believes no claim, so unlike the
+/// other checks it never stops at a false one:
+/// [`BlobIndexViolationKind`] is what it can find. The kind, the number and the
+/// IDs have to be exact. The bounding box has to be large enough.
+///
+/// It does not check that the elements are in order, which is what
+/// [`check_ids`](crate::inspect::check_ids) is for, or what the header claims.
+/// To repair a file, write it anew with `pbfhogg::transform::reindex`. That
+/// refuses a file with a blob that no indexdata can be right for.
+///
+/// # Input
+///
+/// The input is read once, from the start to the end, and need not be a regular
+/// file. It needs no indexdata.
+///
+/// # Errors
+///
+/// The [errors every operation shares](crate::inspect#errors). A blob that
+/// cannot be decompressed, or read as far as the comparison needs it, is an
+/// error and not a violation. Not all of a blob is read, so that there is no
+/// error does not mean that all of it can be decoded.
+///
+/// # Example
+///
+/// Print what is wrong, if anything.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::inspect::{CheckBlobIndexesOptions, check_blob_indexes};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let report = check_blob_indexes(
+///     Path::new("denmark.osm.pbf"),
+///     &CheckBlobIndexesOptions::default(),
+///     host,
+/// )?;
+/// for violation in &report.violations {
+///     println!("{violation}");
+/// }
+/// println!("{} violations", report.total_violations);
+/// # Ok(())
+/// # }
+/// ```
+// One open, so no pin is taken here; a caller's is opened through as it is.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub fn check_blob_indexes<'a>(
     input: impl Into<InputSource<'a>>,
-    opts: &CheckIndexOptions,
+    options: &CheckBlobIndexesOptions,
     host: &crate::host::Host,
-) -> Result<IndexReport> {
+) -> Result<BlobIndexReport> {
     let host = &host.enter()?;
     let input = input.into();
     host.invocation
-        .decided(|| check_index_inner(input, opts, host))
+        .decided(|| check_blob_indexes_inner(input, options, host))
 }
 
-fn check_index_inner(
+fn check_blob_indexes_inner(
     input: InputSource<'_>,
-    opts: &CheckIndexOptions,
+    opts: &CheckBlobIndexesOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<IndexReport> {
+) -> Result<BlobIndexReport> {
     let path = input.path();
     // Direct input leases each body out of the aligned extents it was read
     // into, so no body is copied; buffered input keeps the owned frame
@@ -627,7 +731,7 @@ fn check_index_inner(
     // doubles only once 2 MiB or more are in flight (see
     // reference/performance/check.md).
     #[cfg(feature = "linux-direct-io")]
-    if opts.direct_io {
+    if opts.direct_reads {
         let source = FileReader::open_direct_extents(input, &host.invocation)?;
         let mut frames = Frames::of_input(source, path, host);
         let report = index_walk(&mut frames, path, opts, host, Frames::next_leased);
@@ -635,7 +739,7 @@ fn check_index_inner(
         return report;
     }
     let mut frames = Frames::of_file_input(
-        FileReader::open_in(input, opts.direct_io, &host.invocation)?,
+        FileReader::open_in(input, opts.direct_reads, &host.invocation)?,
         path,
         host,
     );
@@ -649,16 +753,16 @@ fn check_index_inner(
 fn index_walk<S>(
     frames: &mut Frames<S>,
     path: &std::path::Path,
-    opts: &CheckIndexOptions,
+    opts: &CheckBlobIndexesOptions,
     host: &crate::host::Entered<'_>,
     mut next: impl FnMut(&mut Frames<S>) -> Result<Option<LeasedFrame>>,
-) -> Result<IndexReport> {
+) -> Result<BlobIndexReport> {
     // The verifier is exempt from the command-input refusal of a partially
     // indexed file: reporting it, as a violation, is part of its job.
     frames.accept_partial_index();
-    let mut report = IndexReport::default();
+    let mut report = BlobIndexReport::default();
     // The first data blob with no indexdata, for the partial-index verdict.
-    let mut first_unindexed: Option<(u64, u64)> = None;
+    let mut first_unindexed: Option<(u64, ByteOffset)> = None;
     let mut has_readable_index = false;
 
     host.invocation.marker("CHECK_INDEX_START");
@@ -678,7 +782,6 @@ fn index_walk<S>(
     // input); each data blob's decompression and scan run on the frame pool,
     // and the verdicts are folded here in file order, so the report is the
     // one a sequential loop builds.
-    let mut data_ordinal = 0_u64;
     crate::read::frame_pool::map_walk_ordered(
         frames,
         next,
@@ -688,29 +791,25 @@ fn index_walk<S>(
             if !matches!(frame.blob_type, BlobKind::OsmData) {
                 return None;
             }
-            let ordinal = data_ordinal;
-            data_ordinal += 1;
-            Some((ordinal, frame))
+            Some(frame)
         },
         Vec::new,
-        |block: &mut Vec<u8>, (ordinal, frame): (u64, LeasedFrame)| {
-            verify_blob(ordinal, &frame, block)
-        },
+        |block: &mut Vec<u8>, frame: LeasedFrame| verify_blob(&frame, block),
         |verdict: BlobVerdict| {
             report.blobs += 1;
-            report.blobs_with_index += u64::from(verdict.index_present);
+            report.blobs_with_indexdata += u64::from(verdict.index_present);
             has_readable_index |= verdict.indexed;
-            report.blobs_with_tagdata += u64::from(verdict.tagdata_present);
+            report.blobs_with_tag_keys += u64::from(verdict.tagdata_present);
             report.blobs_unindexable += u64::from(verdict.unindexable);
             if verdict.unindexed_candidate && first_unindexed.is_none() {
-                first_unindexed = Some((verdict.ordinal, verdict.file_offset));
+                first_unindexed = Some((verdict.blob, verdict.offset));
             }
             for kind in verdict.found {
                 report.total_violations += 1;
-                if opts.max_errors == 0 || report.violations.len() < opts.max_errors {
-                    report.violations.push(IndexViolation {
-                        blob_ordinal: verdict.ordinal,
-                        file_offset: verdict.file_offset,
+                if super::has_room(report.violations.len(), opts.max_violations) {
+                    report.violations.push(BlobIndexViolation {
+                        blob: verdict.blob,
+                        offset: verdict.offset,
                         kind,
                     });
                 }
@@ -720,20 +819,22 @@ fn index_walk<S>(
     )?;
     host.invocation.marker("CHECK_INDEX_END");
 
-    if let Some((blob_ordinal, file_offset)) = first_unindexed
+    if let Some((blob, offset)) = first_unindexed
         && has_readable_index
     {
         report.total_violations += 1;
         // Keep the file-wide coverage finding visible even when earlier
         // per-blob findings filled the cap. The total still counts them all.
-        if opts.max_errors != 0 && report.violations.len() == opts.max_errors {
+        if !super::has_room(report.violations.len(), opts.max_violations) {
             report.violations.pop();
         }
-        report.violations.push(IndexViolation {
-            blob_ordinal,
-            file_offset,
-            kind: IndexViolationKind::MissingAmongIndexed,
-        });
+        if super::has_room(report.violations.len(), opts.max_violations) {
+            report.violations.push(BlobIndexViolation {
+                blob,
+                offset,
+                kind: BlobIndexViolationKind::MissingAmongIndexed,
+            });
+        }
     }
 
     Ok(report)
@@ -743,7 +844,6 @@ fn index_walk<S>(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::ElementKind;
     use crate::blob_meta::scan_block_tags;
 
     fn idx(kind: ElementKind, min_id: i64, max_id: i64, count: u64) -> BlobIndex {
@@ -763,7 +863,7 @@ mod tests {
         stored: Option<&BlobIndex>,
         stored_present: bool,
         observed: Option<&BlobIndex>,
-        out: &mut Vec<IndexViolationKind>,
+        out: &mut Vec<BlobIndexViolationKind>,
     ) {
         let boxes = observed.map(|o| {
             let extent = o.bbox.map_or(crate::blob_meta::Extent::Unbounded, |b| {
@@ -801,9 +901,19 @@ mod tests {
         // The same words claimed for every record do not hold.
         assert_eq!(
             check(visible, &boxes),
-            vec![IndexViolationKind::BboxTooSmall {
-                claimed: [0, 10, 0, 10],
-                observed: [0, 2_147_483_647, 0, 2_147_483_647],
+            vec![BlobIndexViolationKind::BboxTooSmall {
+                claimed: visible,
+                observed: all,
+            }]
+        );
+        // A claim about the visible records that leaves one out is shown the
+        // box of those records, and that it is.
+        let narrow = BlobBbox::new(5, 10, 0, 10).of_visible_records();
+        assert_eq!(
+            check(narrow, &boxes),
+            vec![BlobIndexViolationKind::BboxTooSmall {
+                claimed: narrow,
+                observed: visible.of_visible_records(),
             }]
         );
         // Every record deleted: any visible-records box holds, an
@@ -815,9 +925,7 @@ mod tests {
         assert!(check(visible.of_visible_records(), &deleted).is_empty());
         assert_eq!(
             check(visible, &deleted),
-            vec![IndexViolationKind::BboxOutOfRange {
-                claimed: [0, 10, 0, 10],
-            }]
+            vec![BlobIndexViolationKind::BboxOutOfRange { claimed: visible }]
         );
     }
 
@@ -843,10 +951,7 @@ mod tests {
 
         let (observed, _) = crate::blob_meta::scan_index_claims(&raw, false, true).unwrap();
         let (observed, boxes) = observed.unwrap();
-        assert_eq!(
-            observed.bbox.as_ref().map(bbox_array),
-            Some([-3, 10, 5, 20])
-        );
+        assert_eq!(observed.bbox, Some(BlobBbox::new(-3, 10, 5, 20)));
         assert!(boxes.is_some());
     }
 
@@ -907,17 +1012,17 @@ mod tests {
         let observed = idx(ElementKind::Way, 10, 20, 5);
         let mut out = Vec::new();
         diff_blob(Some(&stored), true, Some(&observed), &mut out);
-        assert!(out.contains(&IndexViolationKind::Count {
+        assert!(out.contains(&BlobIndexViolationKind::Count {
             claimed: 1_000_005,
             observed: 5
         }));
-        assert!(out.contains(&IndexViolationKind::MaxId {
+        assert!(out.contains(&BlobIndexViolationKind::MaxId {
             claimed: 1_000_020,
             observed: 20
         }));
         assert!(
             !out.iter()
-                .any(|v| matches!(v, IndexViolationKind::Kind { .. })),
+                .any(|v| matches!(v, BlobIndexViolationKind::Kind { .. })),
             "--corrupt-indexdata deliberately preserves the kind, so a kind \
              violation here would mean the comparison is not field-specific"
         );
@@ -933,9 +1038,9 @@ mod tests {
         diff_blob(Some(&stored), true, Some(&observed), &mut out);
         assert_eq!(
             out,
-            vec![IndexViolationKind::Kind {
-                claimed: "relation",
-                observed: "way"
+            vec![BlobIndexViolationKind::Kind {
+                claimed: ElementKind::Relation,
+                observed: ElementKind::Way,
             }],
             "the kind rotation must be the only thing reported"
         );
@@ -946,7 +1051,7 @@ mod tests {
         let stored = idx(ElementKind::Way, 10, 20, 5);
         let mut out = Vec::new();
         diff_blob(Some(&stored), true, None, &mut out);
-        assert_eq!(out, vec![IndexViolationKind::IndexOnUnindexableBlob]);
+        assert_eq!(out, vec![BlobIndexViolationKind::IndexOnUnindexableBlob]);
 
         // Passing counterpart: no stored index over the same unindexable blob
         // is the ordinary "this file has no indexdata" case.
@@ -976,9 +1081,9 @@ mod tests {
         diff_blob(Some(&stored), true, Some(&observed), &mut out);
         assert_eq!(
             out,
-            vec![IndexViolationKind::BboxTooSmall {
-                claimed: [0, 100, 0, 100],
-                observed: [-10, 90, 10, 90],
+            vec![BlobIndexViolationKind::BboxTooSmall {
+                claimed: BlobBbox::new(0, 100, 0, 100),
+                observed: BlobBbox::new(-10, 90, 10, 90),
             }]
         );
     }
@@ -1013,9 +1118,9 @@ mod tests {
         diff_blob(Some(&narrow), true, Some(&observed), &mut out);
         assert_eq!(
             out,
-            vec![IndexViolationKind::BboxTooSmall {
-                claimed: [20, 90, 10, 90],
-                observed: [10, 90, 10, 90],
+            vec![BlobIndexViolationKind::BboxTooSmall {
+                claimed: BlobBbox::new(20, 90, 10, 90),
+                observed: BlobBbox::new(10, 90, 10, 90),
             }]
         );
     }
@@ -1031,8 +1136,8 @@ mod tests {
         diff_blob(Some(&stored), true, Some(&boxless), &mut out);
         assert_eq!(
             out,
-            vec![IndexViolationKind::BboxOutOfRange {
-                claimed: [i32::MIN, i32::MAX, i32::MIN, i32::MAX],
+            vec![BlobIndexViolationKind::BboxOutOfRange {
+                claimed: BlobBbox::new(i32::MIN, i32::MAX, i32::MIN, i32::MAX),
             }],
             "even the full-domain box cannot contain such a coordinate"
         );
@@ -1048,9 +1153,9 @@ mod tests {
         diff_blob(Some(&stored), true, Some(&ways), &mut out);
         assert_eq!(
             out,
-            vec![IndexViolationKind::Kind {
-                claimed: "node",
-                observed: "way"
+            vec![BlobIndexViolationKind::Kind {
+                claimed: ElementKind::Node,
+                observed: ElementKind::Way,
             }]
         );
     }
@@ -1059,7 +1164,7 @@ mod tests {
     fn malformed_tagdata_is_reported_but_absent_tagdata_is_not() {
         let mut out = Vec::new();
         diff_tagdata(Some(&[0xFF, 0x00, 0x00]), None, &mut out);
-        assert_eq!(out, vec![IndexViolationKind::MalformedTagdata]);
+        assert_eq!(out, vec![BlobIndexViolationKind::MalformedTagKeys]);
 
         let mut out = Vec::new();
         diff_tagdata(None, None, &mut out);
@@ -1081,7 +1186,7 @@ mod tests {
         diff_blob(None, true, Some(&observed), &mut out);
         assert_eq!(
             out,
-            vec![IndexViolationKind::MalformedIndexdata],
+            vec![BlobIndexViolationKind::MalformedIndexdata],
             "indexdata that is present but unreadable is a violation"
         );
 
@@ -1161,7 +1266,7 @@ mod tests {
         diff_tagdata(Some(&stored), scan_block_tags(&block).as_ref(), &mut out);
         assert_eq!(
             out,
-            vec![IndexViolationKind::TagdataOnUnindexableBlob],
+            vec![BlobIndexViolationKind::TagKeysOnUnindexableBlob],
             "a tag index over a blob that cannot be indexed must be reported \
              on its own, not only when indexdata happens to be present too"
         );

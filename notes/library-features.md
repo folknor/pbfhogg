@@ -9,8 +9,8 @@ In 0.7, turning the default `commands` off still compiles most commands. PR 5
 `geocode-reader` and `commands`; `geocode-builder` and the command groups
 followed. The entry points of `changes`, `subset` and `transform` are documented, in
 `pbfhogg::changes`, `pbfhogg::subset` and `pbfhogg::transform`. Of `inspect`,
-counting tags and the digest are, in `pbfhogg::inspect`. The commands `check`
-and `inspect` and the group `geojson` are not yet.
+counting tags, the digest and the checks are, in `pbfhogg::inspect`. The command
+`inspect` and the group `geojson` are not yet.
 
 ## Layout
 
@@ -85,7 +85,7 @@ sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
 These were steps 1 to 6 and 8 to 10. Of step 7, `changes`, `subset` and
 `transform` are done. `degrade` has no documented function (ADR-0012). Of
-`inspect`, `count_tags` and `digest` are done.
+`inspect`, `count_tags`, `digest` and the five checks are done.
 
 Still to do:
 
@@ -93,19 +93,9 @@ Still to do:
    `geojson`. ADR-0012 has the shape they share, and `crates/lib/src/changes.rs`,
    `subset.rs`, `transform.rs` and `inspect.rs` are the examples to follow.
 
-   What remains of `inspect`, each part an item of its own:
-   - `check`: today `verify_ids`, `check_refs`, `check_ids_and_refs`,
-     `check_index` and `check_locations`, in `commands/check`. They belong
-     together, since they share the difference between a check that ran to the
-     end, with or without findings, one that stopped (`CheckOutcome`,
-     `StoppedCheck`) and an error. `check_index` reports faults of the indexdata
-     as findings; the others stop at a partial index, or at a false kind claim
-     if they decode the blob (`check_locations` only at a blob that claims
-     ways). So the shared list of errors in `inspect.rs` must
-     not promise an error for either. The combined check shares the reading
-     but has an outcome for each half, and the references can end in an error
-     beside a finished ID report (`commands/check/pair.rs`). `pbfhogg::check` is
-     still a hidden re-export at the crate root;
+   What remains of `inspect`, each part an item of its own. The shared list of
+   errors in `inspect.rs` must not promise an error for a partial index or a
+   false kind claim, since the checks report those or stop at them:
    - showing one element (`show_element_to`, which prints it and returns
      whether it was found) and the statistics of node coordinates
      (`node_stats`). They do not depend on the report;

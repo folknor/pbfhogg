@@ -1,71 +1,70 @@
-//! `check` command: integrity checks over a PBF file.
+//! Checks of a PBF: its IDs ([`verify_ids`]), its references ([`refs`]), both
+//! over one read ([`pair`]), its blob indexes ([`index`]) and the locations its
+//! ways carry ([`locations`]). `crate::inspect` is their public path.
 //!
-//! Four modes selected by CLI flags:
-//! - `--refs`: referential integrity (way refs, relation members) via [`refs::check_refs`].
-//! - `--ids`: ID ordering via [`verify_ids::verify_ids`], which proves
-//!   uniqueness only for a kind found ordered; `--full` adds the duplicate
-//!   pass that proves it for every kind.
-//! - `--index`: blob-level sidecar metadata (`indexdata`, `tagdata`) against
-//!   the blobs themselves, via [`index::check_index`]. Opt-in rather than part
-//!   of the default pair, because it decompresses the whole file.
-//! - `--locations`: a LocationsOnWays file's inline way-node coordinates
-//!   against its node records, via [`locations::check_locations`]. Opt-in for
-//!   the same reason, and because it only applies to such files.
-//!
-//! The default pair, `--ids` with `--refs`, reads an indexed file once for
-//! both through [`pair::check_ids_and_refs`].
+//! The command line runs the first two by default. The other two are opt-in
+//! there, because each decompresses the whole file, and because the last
+//! applies only to a file with locations on its ways.
 
-pub mod index;
-pub mod locations;
-pub mod pair;
-pub mod refs;
-pub mod verify_ids;
+pub(crate) mod index;
+pub(crate) mod locations;
+pub(crate) mod pair;
+pub(crate) mod refs;
+pub(crate) mod verify_ids;
 
-/// How a check over a file ended: it ran to completion, or it stopped at a
-/// blob that leaves it nothing true to compute from ([`StopReason`]).
+use crate::ByteOffset;
+
+/// How a check ended, when it did not fail with an error.
 ///
-/// `--refs`, `--ids` and `--locations` route blobs by their claimed kind, so
-/// a contradiction invalidates the partition every later finding would be
-/// computed from: a stopped check carries the reason and nothing else, no
-/// counts and no earlier findings, which may already be false (a node hidden
-/// in a blob claiming relations makes a way's reference to it look missing
-/// before the relation phase finds the lie). The file fails the check (exit
-/// 1): a false claim is a definite answer to "is this file right?", the one
-/// `check --index` gives for the same file.
-///
-/// A partially indexed file stops these checks too, rather than being
-/// refused as other command inputs refuse it: their walks still compute
-/// nothing over the mixture (the command input contract, ruled 2026-10-26,
-/// stands), but `check` answers "is this file right?", and a file the
-/// commands refuse is a definite negative answer. It is a policy verdict,
-/// not a proof that a claim is false: even a blob no index can describe
-/// (empty, or mixed kinds) must not lack indexdata among indexed ones.
-/// `check --index` reports that mixture as a coverage violation.
-/// Stopping instead of refusing is what lets
-/// the other selected checks, `--index` included, still run and report.
-#[derive(Debug)]
+/// A check that returns `Ok` has an answer, and the answer can be that the file
+/// is wrong. [`passed`](CheckOutcome::passed) tells.
+// `--refs`, `--ids` and `--locations` route blobs by their claimed kind, so
+// a contradiction invalidates the partition every later finding would be
+// computed from: a stopped check carries the reason and nothing else, no
+// counts and no earlier findings, which may already be false (a node hidden
+// in a blob claiming relations makes a way's reference to it look missing
+// before the relation phase finds the lie). The file fails the check (exit
+// 1): a false claim is a definite answer to "is this file right?", the one
+// `check --index` gives for the same file.
+//
+// A partially indexed file stops these checks too, rather than being
+// refused as other command inputs refuse it: their walks still compute
+// nothing over the mixture (the command input contract, ruled 2026-10-26,
+// stands), but `check` answers "is this file right?", and a file the
+// commands refuse is a definite negative answer. It is a policy verdict,
+// not a proof that a claim is false: even a blob no index can describe
+// (empty, or mixed kinds) must not lack indexdata among indexed ones.
+// `check --index` reports that mixture as a coverage violation.
+// Stopping instead of refusing is what lets
+// the other selected checks, `--index` included, still run and report.
+#[must_use = "a file that fails a check is not an error"]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome<R> {
-    /// The check ran over the whole file; `R` is its report.
+    /// The check was made to its end. The report has what it found, faults
+    /// included.
     Complete(R),
-    /// The check stopped; see [`StoppedCheck::reason`].
+    /// The check stopped at a blob, because what it would have found from there
+    /// on could be false. The file did not pass, and there is no report: what
+    /// had been found until then could be false too.
     Stopped(StoppedCheck),
 }
 
 impl<R> CheckOutcome<R> {
-    /// The complete report, or `None` for a stopped check.
-    pub fn complete(self) -> Option<R> {
+    /// The report, or `None` if the check stopped.
+    #[must_use]
+    pub fn report(&self) -> Option<&R> {
         match self {
             Self::Complete(report) => Some(report),
             Self::Stopped(_) => None,
         }
     }
 
-    /// Whether the check passed: complete, and `passed` says so of its
-    /// report. A stopped check never passes.
-    pub fn passed(&self, passed: impl FnOnce(&R) -> bool) -> bool {
+    /// The report by value, or `None` if the check stopped.
+    #[must_use]
+    pub fn into_report(self) -> Option<R> {
         match self {
-            Self::Complete(report) => passed(report),
-            Self::Stopped(_) => false,
+            Self::Complete(report) => Some(report),
+            Self::Stopped(_) => None,
         }
     }
 
@@ -84,27 +83,59 @@ impl<R> CheckOutcome<R> {
 }
 
 /// Why a check stopped.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    /// A blob's decoded elements contradict its indexdata kind claim: the
-    /// claim and one foreign kind the blob holds.
+    /// A blob holds another kind of element than its indexdata claims.
     KindContradiction(crate::KindContradiction),
-    /// The file carries indexdata on some data blobs and not others; the
-    /// blob named is the first data blob without readable indexdata.
+    /// Some of the blobs have indexdata that can be read, and this one has
+    /// none. That is no proof of a false claim, but most operations of pbfhogg
+    /// refuse such a file.
     PartiallyIndexed,
 }
 
-/// Where a check stopped and why.
-#[derive(Debug, Clone)]
+/// Where a check stopped, and why.
+///
+/// As text it is one sentence, such as `blob 7 at byte offset 1234 claims way
+/// elements but holds node elements; its claimed-kind partition is invalid`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoppedCheck {
     /// What stopped it.
     pub reason: StopReason,
-    /// The input the blob is in, when known.
-    pub path: Option<std::path::PathBuf>,
-    /// 0-based ordinal of the blob in the file, when known.
+    /// Which blob of the file it is about, where known. The header is blob 0.
+    ///
+    /// With [`PartiallyIndexed`](StopReason::PartiallyIndexed), it is the first
+    /// one without indexdata that can be read. With several false claims in a
+    /// file, which one is named can differ from run to run.
     pub blob: Option<u64>,
-    /// Byte offset of the blob's frame, when known.
-    pub offset: Option<u64>,
+    /// Where the blob starts in the file, where known.
+    pub offset: Option<ByteOffset>,
+}
+
+impl std::fmt::Display for StoppedCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("blob")?;
+        if let Some(blob) = self.blob {
+            write!(f, " {blob}")?;
+        }
+        if let Some(ByteOffset(offset)) = self.offset {
+            write!(f, " at byte offset {offset}")?;
+        }
+        match self.reason {
+            StopReason::KindContradiction(contradiction) => write!(
+                f,
+                " claims {} elements but holds {} elements; its claimed-kind partition is \
+                 invalid",
+                contradiction.claimed, contradiction.found
+            ),
+            StopReason::PartiallyIndexed => write!(
+                f,
+                " has no indexdata, but other data blobs carry it; the file is partially \
+                 indexed, which this check does not accept"
+            ),
+        }
+    }
 }
 
 impl StoppedCheck {
@@ -118,46 +149,16 @@ impl StoppedCheck {
         };
         Some(Self {
             reason,
-            path: error.source_path().map(std::path::Path::to_path_buf),
             blob: error.blob_index(),
-            offset: error.byte_offset().map(|offset| offset.0),
+            offset: error.byte_offset(),
         })
-    }
-
-    /// The kind contradiction, when that is what stopped the check.
-    pub fn contradiction(&self) -> Option<crate::KindContradiction> {
-        match self.reason {
-            StopReason::KindContradiction(contradiction) => Some(contradiction),
-            StopReason::PartiallyIndexed => None,
-        }
-    }
-
-    /// The one-line reason, prefixed with the check's name (`"Reference
-    /// check"`, `"ID check"`, `"Location check"`).
-    pub fn describe(&self, check: &str) -> String {
-        let mut place = String::new();
-        if let Some(blob) = self.blob {
-            place.push_str(&format!(" {blob}"));
-        }
-        if let Some(offset) = self.offset {
-            place.push_str(&format!(" at byte offset {offset}"));
-        }
-        match self.reason {
-            StopReason::KindContradiction(contradiction) => format!(
-                "{check} stopped: blob{place} claims {} elements but holds {} elements; \
-                 its claimed-kind partition is invalid",
-                contradiction.claimed, contradiction.found
-            ),
-            StopReason::PartiallyIndexed => format!(
-                "{check} stopped: blob{place} has no indexdata, but other data blobs carry \
-                 it; the file is partially indexed, which this check does not accept"
-            ),
-        }
     }
 
     /// The JSON form a stopped check reports in place of its report: the
     /// reason under `kind_contradiction` or `partially_indexed`.
+    #[doc(hidden)]
     pub fn to_json_value(&self, file_name: &str) -> serde_json::Value {
+        let offset = self.offset.map(|offset| offset.0);
         match self.reason {
             StopReason::KindContradiction(contradiction) => serde_json::json!({
                 "file": file_name,
@@ -167,7 +168,7 @@ impl StoppedCheck {
                     "claimed": contradiction.claimed.as_str(),
                     "found": contradiction.found.as_str(),
                     "blob": self.blob,
-                    "offset": self.offset,
+                    "offset": offset,
                 },
             }),
             StopReason::PartiallyIndexed => serde_json::json!({
@@ -176,10 +177,25 @@ impl StoppedCheck {
                 "passed": false,
                 "partially_indexed": {
                     "blob": self.blob,
-                    "offset": self.offset,
+                    "offset": offset,
                 },
             }),
         }
+    }
+}
+
+/// Whether a list of `len` details takes one more under `limit`, `None` being
+/// no limit.
+pub(super) fn has_room(len: usize, limit: Option<usize>) -> bool {
+    limit.is_none_or(|limit| len < limit)
+}
+
+/// How a check that can be told to distrust indexdata treats the claims.
+pub(super) fn kind_claims(distrust: bool) -> crate::scan::classify::KindClaims {
+    if distrust {
+        crate::scan::classify::KindClaims::Ignored
+    } else {
+        crate::scan::classify::KindClaims::Refuse
     }
 }
 

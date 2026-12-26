@@ -24,7 +24,7 @@
 //! `(0, 0)`, the placeholder `--ignore-missing-nodes` writes), so a pass on a
 //! file that verified little says so.
 //!
-//! With `agreement` set the check additionally requires every inline copy of
+//! With `require_agreement` set the check additionally requires every inline copy of
 //! such a node's coordinate to be the same, and reports each absent node whose
 //! references disagree. That establishes consistency, not freshness: if every
 //! way referencing an omitted node carries the same stale coordinate, nothing
@@ -77,10 +77,10 @@
 //! for a planet's node IDs) and its rank index, which follow the number of
 //! distinct IDs; each worker's decompressed blob (validated where it lies,
 //! never copied) and a fixed ID batch (`CHECK_LOCATIONS_KEY_BATCH`); and the retained violation
-//! details. With a non-zero `max_errors`, each completed per-blob list and
-//! the report hold at most `max_errors` entries, while an accumulator
-//! still collecting holds up to `max(2 * max_errors, 64)` before it trims
-//! back; with `max_errors` zero every violation is kept. Way scanning streams one reference
+//! details. With a `max_violations`, each completed per-blob list and
+//! the report hold at most that many entries, while an accumulator
+//! still collecting holds up to twice that, or 64, before it trims
+//! back; without a limit every violation is kept. Way scanning streams one reference
 //! at a time, so a long way costs no worker memory. No scratch disk is used.
 
 mod compressed;
@@ -114,83 +114,136 @@ use self::store::{
     NodeWord, SlotState, in_partition, join_word, lowest_id_with_rank_at_least, range_meets,
 };
 
-/// Options for [`check_locations`].
+/// Options of [`check_way_locations`].
 #[derive(Debug, Clone, Copy)]
-pub struct CheckLocationsOptions {
-    /// Maximum number of violation details to retain in the report. Zero
-    /// means unlimited. Scanning and exact counting continue past it; see the
-    /// module docs for what it bounds in flight.
-    pub max_errors: usize,
+pub struct CheckWayLocationsOptions {
+    /// Require that all ways agree on the location of a node that the file does
+    /// not contain.
+    ///
+    /// There is nothing else to compare such a location with, and without this
+    /// it is only counted. Even with this, one that is wrong in the same way
+    /// everywhere is not found. It takes one more read of the ways, and more
+    /// memory, or more reads: in the usual file most nodes that ways use are
+    /// not there.
+    pub require_agreement: bool,
+    /// How many violations to describe in
+    /// [`violations`](WayLocationReport::violations). `None` is all, `Some(0)`
+    /// none, and the default 100. All are counted.
+    pub max_violations: Option<usize>,
     /// Accepted and has no effect: the parallel readers pread unaligned blob
     /// ranges. Kept as the place O_DIRECT reaches once those reads take it.
-    pub direct_io: bool,
-    /// Also require the inline coordinates of every node the file does not
-    /// contain to agree across all references to it. See the module docs for
-    /// what it establishes and what it costs.
-    pub agreement: bool,
+    #[doc(hidden)]
+    pub direct_reads: bool,
     /// Bytes one partition's coordinate store may take. `None` derives it
     /// from the host's available memory. Store size depends on how closely
     /// nearby ranks' coordinates pack. A smaller budget can require more
     /// passes over the way blobs. See the module docs for the rest of the
-    /// run's memory.
+    /// run's memory. For tests of the partitioning.
+    #[doc(hidden)]
     pub store_budget_bytes: Option<u64>,
     /// Bytes the up-front pass may keep as node projections, so the store
     /// build joins those blobs' records without decoding them again. `None`
     /// derives it from the host's available memory and the store budget;
     /// `Some(0)` replays every node blob from the file. Changes the cost
-    /// figures, never the answer.
+    /// figures, never the answer. For tests of the partitioning.
+    #[doc(hidden)]
     pub projection_budget_bytes: Option<u64>,
 }
 
-/// An e7 coordinate as `(latitude, longitude)`.
-pub type E7 = (i32, i32);
-
-/// One way a file's inline locations are wrong.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LocationViolationKind {
-    /// A way's inline coordinate for a node differs from that node's record.
-    Mismatch {
-        way_id: i64,
-        node_id: i64,
-        /// Position of the reference within the way, from 0.
-        position: u64,
-        inline: E7,
-        node: E7,
-    },
-    /// A way's inline coordinate lies outside the geographic domain.
-    /// libosmium's undefined location is one.
-    InvalidInline {
-        way_id: i64,
-        node_id: i64,
-        position: u64,
-        /// Exact value in nanodegrees.
-        lat_nano: i128,
-        lon_nano: i128,
-    },
-    /// A way has node references but no coordinate arrays.
-    WayWithoutLocations { way_id: i64 },
-    /// Two or more records of one node carry different coordinates (and none
-    /// an invalid one), so the node has no single location to compare with.
-    ConflictingNode { node_id: i64 },
-    /// A node record's coordinate lies outside the geographic domain.
-    InvalidNodeRecord {
-        node_id: i64,
-        lat_nano: i128,
-        lon_nano: i128,
-    },
-    /// Agreement mode: the file has no record of this node and the ways
-    /// referencing it carry at least two different coordinates for it.
-    DisagreeingRefs { node_id: i64 },
+impl Default for CheckWayLocationsOptions {
+    fn default() -> Self {
+        Self {
+            require_agreement: false,
+            max_violations: Some(crate::tunables::CHECK_MAX_VIOLATIONS),
+            direct_reads: false,
+            store_budget_bytes: None,
+            projection_budget_bytes: None,
+        }
+    }
 }
 
-/// One violation, located where the file allows it.
+/// An e7 coordinate as `(latitude, longitude)`.
+type E7 = (i32, i32);
+
+/// What is wrong with the location of a node, in a way or in the node itself.
+///
+/// Locations that can be compared are the latitude and the longitude, in units
+/// of 10^-7 degrees, cut to that. Those outside of the world are exact, in units
+/// of 10^-9 degrees.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocationViolation {
-    /// Ordinal of the blob holding the element, for the element-level
-    /// violations; `None` for the node-level ones found by ID.
-    pub blob_ordinal: Option<u64>,
-    pub kind: LocationViolationKind,
+#[non_exhaustive]
+pub enum WayLocationViolationKind {
+    /// A way has another location for a node than the node itself.
+    Mismatch {
+        /// The way.
+        way_id: i64,
+        /// The node.
+        node_id: i64,
+        /// Which node of the way it is, counted from 0.
+        position: u64,
+        /// The location in the way.
+        inline: (i32, i32),
+        /// The location of the node.
+        node: (i32, i32),
+    },
+    /// A way has a location for a node that is outside of the world. Some
+    /// programs write one for a node whose location they do not know.
+    // libosmium's undefined location, `2147483647` on both axes.
+    InvalidInline {
+        /// The way.
+        way_id: i64,
+        /// The node.
+        node_id: i64,
+        /// Which node of the way it is, counted from 0.
+        position: u64,
+        /// The latitude.
+        lat_nano: i128,
+        /// The longitude.
+        lon_nano: i128,
+    },
+    /// A way has nodes and no locations.
+    WayWithoutLocations {
+        /// The way.
+        way_id: i64,
+    },
+    /// A node is in the file more than once, with different locations, all of
+    /// them in the world. The locations in ways are then not compared with it.
+    ConflictingNode {
+        /// The node.
+        node_id: i64,
+    },
+    /// The location of a node is outside of the world. The locations in ways
+    /// are then not compared with it.
+    InvalidNodeRecord {
+        /// The node.
+        node_id: i64,
+        /// The latitude.
+        lat_nano: i128,
+        /// The longitude.
+        lon_nano: i128,
+    },
+    /// The file does not contain this node, and the ways have different
+    /// locations for it. Only with
+    /// [`require_agreement`](CheckWayLocationsOptions::require_agreement).
+    DisagreeingRefs {
+        /// The node.
+        node_id: i64,
+    },
+}
+
+/// A fault that [`check_way_locations`] found.
+///
+/// As text it is one line that names the elements and the fault.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WayLocationViolation {
+    /// Which blob of the file the way or the node is in. The header is blob 0.
+    /// `None` for a fault of more than one element:
+    /// [`ConflictingNode`](WayLocationViolationKind::ConflictingNode) and
+    /// [`DisagreeingRefs`](WayLocationViolationKind::DisagreeingRefs).
+    pub blob: Option<u64>,
+    /// What is wrong.
+    pub kind: WayLocationViolationKind,
     /// Total order the retained details are chosen and listed by: category,
     /// then position in the file or node ID. Independent of worker timing and
     /// of how many partitions the run used.
@@ -209,10 +262,10 @@ fn fmt_pair(f: &mut std::fmt::Formatter<'_>, (lat, lon): E7) -> std::fmt::Result
     fmt_e7(f, lon)
 }
 
-impl std::fmt::Display for LocationViolation {
+impl std::fmt::Display for WayLocationViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
-            LocationViolationKind::Mismatch {
+            WayLocationViolationKind::Mismatch {
                 way_id,
                 node_id,
                 position,
@@ -224,7 +277,7 @@ impl std::fmt::Display for LocationViolation {
                 f.write_str(", node record ")?;
                 fmt_pair(f, *node)
             }
-            LocationViolationKind::InvalidInline {
+            WayLocationViolationKind::InvalidInline {
                 way_id,
                 node_id,
                 position,
@@ -235,13 +288,13 @@ impl std::fmt::Display for LocationViolation {
                 "w{way_id} ref {position} (n{node_id}): inline coordinate outside \
                  the geographic domain (lat {lat_nano}, lon {lon_nano} nanodegrees)"
             ),
-            LocationViolationKind::WayWithoutLocations { way_id } => {
+            WayLocationViolationKind::WayWithoutLocations { way_id } => {
                 write!(f, "w{way_id}: node references without inline coordinates")
             }
-            LocationViolationKind::ConflictingNode { node_id } => {
+            WayLocationViolationKind::ConflictingNode { node_id } => {
                 write!(f, "n{node_id}: node records disagree about its coordinate")
             }
-            LocationViolationKind::InvalidNodeRecord {
+            WayLocationViolationKind::InvalidNodeRecord {
                 node_id,
                 lat_nano,
                 lon_nano,
@@ -250,7 +303,7 @@ impl std::fmt::Display for LocationViolation {
                 "n{node_id}: node record outside the geographic domain \
                  (lat {lat_nano}, lon {lon_nano} nanodegrees)"
             ),
-            LocationViolationKind::DisagreeingRefs { node_id } => write!(
+            WayLocationViolationKind::DisagreeingRefs { node_id } => write!(
                 f,
                 "n{node_id}: not in the file, and the ways referencing it carry \
                  different coordinates for it"
@@ -259,100 +312,136 @@ impl std::fmt::Display for LocationViolation {
     }
 }
 
-/// Result of [`check_locations`].
-///
-/// Every reference lands in exactly one of `refs_verified`,
-/// `refs_mismatched`, `refs_not_compared`, `refs_to_conflicting_nodes`,
-/// `refs_to_invalid_nodes` and `refs_without_node`, so they sum to `refs`.
-#[derive(Debug, Clone, Default)]
-pub struct LocationsReport {
-    /// Whether the agreement check ran.
-    pub agreement: bool,
-    /// Partitions (passes over the way blobs) the run used. A resource
-    /// decision based on the encoded store size and the store budget, which
-    /// by default follows the host's available memory.
-    pub partitions: u64,
-    /// Blob decodes the run made, over every pass. A cost figure, like
-    /// `partitions`.
-    pub blob_decodes: u64,
-    /// Node records read.
-    pub nodes: u64,
-    /// Ways read.
-    pub ways: u64,
-    /// Way node references read.
-    pub refs: u64,
-    /// References whose inline coordinate equals their node's record.
-    pub refs_verified: u64,
-    /// References whose inline coordinate differs from their node's record.
-    pub refs_mismatched: u64,
-    /// Distinct nodes with at least one mismatched reference.
-    pub nodes_mismatched: u64,
-    /// References to a node with one valid record whose way carries no
-    /// coordinate arrays or whose inline coordinate is out of the domain:
-    /// there is nothing to compare (the way or coordinate is reported).
-    pub refs_not_compared: u64,
-    /// References to a node the file has no record of. Not a violation.
-    pub refs_without_node: u64,
-    /// Of `refs_without_node`, those whose inline coordinate is exactly
-    /// `(0, 0)`, the placeholder `add-locations-to-ways
-    /// --ignore-missing-nodes` writes.
-    pub refs_without_node_at_null_island: u64,
-    /// Agreement mode only: distinct referenced nodes the file has no record
-    /// of.
-    pub nodes_absent: Option<u64>,
-    /// Agreement mode: absent nodes whose references disagree.
+/// What [`check_way_locations`] found out about nodes that ways use and the file
+/// does not contain, with
+/// [`require_agreement`](CheckWayLocationsOptions::require_agreement).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocationAgreement {
+    /// How many such nodes there are, each counted once.
+    pub nodes_absent: u64,
+    /// How many of them have different locations in several ways, or in one that
+    /// uses the node more than once.
     pub nodes_disagreeing: u64,
-    /// Nodes whose valid records disagree with each other.
-    pub nodes_conflicting: u64,
-    /// References to a node with conflicting records (not compared), with or
-    /// without an inline coordinate.
-    pub refs_to_conflicting_nodes: u64,
-    /// References to a node with an out-of-domain record (not compared),
-    /// with or without an inline coordinate.
-    pub refs_to_invalid_nodes: u64,
-    /// Node records with an out-of-domain coordinate.
-    pub invalid_node_records: u64,
-    /// Ways with node references but no coordinate arrays.
-    pub ways_without_locations: u64,
-    /// References whose inline coordinate is out of the domain.
-    pub refs_invalid_inline: u64,
-    /// Retained violation details, at most `max_errors` unless it is zero.
-    pub violations: Vec<LocationViolation>,
 }
 
-impl LocationsReport {
-    /// Total violations found, which may exceed `violations.len()`.
+/// What [`check_way_locations`] found.
+///
+/// A reference is one use of a node by a way. Each is counted in `refs` and in
+/// exactly one of [`refs_verified`](Self::refs_verified),
+/// [`refs_mismatched`](Self::refs_mismatched),
+/// [`refs_not_compared`](Self::refs_not_compared),
+/// [`refs_to_conflicting_nodes`](Self::refs_to_conflicting_nodes),
+/// [`refs_to_invalid_nodes`](Self::refs_to_invalid_nodes) and
+/// [`refs_without_node`](Self::refs_without_node).
+#[must_use = "a file that fails a check is not an error"]
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WayLocationReport {
+    /// How often the ways were read to compare them with nodes. The locations
+    /// of all nodes may not fit in the memory that
+    /// [`Host::resources`](crate::host::Host::resources) reports as available,
+    /// and are then compared in parts.
+    pub comparison_passes: u64,
+    /// How many blobs were decoded, each time counted.
+    pub blobs_decoded: u64,
+    /// How many nodes there are. One that is in the file twice counts twice.
+    pub nodes: u64,
+    /// How many ways there are.
+    pub ways: u64,
+    /// How many references to nodes the ways have.
+    pub refs: u64,
+    /// References whose location is that of the node.
+    pub refs_verified: u64,
+    /// References whose location is not that of the node. Each is a violation.
+    pub refs_mismatched: u64,
+    /// How many nodes have such a reference.
+    pub nodes_mismatched: u64,
+    /// References to a node with a valid location that have none themselves, or
+    /// one outside of the world.
+    pub refs_not_compared: u64,
+    /// References to a node that the file does not contain. That is no
+    /// violation, but there is no node to compare their locations with. If this
+    /// is close to [`refs`](Self::refs), a file that passed was hardly checked.
+    pub refs_without_node: u64,
+    /// Those of them with the location (0, 0), which
+    /// `pbfhogg::transform::add_locations_to_ways` writes for a missing node if
+    /// told to ignore them.
+    pub refs_without_node_at_null_island: u64,
+    /// The nodes that the file does not contain, or `None` without
+    /// [`require_agreement`](CheckWayLocationsOptions::require_agreement).
+    pub agreement: Option<LocationAgreement>,
+    /// Nodes that are in the file with different locations, all of them in the
+    /// world. Each is a violation.
+    pub nodes_conflicting: u64,
+    /// References to such a node, whether or not they have a location.
+    pub refs_to_conflicting_nodes: u64,
+    /// References to a node whose location is outside of the world, whether or
+    /// not they have a location.
+    pub refs_to_invalid_nodes: u64,
+    /// Nodes whose location is outside of the world. One that is in the file
+    /// twice counts twice. Each is a violation.
+    pub invalid_node_records: u64,
+    /// Ways that have nodes and no locations. Each is a violation.
+    pub ways_without_locations: u64,
+    /// References whose location is outside of the world. Each is a violation.
+    pub refs_invalid_inline: u64,
+    /// The first violations, up to
+    /// [`max_violations`](CheckWayLocationsOptions::max_violations): by what is
+    /// wrong, in the order of [`WayLocationViolationKind`], then by place in the
+    /// file, or by ID.
+    pub violations: Vec<WayLocationViolation>,
+}
+
+impl crate::commands::check::CheckOutcome<WayLocationReport> {
+    /// Whether the check was made to its end and [found no
+    /// fault](WayLocationReport::passed).
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.report().is_some_and(WayLocationReport::passed)
+    }
+}
+
+impl WayLocationReport {
+    /// How many violations there are, described or not.
+    #[must_use]
     pub fn total_violations(&self) -> u64 {
         self.refs_mismatched
             + self.refs_invalid_inline
             + self.ways_without_locations
             + self.nodes_conflicting
             + self.invalid_node_records
-            + self.nodes_disagreeing
+            + self.nodes_disagreeing()
     }
 
-    /// True when no violation was found.
+    /// Whether there is no violation.
+    #[must_use]
     pub fn passed(&self) -> bool {
         self.total_violations() == 0
     }
 
-    /// Build the report as a JSON value.
+    fn nodes_disagreeing(&self) -> u64 {
+        self.agreement.map_or(0, |found| found.nodes_disagreeing)
+    }
+
+    /// The command line's JSON report.
+    #[doc(hidden)]
     pub fn to_json_value(&self, file_name: &str) -> serde_json::Value {
         let violations: Vec<serde_json::Value> = self
             .violations
             .iter()
             .map(|v| {
                 serde_json::json!({
-                    "blob": v.blob_ordinal,
+                    "blob": v.blob,
                     "detail": v.to_string(),
                 })
             })
             .collect();
         serde_json::json!({
             "file": file_name,
-            "agreement": self.agreement,
-            "partitions": self.partitions,
-            "blob_decodes": self.blob_decodes,
+            "agreement": self.agreement.is_some(),
+            "partitions": self.comparison_passes,
+            "blob_decodes": self.blobs_decoded,
             "nodes": self.nodes,
             "ways": self.ways,
             "refs": self.refs,
@@ -362,8 +451,8 @@ impl LocationsReport {
             "refs_not_compared": self.refs_not_compared,
             "refs_without_node": self.refs_without_node,
             "refs_without_node_at_null_island": self.refs_without_node_at_null_island,
-            "nodes_absent": self.nodes_absent,
-            "nodes_disagreeing": self.nodes_disagreeing,
+            "nodes_absent": self.agreement.map(|found| found.nodes_absent),
+            "nodes_disagreeing": self.nodes_disagreeing(),
             "nodes_conflicting": self.nodes_conflicting,
             "refs_to_conflicting_nodes": self.refs_to_conflicting_nodes,
             "refs_to_invalid_nodes": self.refs_to_invalid_nodes,
@@ -376,15 +465,16 @@ impl LocationsReport {
         })
     }
 
-    /// Write the human-readable summary to `out`: the counts and the verdict
+    /// Write the command line's report to `out`: the counts and the verdict
     /// first, then the retained violations. Counts lead so that any head of
     /// the report (a pager, or a harness quoting its first lines) says what
     /// failed and how much of it before the individual ways, of which there
-    /// can be up to `max_errors`.
+    /// can be up to the limit.
     ///
     /// # Errors
     ///
     /// Returns the first error `out` reports.
+    #[doc(hidden)]
     pub fn write_human<W: std::io::Write>(
         &self,
         out: &mut W,
@@ -447,11 +537,11 @@ impl LocationsReport {
             )?;
         }
         writeln!(out)?;
-        if let Some(absent) = self.nodes_absent {
+        if let Some(found) = self.agreement {
             writeln!(
                 out,
-                "Nodes not in the file: {absent}, {} with disagreeing inline coordinates",
-                self.nodes_disagreeing
+                "Nodes not in the file: {}, {} with disagreeing inline coordinates",
+                found.nodes_absent, found.nodes_disagreeing
             )?;
         }
         if self.nodes_conflicting > 0 || self.invalid_node_records > 0 {
@@ -480,16 +570,16 @@ impl LocationsReport {
 // Retained details
 // ---------------------------------------------------------------------------
 
-/// The `cap` smallest violations by key; `cap == 0` keeps all of them. The
+/// The `cap` smallest violations by key; without one all of them. The
 /// set of violations found does not depend on worker timing, so neither does
 /// this selection.
 struct Details {
-    cap: usize,
-    items: Vec<LocationViolation>,
+    cap: Option<usize>,
+    items: Vec<WayLocationViolation>,
 }
 
 impl Details {
-    fn new(cap: usize) -> Self {
+    fn new(cap: Option<usize>) -> Self {
         Self {
             cap,
             items: Vec::new(),
@@ -498,25 +588,27 @@ impl Details {
 
     fn push(
         &mut self,
-        blob_ordinal: Option<u64>,
+        blob: Option<u64>,
         key: (u8, u64, u64, u64),
-        kind: LocationViolationKind,
+        kind: WayLocationViolationKind,
     ) {
-        self.absorb_one(LocationViolation {
-            blob_ordinal,
-            kind,
-            key,
-        });
+        self.absorb_one(WayLocationViolation { blob, kind, key });
     }
 
-    fn absorb_one(&mut self, v: LocationViolation) {
+    fn absorb_one(&mut self, v: WayLocationViolation) {
+        if self.cap == Some(0) {
+            return;
+        }
         self.items.push(v);
-        if self.cap != 0 && self.items.len() >= self.cap.saturating_mul(2).max(64) {
+        if self
+            .cap
+            .is_some_and(|cap| self.items.len() >= cap.saturating_mul(2).max(64))
+        {
             self.trim();
         }
     }
 
-    fn absorb(&mut self, other: Vec<LocationViolation>) {
+    fn absorb(&mut self, other: Vec<WayLocationViolation>) {
         for v in other {
             self.absorb_one(v);
         }
@@ -524,12 +616,12 @@ impl Details {
 
     fn trim(&mut self) {
         self.items.sort_unstable_by_key(|v| v.key);
-        if self.cap != 0 {
-            self.items.truncate(self.cap);
+        if let Some(cap) = self.cap {
+            self.items.truncate(cap);
         }
     }
 
-    fn finish(mut self) -> Vec<LocationViolation> {
+    fn finish(mut self) -> Vec<WayLocationViolation> {
         self.trim();
         self.items
     }
@@ -724,37 +816,88 @@ fn node_projections(walk: &Walk, by_pos: Vec<Option<Projection>>) -> Vec<Option<
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Verify a LocationsOnWays file's inline way-node coordinates against its
-/// node records. See the module documentation for what is a violation and
-/// what is only counted.
+/// Check that the locations that ways carry are those of their nodes.
 ///
-/// # Errors
+/// A PBF can store the locations of its nodes in each way, so that a way can be
+/// drawn without looking for them.
+/// `pbfhogg::transform::add_locations_to_ways` writes such files. This compares
+/// each of those locations with the node, if the file contains it.
+/// [`WayLocationViolationKind`] is what it can find.
 ///
-/// Refuses, rather than reports, a file it cannot check: one whose header
-/// does not declare `LocationsOnWays` (`MissingFeature`) or declares
-/// `HistoricalInformation` (several versions of a node legitimately carry
-/// different coordinates); and any data blob the reader refuses to build a block from (every blob
-/// is validated once as the reader validates it).
+/// Such a file often lacks most nodes, because the ways do not need them any
+/// more. Their locations cannot be compared, and that is no violation:
+/// [`WayLocationReport::refs_without_node`] is how many there were. With
+/// [`require_agreement`](CheckWayLocationsOptions::require_agreement), the ways
+/// have to agree on them.
 ///
-/// A blob whose indexdata claims ways while it holds elements of another
-/// kind is not a refusal but a stopped check
-/// ([`CheckOutcome::Stopped`](super::CheckOutcome)): the check reads such a
-/// blob only in its way passes, so the claim is false and the file fails.
-/// A partially indexed file stops the check the same way.
+/// Locations are compared after cutting them to 7 decimals.
 ///
 /// # Input
 ///
-/// The input is read in several passes and is pinned for the run (see
-/// [`InputSource::pin`]), so it must be a regular file.
-pub fn check_locations<'a>(
+/// The input must be a regular file whose header declares `LocationsOnWays`, in
+/// any order. It is read more than once, and is pinned for the run: see
+/// [`InputSource::pin`].
+///
+/// It needs no indexdata. Of what the indexdata claims, only that a blob holds
+/// ways matters. The check stops if such a blob holds anything else, and at a
+/// file of which only some blobs have indexdata. The outcome is then
+/// [`Stopped`](crate::inspect::CheckOutcome::Stopped).
+///
+/// # Memory
+///
+/// The check derives from the memory that
+/// [`Host::resources`](crate::host::Host::resources) reports as available how
+/// many locations to hold at once. With little memory it reads the ways more
+/// often. That is no limit on what it uses: it remembers which IDs the nodes
+/// have as well, with one bit for each number in the ranges that are used.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::inspect#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`MissingFeature`](crate::ErrorKind::MissingFeature): the header does not
+///   declare `LocationsOnWays`, so there is nothing to check.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
+///   regular file, or it is a file with history, in which the versions of a node
+///   have different locations for good reason.
+///
+/// # Example
+///
+/// Tell how much of a file could be checked, and whether that is right.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::inspect::{CheckOutcome, CheckWayLocationsOptions, check_way_locations};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let options = CheckWayLocationsOptions::default();
+/// match check_way_locations(Path::new("denmark-locations.osm.pbf"), &options, host)? {
+///     CheckOutcome::Complete(report) => {
+///         let compared = report.refs_verified + report.refs_mismatched;
+///         println!("{compared} of {} compared", report.refs);
+///         println!("{} violations", report.total_violations());
+///     }
+///     CheckOutcome::Stopped(stopped) => println!("cannot tell: {stopped}"),
+/// }
+/// # Ok(())
+/// # }
+/// ```
+// Every blob is validated once as the reader validates it, so a blob the
+// reader refuses to build a block from is an error here too.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub fn check_way_locations<'a>(
     input: impl Into<InputSource<'a>>,
-    opts: &CheckLocationsOptions,
+    options: &CheckWayLocationsOptions,
     host: &crate::host::Host,
-) -> Result<super::CheckOutcome<LocationsReport>> {
+) -> Result<super::CheckOutcome<WayLocationReport>> {
     let host = &host.enter()?;
     let input = input.into();
-    host.invocation
-        .decided(|| super::CheckOutcome::stop_on_finding(check_locations_inner(input, opts, host)))
+    host.invocation.decided(|| {
+        super::CheckOutcome::stop_on_finding(check_locations_inner(input, options, host))
+    })
 }
 
 /// What one blob contributes to the up-front pass.
@@ -764,7 +907,7 @@ struct PrepassBlob {
     kinds: Kinds,
     min_node: i64,
     max_node: i64,
-    details: Vec<LocationViolation>,
+    details: Vec<WayLocationViolation>,
     projection: Option<Projection>,
 }
 
@@ -791,14 +934,14 @@ struct WayBlob {
     to_invalid: u64,
     ways_without_locations: u64,
     invalid_inline: u64,
-    details: Vec<LocationViolation>,
+    details: Vec<WayLocationViolation>,
 }
 
 fn check_locations_inner(
     input: InputSource<'_>,
-    opts: &CheckLocationsOptions,
+    opts: &CheckWayLocationsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<LocationsReport> {
+) -> Result<WayLocationReport> {
     let pin = input.pin(host)?;
     {
         let mut front = crate::commands::input_front::InputFront::open(&pin, false, host)?;
@@ -819,11 +962,11 @@ fn check_locations_inner(
     // that charges page cache to the process (a cgroup v2 limit) reports far
     // less available than the run can use.
     let available = host.resources.memory_available();
-    let cap = opts.max_errors;
+    let cap = opts.max_violations;
     let mut details = Details::new(cap);
-    let mut report = LocationsReport {
-        agreement: opts.agreement,
-        ..LocationsReport::default()
+    let mut report = WayLocationReport {
+        agreement: opts.require_agreement.then(LocationAgreement::default),
+        ..WayLocationReport::default()
     };
 
     let credit = projection_credit(opts, available);
@@ -833,18 +976,20 @@ fn check_locations_inner(
     host.invocation.marker("CHECKLOC_NODES_END");
     let (nodes, ways) = route(&walk);
 
-    if opts.agreement {
+    if opts.require_agreement {
         host.invocation.marker("CHECKLOC_REFS_START");
         key_refs(&walk.file, &ways, &shards, host)?;
-        report.blob_decodes += ways.len();
+        report.blobs_decoded += ways.len();
         host.invocation.marker("CHECKLOC_REFS_END");
     }
 
     let keys = shards.into_set();
     let key_bytes = key_set_bytes(&keys);
     let budget = store_budget(opts, available, key_bytes);
-    let window_bytes = build_window_slots(budget, Chunk::slots_for_budget(budget, opts.agreement))
-        * size_of::<AtomicU64>() as u64;
+    let window_bytes = build_window_slots(
+        budget,
+        Chunk::slots_for_budget(budget, opts.require_agreement),
+    ) * size_of::<AtomicU64>() as u64;
     let allowance = projection_allowance(opts, available, key_bytes, budget, window_bytes);
     host.invocation
         .counter("checkloc_projection_credit", credit.cap());
@@ -860,16 +1005,13 @@ fn check_locations_inner(
     let kept = evict_projections(&mut projections, allowance);
     host.invocation.counter("checkloc_projection_bytes", kept);
     let keys = keys.into_ranked();
-    if opts.agreement {
-        report.nodes_absent = Some(0);
-    }
     host.invocation.counter("checkloc_keys", keys.total_count());
     let ctx = RunCtx {
         file: &walk.file,
         nodes: &nodes,
         ways: &ways,
         keys: &keys,
-        agreement: opts.agreement,
+        agreement: opts.require_agreement,
         cap,
     };
     ctx.run(budget, projections, &mut report, &mut details, host)?;
@@ -877,7 +1019,7 @@ fn check_locations_inner(
 
     report.violations = details.finish();
     host.invocation
-        .counter("checkloc_blob_decodes", report.blob_decodes);
+        .counter("checkloc_blob_decodes", report.blobs_decoded);
     host.invocation
         .counter("checkloc_refs_mismatched", report.refs_mismatched);
     host.invocation
@@ -886,21 +1028,21 @@ fn check_locations_inner(
 }
 
 fn record_partition_costs(
-    report: &LocationsReport,
+    report: &WayLocationReport,
     keys: u64,
     budget: u64,
     host: &crate::host::Entered<'_>,
 ) {
     host.invocation
-        .counter("checkloc_partitions", report.partitions);
-    if report.partitions > CHECK_LOCATIONS_PARTITION_WARN as u64 {
+        .counter("checkloc_partitions", report.comparison_passes);
+    if report.comparison_passes > CHECK_LOCATIONS_PARTITION_WARN as u64 {
         crate::host::diag!(
             host.diagnostics,
             Warning,
             "check.locations_partitions",
             "the location check read every way blob {} times: {} node IDs \
              need a slot and the coordinate store budget is {} MiB",
-            report.partitions,
+            report.comparison_passes,
             keys,
             budget >> 20
         );
@@ -921,8 +1063,8 @@ fn prepass(
     input: &PinnedInput,
     shards: &KeyShards<'_>,
     credit: &Credit,
-    cap: usize,
-    report: &mut LocationsReport,
+    cap: Option<usize>,
+    report: &mut WayLocationReport,
     details: &mut Details,
     host: &crate::host::Entered<'_>,
 ) -> Result<Walk> {
@@ -996,7 +1138,7 @@ fn prepass(
     for (entry, claim) in claimed_ways {
         walk.claimed_ways.push(entry, walked_facts(&entry, claim)?);
     }
-    report.blob_decodes += walk.prepass.len();
+    report.blobs_decoded += walk.prepass.len();
     Ok(walk)
 }
 
@@ -1008,7 +1150,7 @@ fn prepass_blob(
     worker: &mut KeyWorker,
     shards: &KeyShards<'_>,
     credit: &Credit,
-    cap: usize,
+    cap: Option<usize>,
 ) -> Result<PrepassBlob> {
     validate_block(block, &mut worker.validate)?;
     let blob = walked_facts(entry, None)?.blob;
@@ -1040,7 +1182,7 @@ fn prepass_blob(
             local.push(
                 Some(blob),
                 (KEY_INVALID_NODE, blob, ordinal, 0),
-                LocationViolationKind::InvalidNodeRecord {
+                WayLocationViolationKind::InvalidNodeRecord {
                     node_id: id,
                     lat_nano,
                     lon_nano,
@@ -1109,7 +1251,7 @@ fn key_set_bytes(keys: &IdSet) -> u64 {
 /// The store budget in bytes: the caller's, or a share of the memory the
 /// host had available before the run read any blob, less the headroom and
 /// the key set.
-fn store_budget(opts: &CheckLocationsOptions, available: Option<u64>, key_bytes: u64) -> u64 {
+fn store_budget(opts: &CheckWayLocationsOptions, available: Option<u64>, key_bytes: u64) -> u64 {
     if let Some(bytes) = opts.store_budget_bytes {
         return bytes;
     }
@@ -1128,7 +1270,7 @@ fn store_budget(opts: &CheckLocationsOptions, available: Option<u64>, key_bytes:
 /// less the headroom, shared with the key set's chunks. Provisional, since
 /// the key set and the store budget are not known yet; an unknown host
 /// projects nothing.
-fn projection_credit(opts: &CheckLocationsOptions, available: Option<u64>) -> Credit {
+fn projection_credit(opts: &CheckWayLocationsOptions, available: Option<u64>) -> Credit {
     if let Some(bytes) = opts.projection_budget_bytes {
         return Credit::capped(bytes);
     }
@@ -1144,7 +1286,7 @@ fn projection_credit(opts: &CheckLocationsOptions, available: Option<u64>) -> Cr
 /// store fills on sorted input, but on unsorted input they can all live
 /// until the last window, so they are charged whole beside a full store.
 fn projection_allowance(
-    opts: &CheckLocationsOptions,
+    opts: &CheckWayLocationsOptions,
     available: Option<u64>,
     key_bytes: u64,
     budget: u64,
@@ -1205,7 +1347,7 @@ struct RunCtx<'a> {
     ways: &'a Schedule,
     keys: &'a RankedIdSet,
     agreement: bool,
-    cap: usize,
+    cap: Option<usize>,
 }
 
 impl RunCtx<'_> {
@@ -1216,7 +1358,7 @@ impl RunCtx<'_> {
         &self,
         budget: u64,
         mut projections: Vec<Option<Projection>>,
-        report: &mut LocationsReport,
+        report: &mut WayLocationReport,
         details: &mut Details,
         host: &crate::host::Entered<'_>,
     ) -> Result<()> {
@@ -1275,7 +1417,7 @@ impl RunCtx<'_> {
         len: u64,
         chunk_slots: usize,
         projections: &mut [Option<Projection>],
-        report: &mut LocationsReport,
+        report: &mut WayLocationReport,
         host: &crate::host::Entered<'_>,
     ) -> Result<Vec<Chunk>> {
         let len = usize::try_from(len)
@@ -1309,7 +1451,7 @@ impl RunCtx<'_> {
         range: (i64, Option<i64>),
         first_rank: u64,
         store: &Store,
-        report: &mut LocationsReport,
+        report: &mut WayLocationReport,
         details: &mut Details,
         host: &crate::host::Entered<'_>,
     ) -> Result<()> {
@@ -1319,7 +1461,7 @@ impl RunCtx<'_> {
             .counter("checkloc_partition_store_bytes", store.budgeted_bytes());
         self.way_phase(range, first_rank, store, report, details, host)?;
         self.finish_partition(range, store, report, details);
-        report.partitions += 1;
+        report.comparison_passes += 1;
         host.invocation.marker("CHECKLOC_PARTITION_END");
         Ok(())
     }
@@ -1335,7 +1477,7 @@ impl RunCtx<'_> {
         first_rank: u64,
         words: &[AtomicU64],
         projections: &mut [Option<Projection>],
-        report: &mut LocationsReport,
+        report: &mut WayLocationReport,
         host: &crate::host::Entered<'_>,
     ) -> Result<()> {
         let mut blobs = Vec::new();
@@ -1386,7 +1528,7 @@ impl RunCtx<'_> {
                 host,
             )?;
         }
-        report.blob_decodes += blobs.len() as u64;
+        report.blobs_decoded += blobs.len() as u64;
         // Every window below `hi` has run, and windows start at `i64::MIN`,
         // so a blob whose range ends below it has met its last one. The last
         // window (`hi` is `None`) retires everything.
@@ -1417,13 +1559,13 @@ impl RunCtx<'_> {
         range: (i64, Option<i64>),
         first_rank: u64,
         store: &Store,
-        report: &mut LocationsReport,
+        report: &mut WayLocationReport,
         details: &mut Details,
         host: &crate::host::Entered<'_>,
     ) -> Result<()> {
         let facts = &self.ways.facts;
         let cap = self.cap;
-        let designated = report.partitions == 0;
+        let designated = report.comparison_passes == 0;
         parallel_scan_blobs_raw(
             self.file,
             &self.ways.blobs,
@@ -1509,7 +1651,7 @@ impl RunCtx<'_> {
             },
             host,
         )?;
-        report.blob_decodes += self.ways.len();
+        report.blobs_decoded += self.ways.len();
         Ok(())
     }
 
@@ -1518,28 +1660,26 @@ impl RunCtx<'_> {
         &self,
         range: (i64, Option<i64>),
         store: &Store,
-        report: &mut LocationsReport,
+        report: &mut WayLocationReport,
         details: &mut Details,
     ) {
         let cap = self.cap;
         let fin = store.finish();
         let conflicting_before = report.nodes_conflicting;
-        let disagreeing_before = report.nodes_disagreeing;
+        let disagreeing_before = report.nodes_disagreeing();
         report.nodes_conflicting += fin.conflicting;
         report.nodes_mismatched += fin.mismatched;
-        report.nodes_disagreeing += fin.disagreeing;
-        if let Some(absent) = report.nodes_absent.as_mut() {
-            *absent += store.len() as u64 - fin.present;
+        if let Some(found) = report.agreement.as_mut() {
+            found.nodes_disagreeing += fin.disagreeing;
+            found.nodes_absent += store.len() as u64 - fin.present;
         }
         // Node-ID details, smallest IDs first. Partitions run in ID order, so
         // the ones earlier partitions already retained are the smallest; this
         // one needs only what the cap leaves of each category.
         let still_wanted = |found_before: u64, found_here: u64| -> u64 {
-            if cap == 0 {
-                found_here
-            } else {
+            cap.map_or(found_here, |cap| {
                 found_here.min((cap as u64).saturating_sub(found_before))
-            }
+            })
         };
         let mut want_conflicting = still_wanted(conflicting_before, fin.conflicting);
         let mut want_disagreeing = still_wanted(disagreeing_before, fin.disagreeing);
@@ -1559,7 +1699,7 @@ impl RunCtx<'_> {
                     details.push(
                         None,
                         (KEY_CONFLICTING, id_key(id), 0, 0),
-                        LocationViolationKind::ConflictingNode { node_id: id },
+                        WayLocationViolationKind::ConflictingNode { node_id: id },
                     );
                 }
                 Some(SlotState::Disagree) if want_disagreeing > 0 => {
@@ -1567,7 +1707,7 @@ impl RunCtx<'_> {
                     details.push(
                         None,
                         (KEY_DISAGREEING, id_key(id), 0, 0),
-                        LocationViolationKind::DisagreeingRefs { node_id: id },
+                        WayLocationViolationKind::DisagreeingRefs { node_id: id },
                     );
                 }
                 _ => {}
@@ -1608,7 +1748,7 @@ impl WayCtx<'_> {
             local.push(
                 Some(self.facts.blob),
                 (KEY_WAY_WITHOUT, self.facts.blob, ordinal, 0),
-                LocationViolationKind::WayWithoutLocations { way_id: id },
+                WayLocationViolationKind::WayWithoutLocations { way_id: id },
             );
         }
     }
@@ -1631,7 +1771,7 @@ impl WayCtx<'_> {
             local.push(
                 Some(self.facts.blob),
                 (KEY_INVALID_INLINE, self.facts.blob, ordinal, position),
-                LocationViolationKind::InvalidInline {
+                WayLocationViolationKind::InvalidInline {
                     way_id,
                     node_id,
                     position,
@@ -1696,7 +1836,7 @@ impl WayCtx<'_> {
                     local.push(
                         Some(self.facts.blob),
                         (KEY_MISMATCH, self.facts.blob, ordinal, position),
-                        LocationViolationKind::Mismatch {
+                        WayLocationViolationKind::Mismatch {
                             way_id,
                             node_id,
                             position,
@@ -1710,7 +1850,7 @@ impl WayCtx<'_> {
             SlotState::Unusable => out.to_invalid += 1,
             // A slot with a node record holds one of the three states above
             // once the node phase has joined; counted so the identity on
-            // `LocationsReport` holds even if it did not.
+            // `WayLocationReport` holds even if it did not.
             SlotState::Empty | SlotState::Disagree => out.not_compared += 1,
         }
     }
@@ -1718,17 +1858,14 @@ impl WayCtx<'_> {
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{CheckLocationsOptions, store_budget};
+    use super::{CheckWayLocationsOptions, store_budget};
 
     const GIB: u64 = 1 << 30;
 
-    fn opts(pinned: Option<u64>) -> CheckLocationsOptions {
-        CheckLocationsOptions {
-            max_errors: 0,
-            direct_io: false,
-            agreement: false,
+    fn opts(pinned: Option<u64>) -> CheckWayLocationsOptions {
+        CheckWayLocationsOptions {
             store_budget_bytes: pinned,
-            projection_budget_bytes: None,
+            ..CheckWayLocationsOptions::default()
         }
     }
 

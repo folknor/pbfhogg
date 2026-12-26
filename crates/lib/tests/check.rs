@@ -1,6 +1,6 @@
 //! `check` command coverage.
 //!
-//! `pbfhogg::check` lives behind the `inspect` feature, so `crates/lib/tests/all.rs`
+//! The checks of `pbfhogg::inspect` live behind the `inspect` feature, so `crates/lib/tests/all.rs`
 //! mounts this module only with that feature on.
 
 use crate::common::{TestMember, TestNode, TestRelation, TestWay, write_test_pbf_sorted};
@@ -21,23 +21,31 @@ fn write_nodes_in_order(path: &std::path::Path, ids: &[i64]) {
     write_test_pbf_sorted(path, &nodes, &[], &[]);
 }
 
+/// `--max-errors` as the library takes it: 0 is no limit.
+fn limit(max_errors: usize) -> Option<usize> {
+    (max_errors > 0).then_some(max_errors)
+}
+
+/// `--show-ids` with its cap, `None` for no details, as the library takes it.
+fn details(show_ids: Option<usize>) -> Option<usize> {
+    show_ids.map_or(Some(0), limit)
+}
+
 fn verify_node_ids_with_max_errors(
     path: &std::path::Path,
     max_errors: usize,
-) -> pbfhogg::check::verify_ids::VerifyIdsReport {
-    let opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors,
-        direct_io: false,
-        full: false,
-        type_filter: None,
+) -> pbfhogg::inspect::IdReport {
+    let opts = pbfhogg::inspect::CheckIdsOptions {
+        max_violations: limit(max_errors),
+        ..Default::default()
     };
-    pbfhogg::check::verify_ids::verify_ids(path, &opts, &crate::common::test_host())
+    pbfhogg::inspect::check_ids(path, &opts, &crate::common::test_host())
         .expect("verify_ids")
-        .complete()
+        .into_report()
         .expect("verify_ids completes")
 }
 
-fn verify_node_ids(path: &std::path::Path) -> pbfhogg::check::verify_ids::VerifyIdsReport {
+fn verify_node_ids(path: &std::path::Path) -> pbfhogg::inspect::IdReport {
     verify_node_ids_with_max_errors(path, 16)
 }
 
@@ -46,22 +54,22 @@ fn run_check_refs(
     path: &std::path::Path,
     check_relations: bool,
     show_ids: Option<usize>,
-) -> pbfhogg::Result<pbfhogg::check::refs::RefCheckResult> {
+) -> pbfhogg::Result<pbfhogg::inspect::ReferenceReport> {
     check_refs_outcome(path, check_relations, show_ids)
-        .map(|outcome| outcome.complete().expect("check_refs completes"))
+        .map(|outcome| outcome.into_report().expect("check_refs completes"))
 }
 
 fn check_refs_outcome(
     path: &std::path::Path,
     check_relations: bool,
     show_ids: Option<usize>,
-) -> pbfhogg::Result<pbfhogg::check::CheckOutcome<pbfhogg::check::refs::RefCheckResult>> {
-    let opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io: false,
-        check_relations,
-        show_ids: show_ids.map(|max_errors| pbfhogg::check::refs::ShowIds { max_errors }),
+) -> pbfhogg::Result<pbfhogg::inspect::CheckOutcome<pbfhogg::inspect::ReferenceReport>> {
+    let opts = pbfhogg::inspect::CheckReferencesOptions {
+        relations: check_relations,
+        max_violations: details(show_ids),
+        ..Default::default()
     };
-    pbfhogg::check::refs::check_refs(path, &opts, &crate::common::test_host())
+    pbfhogg::inspect::check_references(path, &opts, &crate::common::test_host())
 }
 
 /// `check --ids` must judge monotonicity by the same canonical OSM ID order
@@ -78,13 +86,13 @@ fn check_ids_uses_canonical_osm_order_for_negative_ids() {
     let canonical = dir.path().join("canonical.osm.pbf");
     write_nodes_in_order(&canonical, &[0, -1, -2, 1, 2]);
     let report = verify_node_ids(&canonical);
-    assert_eq!(report.node_count, 5);
+    assert_eq!(id_counts(&report)[0], Some(5));
     assert_eq!(
         report.total_violations, 0,
         "canonical OSM order is 0, then negatives by ascending absolute value, \
          then positives - `sort` emits exactly this and `check --ids` must accept it"
     );
-    assert!(report.passed);
+    assert!(report.passed());
 
     // The passing counterpart's mirror image: raw-i64-sorted, which `sort`
     // considers unsorted. Every adjacent pair up to 0 is an inversion under
@@ -92,9 +100,9 @@ fn check_ids_uses_canonical_osm_order_for_negative_ids() {
     let raw_sorted = dir.path().join("raw_sorted.osm.pbf");
     write_nodes_in_order(&raw_sorted, &[-2, -1, 0, 1, 2]);
     let report = verify_node_ids(&raw_sorted);
-    assert_eq!(report.node_count, 5);
+    assert_eq!(id_counts(&report)[0], Some(5));
     assert!(
-        !report.passed,
+        !report.passed(),
         "ascending raw i64 order puts -2 before -1 before 0, which is backwards \
          in canonical OSM order; a raw `<=` verifier passes it silently"
     );
@@ -174,27 +182,57 @@ fn assert_refs_refused(path: &std::path::Path, check_relations: bool, needle: &s
 
 /// The per-category missing counts and the `--show-ids` details of a
 /// completed ref check, as `type id in type id` lines.
-fn missing_summary(report: &pbfhogg::check::refs::RefCheckResult) -> (Vec<u64>, Vec<String>) {
-    let mut details: Vec<String> = report
-        .missing_refs
-        .iter()
-        .map(|m| {
-            format!(
-                "{}{} in {}{}",
-                m.missing_type, m.missing_id, m.referencing_type, m.referencing_id
-            )
-        })
-        .collect();
+fn missing_summary(report: &pbfhogg::inspect::ReferenceReport) -> (Vec<u64>, Vec<String>) {
+    let mut details: Vec<String> = report.missing.iter().map(ToString::to_string).collect();
     details.sort();
+    let relations = relations_of(report);
     (
         vec![
-            report.missing_node_refs,
-            report.missing_way_refs,
-            report.missing_node_members,
-            report.missing_relation_members,
+            report.missing_nodes.elements,
+            relations.missing_ways.elements,
+            relations.missing_nodes.elements,
+            relations.missing_relations.elements,
         ],
         details,
     )
+}
+
+/// What a check of the relations found, where the test asked for one.
+fn relations_of(
+    report: &pbfhogg::inspect::ReferenceReport,
+) -> pbfhogg::inspect::RelationReferences {
+    report.relations.expect("the relations were checked")
+}
+
+/// Every count of a report: elements by kind, then the missing elements and
+/// the references to them, of nodes from ways and then of nodes, ways and
+/// relations from relations. `None` where the relations were not checked.
+fn counts_of(report: &pbfhogg::inspect::ReferenceReport) -> ([u64; 4], Option<[u64; 7]>) {
+    let ways = report.missing_nodes;
+    (
+        [report.nodes, report.ways, ways.elements, ways.references],
+        report.relations.map(|r| {
+            [
+                r.relations,
+                r.missing_nodes.elements,
+                r.missing_nodes.references,
+                r.missing_ways.elements,
+                r.missing_ways.references,
+                r.missing_relations.elements,
+                r.missing_relations.references,
+            ]
+        }),
+    )
+}
+
+/// How many elements of each kind the ID check counted, `None` for a kind it
+/// was not asked about.
+fn id_counts(report: &pbfhogg::inspect::IdReport) -> [Option<u64>; 3] {
+    [report.nodes, report.ways, report.relations].map(|kind| kind.map(|kind| kind.count))
+}
+
+fn has_negative_ids(report: &pbfhogg::inspect::IdReport) -> bool {
+    report.nodes.expect("nodes were checked").has_negative
 }
 
 /// `check --refs` checks a negative ID like any other, on every path: a
@@ -223,8 +261,8 @@ fn check_refs_checks_negative_ids_like_any_other() {
     );
     for check_relations in [false, true] {
         let report = run_check_refs(&present, check_relations, Some(0)).expect("checked");
-        assert!(report.is_valid(), "relations {check_relations}");
-        assert_eq!(report.node_count, 2);
+        assert!(report.passed(), "relations {check_relations}");
+        assert_eq!(report.nodes, 2);
     }
 
     // A reference to an absent negative on each path, its positive twin
@@ -273,7 +311,7 @@ fn check_refs_refuses_an_unknown_member_type() {
 
     // Without relations the member is never looked at.
     let report = run_check_refs(&path, false, None).expect("relations are not scanned");
-    assert!(report.is_valid());
+    assert!(report.passed());
 }
 
 /// The unique-missing counts come from one set per category: a node missing
@@ -288,25 +326,36 @@ fn check_refs_counts_unique_missing_ids_per_category_across_blobs() {
         relation(3, MemberId::Node(5)),
         relation(4, MemberId::Node(5)),
         relation(5, MemberId::Way(20)),
+        relation(6, MemberId::Way(20)),
     ];
     crate::common::write_multi_block_test_pbf(&path, &[node(1)], &ways, &rels, 1);
 
     let report = run_check_refs(&path, true, Some(0)).expect("check_refs");
-    assert_eq!(report.missing_node_refs, 3, "n5, n6 and n7, each once");
+    assert_eq!(report.missing_nodes.elements, 3, "n5, n6 and n7, each once");
     assert_eq!(
-        report.missing_node_ref_occurrences, 5,
+        report.missing_nodes.references, 5,
         "every way ref to a missing node, as osmium counts them"
     );
+    let relations = relations_of(&report);
     assert_eq!(
-        report.missing_node_members, 1,
-        "n5 again, in its own category"
+        (
+            relations.missing_nodes.elements,
+            relations.missing_nodes.references
+        ),
+        (1, 2),
+        "n5 again, in its own category, from two relations"
     );
-    assert_eq!(report.missing_way_refs, 1);
-    assert_eq!(report.total_missing(), 5);
     assert_eq!(
-        report.missing_refs.len(),
-        8,
-        "every occurrence keeps its detail: five way refs, three members"
+        (
+            relations.missing_ways.elements,
+            relations.missing_ways.references
+        ),
+        (1, 2)
+    );
+    assert_eq!(
+        report.missing.len(),
+        9,
+        "every occurrence keeps its detail: five way refs, four members"
     );
 }
 
@@ -376,14 +425,14 @@ fn check_refs_resolves_ids_above_the_allocation() {
 
     for path in [&indexed, &unindexed] {
         let host = crate::common::test_host();
-        let opts = pbfhogg::check::refs::CheckRefsOptions {
-            direct_io: false,
-            check_relations: true,
-            show_ids: Some(pbfhogg::check::refs::ShowIds { max_errors: 0 }),
+        let opts = pbfhogg::inspect::CheckReferencesOptions {
+            relations: true,
+            max_violations: None,
+            ..Default::default()
         };
-        let report = pbfhogg::check::refs::check_refs(path, &opts, &host)
+        let report = pbfhogg::inspect::check_references(path, &opts, &host)
             .expect("check_refs")
-            .complete()
+            .into_report()
             .expect("check_refs completes");
         // The high node, way and relation lay above the pre-allocation.
         #[cfg(pbfhogg_test_hooks)]
@@ -396,18 +445,14 @@ fn check_refs_resolves_ids_above_the_allocation() {
             "{}: the high IDs must take the overflow path",
             path.display()
         );
-        let missing: Vec<_> = report
-            .missing_refs
-            .iter()
-            .map(|m| (m.missing_type, m.missing_id))
-            .collect();
+        let missing: Vec<_> = report.missing.iter().map(|m| m.missing).collect();
         assert!(
-            report.is_valid(),
+            report.passed(),
             "{}: every reference resolves, missing {missing:?}",
             path.display()
         );
         assert_eq!(
-            (report.node_count, report.way_count, report.relation_count),
+            (report.nodes, report.ways, relations_of(&report).relations),
             (2, 2, 2)
         );
     }
@@ -417,8 +462,8 @@ fn check_refs_resolves_ids_above_the_allocation() {
     let without = dir.path().join("without.osm.pbf");
     write_test_pbf_sorted(&without, &nodes[..1], &ways, &relations);
     let report = run_check_refs(&without, true, None).expect("check_refs");
-    assert_eq!(report.missing_node_refs, 1);
-    assert_eq!(report.missing_node_members, 1);
+    assert_eq!(report.missing_nodes.elements, 1);
+    assert_eq!(relations_of(&report).missing_nodes.elements, 1);
 }
 
 /// `--ids --full` finds a duplicate of an ID above the file's pre-allocation
@@ -430,16 +475,15 @@ fn check_ids_full_finds_a_duplicate_above_the_allocation() {
     let nodes = [node(1), node(HIGH_NODE), node(HIGH_NODE), node(HIGH_NODE)];
     crate::common::write_multi_block_test_pbf(&input, &nodes, &[], &[], 1);
 
-    let opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors: 0,
-        direct_io: false,
-        full: true,
-        type_filter: None,
+    let opts = pbfhogg::inspect::CheckIdsOptions {
+        find_duplicates: true,
+        max_violations: None,
+        ..Default::default()
     };
     let host = crate::common::test_host();
-    let report = pbfhogg::check::verify_ids::verify_ids(&input, &opts, &host)
+    let report = pbfhogg::inspect::check_ids(&input, &opts, &host)
         .expect("verify_ids")
-        .complete()
+        .into_report()
         .expect("verify_ids completes");
     // Every copy of the high node lay above the pre-allocation, so the
     // duplicates were found by the serial overflow insertion. Its blobs
@@ -454,14 +498,14 @@ fn check_ids_full_finds_a_duplicate_above_the_allocation() {
             .load(std::sync::atomic::Ordering::Relaxed),
         3
     );
-    assert!(!report.passed);
+    assert!(!report.passed());
     let duplicates = report
         .violations
         .iter()
         .filter(|v| {
             matches!(
                 v,
-                pbfhogg::check::verify_ids::IdViolation::Duplicate { id, .. } if *id == HIGH_NODE
+                pbfhogg::inspect::IdViolation::Duplicate { element } if element.id == HIGH_NODE
             )
         })
         .count();
@@ -481,12 +525,12 @@ fn overflow_insertions(host: &pbfhogg::host::Host) -> u64 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn duplicates_of(report: &pbfhogg::check::verify_ids::VerifyIdsReport) -> Vec<i64> {
+fn duplicates_of(report: &pbfhogg::inspect::IdReport) -> Vec<i64> {
     report
         .violations
         .iter()
         .filter_map(|v| match v {
-            pbfhogg::check::verify_ids::IdViolation::Duplicate { id, .. } => Some(*id),
+            pbfhogg::inspect::IdViolation::Duplicate { element } => Some(element.id),
             _ => None,
         })
         .collect()
@@ -503,7 +547,7 @@ fn check_ids_full_does_not_reread_disjoint_blobs_out_of_order() {
     crate::common::write_multi_block_test_pbf(&input, &nodes, &[], &[], 1);
     let host = crate::common::test_host();
     let report = verify_ids_full(&input, 0, &host);
-    assert!(!report.passed);
+    assert!(!report.passed());
     assert_eq!(report.total_violations, 1);
     assert!(duplicates_of(&report).is_empty());
     #[cfg(pbfhogg_test_hooks)]
@@ -584,16 +628,15 @@ fn verify_ids_full(
     path: &std::path::Path,
     max_errors: usize,
     host: &pbfhogg::host::Host,
-) -> pbfhogg::check::verify_ids::VerifyIdsReport {
-    let opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors,
-        direct_io: false,
-        full: true,
-        type_filter: None,
+) -> pbfhogg::inspect::IdReport {
+    let opts = pbfhogg::inspect::CheckIdsOptions {
+        find_duplicates: true,
+        max_violations: limit(max_errors),
+        ..Default::default()
     };
-    pbfhogg::check::verify_ids::verify_ids(path, &opts, host)
+    pbfhogg::inspect::check_ids(path, &opts, host)
         .expect("verify_ids")
-        .complete()
+        .into_report()
         .expect("verify_ids completes")
 }
 
@@ -619,9 +662,8 @@ fn check_ids_full_proves_an_ordered_kind_duplicate_free_without_its_set() {
         0,
         "an ordered kind needs no duplicate pass"
     );
-    assert!(report.full);
-    assert!(report.passed);
-    assert_eq!(report.node_count, 3);
+    assert!(report.passed());
+    assert_eq!(id_counts(&report)[0], Some(3));
 }
 
 /// A file in canonical order passes `--ids --full` with its negative IDs,
@@ -632,17 +674,21 @@ fn check_ids_full_passes_an_ordered_file_with_negative_ids() {
     let input = dir.path().join("negatives.osm.pbf");
     write_nodes_in_order(&input, &[0, -1, -2, 1, 2]);
     let report = verify_ids_full(&input, 0, &crate::common::test_host());
-    assert!(report.passed);
+    assert!(report.passed());
     assert_eq!(report.total_violations, 0);
-    assert!(report.has_negative_ids);
+    assert!(has_negative_ids(&report));
     assert_eq!(report.to_json_value("f")["has_negative_ids"], true);
     let streaming = verify_node_ids(&input);
-    assert!(streaming.has_negative_ids);
+    assert!(has_negative_ids(&streaming));
 
     let positive = dir.path().join("positive.osm.pbf");
     write_nodes_in_order(&positive, &[0, 1, 2]);
-    assert!(!verify_ids_full(&positive, 0, &crate::common::test_host()).has_negative_ids);
-    assert!(!verify_node_ids(&positive).has_negative_ids);
+    assert!(!has_negative_ids(&verify_ids_full(
+        &positive,
+        0,
+        &crate::common::test_host()
+    )));
+    assert!(!has_negative_ids(&verify_node_ids(&positive)));
 }
 
 /// A negative ID repeated across blobs is a duplicate under its own signed
@@ -662,7 +708,7 @@ fn check_ids_full_finds_a_negative_duplicate() {
         .violations
         .iter()
         .filter_map(|v| match v {
-            pbfhogg::check::verify_ids::IdViolation::Duplicate { id, .. } => Some(*id),
+            pbfhogg::inspect::IdViolation::Duplicate { element } => Some(element.id),
             _ => None,
         })
         .collect();
@@ -690,15 +736,18 @@ fn check_ids_full_duplicate_pass_replaces_the_order_pass_findings() {
 }
 
 /// The ID check's details as short strings, in report order.
-fn id_details(report: &pbfhogg::check::verify_ids::VerifyIdsReport) -> Vec<String> {
-    use pbfhogg::check::verify_ids::IdViolation;
+fn id_details(report: &pbfhogg::inspect::IdReport) -> Vec<String> {
+    use pbfhogg::inspect::IdViolation;
     report
         .violations
         .iter()
         .map(|v| match v {
-            IdViolation::NonMonotonic { id, prev_id, .. } => format!("{id} after {prev_id}"),
-            IdViolation::Duplicate { id, .. } => format!("dup {id}"),
-            IdViolation::TypeOrder { found, after } => format!("{found} after {after}"),
+            IdViolation::OutOfOrder { element, previous } => {
+                format!("{} after {previous}", element.id)
+            }
+            IdViolation::Duplicate { element } => format!("dup {}", element.id),
+            IdViolation::KindOrder { found, after } => format!("{found} after {after}"),
+            other => panic!("unexpected {other:?}"),
         })
         .collect()
 }
@@ -818,89 +867,44 @@ fn check_refs_show_ids_reports_unique_counts_and_occurrences() {
 
     let report = run_check_refs(&input, true, Some(0)).expect("check_refs with show_ids");
 
-    assert_eq!(report.node_count, 1);
-    assert_eq!(report.way_count, 1);
-    assert_eq!(report.relation_count, 2);
-    assert_eq!(report.missing_node_refs, 1, "way refs dedup to node 2");
-    assert_eq!(report.missing_way_refs, 1, "relation refs dedup to way 20");
+    let counts = counts_of(&report);
     assert_eq!(
-        report.missing_node_members, 1,
-        "relation refs dedup to node 3"
-    );
-    assert_eq!(
-        report.missing_relation_members, 1,
-        "three relation-member misses all point to the same missing relation"
-    );
-    assert_eq!(
-        report.missing_relation_member_occurrences, 3,
-        "all three missing relation-member occurrences should be counted"
-    );
-    assert_eq!(
-        report.total_missing(),
-        4,
-        "total_missing sums the unique counters"
+        counts,
+        // Three relation members refer to the one missing relation.
+        ([1, 1, 1, 1], Some([2, 1, 1, 1, 1, 1, 3])),
+        "missing elements count once, references each time"
     );
     assert!(
-        !report.is_valid(),
-        "fixture contains missing refs in all checked categories"
+        !report.passed(),
+        "the fixture misses something of every kind"
     );
 
-    let mut got: Vec<_> = report
-        .missing_refs
-        .iter()
-        .map(|m| {
-            (
-                m.missing_type,
-                m.missing_id,
-                m.referencing_type,
-                m.referencing_id,
-            )
-        })
-        .collect();
+    let mut got: Vec<String> = report.missing.iter().map(ToString::to_string).collect();
     got.sort_unstable();
-
-    let mut want = vec![
-        ('n', 2, 'w', 10),
-        ('n', 3, 'r', 100),
-        ('w', 20, 'r', 100),
-        ('r', 200, 'r', 100),
-        ('r', 200, 'r', 100),
-        ('r', 200, 'r', 101),
-    ];
-    want.sort_unstable();
-
     assert_eq!(
-        got, want,
-        "show_ids should preserve every missing-ref occurrence, including duplicate relation members"
+        got,
+        [
+            "n2 in w10",
+            "n3 in r100",
+            "r200 in r100",
+            "r200 in r100",
+            "r200 in r101",
+            "w20 in r100",
+        ],
+        "every missing reference is described, also a repeated one"
     );
 
     let limited = run_check_refs(&input, true, Some(2)).expect("check_refs with max_errors");
-    assert_eq!(limited.missing_refs.len(), 2);
-    assert_eq!(limited.total_missing(), report.total_missing());
+    assert_eq!(limited.missing.len(), 2);
     assert_eq!(
-        limited.missing_relation_member_occurrences, report.missing_relation_member_occurrences,
-        "limiting displayed details must not limit the counts"
+        counts_of(&limited),
+        counts,
+        "limiting the described references must not limit the counts"
     );
 
     let counts_only = run_check_refs(&input, true, None).expect("check_refs without show_ids");
-    assert!(
-        counts_only.missing_refs.is_empty(),
-        "show_ids=false should not materialize missing_refs"
-    );
-    assert_eq!(counts_only.missing_node_refs, report.missing_node_refs);
-    assert_eq!(counts_only.missing_way_refs, report.missing_way_refs);
-    assert_eq!(
-        counts_only.missing_node_members,
-        report.missing_node_members
-    );
-    assert_eq!(
-        counts_only.missing_relation_members,
-        report.missing_relation_members
-    );
-    assert_eq!(
-        counts_only.missing_relation_member_occurrences,
-        report.missing_relation_member_occurrences
-    );
+    assert!(counts_only.missing.is_empty());
+    assert_eq!(counts_of(&counts_only), counts);
 }
 
 // ---------------------------------------------------------------------------
@@ -941,16 +945,16 @@ fn relabelled_way_blob(dir: &std::path::Path, kind: u8) -> std::path::PathBuf {
 }
 
 fn assert_stopped<R>(
-    outcome: pbfhogg::check::CheckOutcome<R>,
+    outcome: pbfhogg::inspect::CheckOutcome<R>,
     claimed: pbfhogg::ElementKind,
     what: &str,
 ) {
-    let pbfhogg::check::CheckOutcome::Stopped(stopped) = outcome else {
+    let pbfhogg::inspect::CheckOutcome::Stopped(stopped) = outcome else {
         panic!("{what}: the check must stop at the contradicted claim");
     };
     assert_eq!(
-        stopped.contradiction(),
-        Some(pbfhogg::KindContradiction {
+        stopped.reason,
+        pbfhogg::inspect::StopReason::KindContradiction(pbfhogg::KindContradiction {
             claimed,
             found: pbfhogg::ElementKind::Way,
         }),
@@ -964,7 +968,7 @@ fn verify_ids_outcome(
     path: &std::path::Path,
     full: bool,
     type_filter: Option<pbfhogg::TypeFilter>,
-) -> pbfhogg::check::CheckOutcome<pbfhogg::check::verify_ids::VerifyIdsReport> {
+) -> pbfhogg::inspect::CheckOutcome<pbfhogg::inspect::IdReport> {
     verify_ids_limited(path, full, type_filter, 0)
 }
 
@@ -973,15 +977,14 @@ fn verify_ids_limited(
     full: bool,
     type_filter: Option<pbfhogg::TypeFilter>,
     max_errors: usize,
-) -> pbfhogg::check::CheckOutcome<pbfhogg::check::verify_ids::VerifyIdsReport> {
-    let opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors,
-        direct_io: false,
-        full,
-        type_filter,
+) -> pbfhogg::inspect::CheckOutcome<pbfhogg::inspect::IdReport> {
+    let opts = pbfhogg::inspect::CheckIdsOptions {
+        type_filter: type_filter.unwrap_or_else(pbfhogg::TypeFilter::all),
+        find_duplicates: full,
+        max_violations: limit(max_errors),
+        ..Default::default()
     };
-    pbfhogg::check::verify_ids::verify_ids(path, &opts, &crate::common::test_host())
-        .expect("verify_ids runs")
+    pbfhogg::inspect::check_ids(path, &opts, &crate::common::test_host()).expect("verify_ids runs")
 }
 
 /// The honest fixture fails both checks on its contents, so the relabelled
@@ -992,11 +995,11 @@ fn the_relabel_fixture_fails_both_checks_honestly() {
     let path = dir.path().join("honest.osm.pbf");
     write_relabel_fixture(&path);
     let refs = run_check_refs(&path, false, None).expect("check_refs");
-    assert_eq!(refs.missing_node_refs, 1, "n99");
+    assert_eq!(refs.missing_nodes.elements, 1, "n99");
     let ids = verify_ids_outcome(&path, true, None)
-        .complete()
+        .into_report()
         .expect("verify_ids completes");
-    assert!(!ids.passed, "w10 twice");
+    assert!(!ids.passed(), "w10 twice");
 }
 
 /// A way blob labelled node or relation used to be skipped by the way phase
@@ -1024,10 +1027,10 @@ fn check_refs_stops_on_a_way_blob_claiming_another_kind() {
     // the gap `check --index` covers, pinned so a change to it is deliberate.
     let unseen = check_refs_outcome(&as_relation, false, None)
         .expect("check_refs runs")
-        .complete()
+        .into_report()
         .expect("the relation-claimed blob is never decoded");
-    assert!(unseen.is_valid());
-    assert_eq!(unseen.way_count, 0);
+    assert!(unseen.passed());
+    assert_eq!(unseen.ways, 0);
 }
 
 /// `check --ids` used to examine no way of a way blob labelled node or
@@ -1056,9 +1059,9 @@ fn check_ids_stops_on_a_way_blob_claiming_another_kind() {
         relations: false,
     };
     let unseen = verify_ids_outcome(&as_node, true, Some(ways_only))
-        .complete()
+        .into_report()
         .expect("the node-claimed blob is never decoded under -t way");
-    assert_eq!(unseen.way_count, 0);
+    assert_eq!(id_counts(&unseen), [None, Some(0), None]);
 }
 
 /// `check --ids`, with or without `--full`, reads its blobs as the header
@@ -1088,15 +1091,15 @@ fn check_ids_names_the_first_lying_blob_in_file_order() {
     std::fs::write(&path, bytes).expect("write the forged file");
     for full in [false, true] {
         for run in 0..16 {
-            let pbfhogg::check::CheckOutcome::Stopped(stopped) =
+            let pbfhogg::inspect::CheckOutcome::Stopped(stopped) =
                 verify_ids_outcome(&path, full, None)
             else {
                 panic!("full {full}, run {run}: the check must stop at a contradicted claim");
             };
             assert_eq!(stopped.blob, Some(1), "full {full}, run {run}");
             assert_eq!(
-                stopped.contradiction(),
-                Some(pbfhogg::KindContradiction {
+                stopped.reason,
+                pbfhogg::inspect::StopReason::KindContradiction(pbfhogg::KindContradiction {
                     claimed: pbfhogg::ElementKind::Relation,
                     found: pbfhogg::ElementKind::Way,
                 }),
@@ -1112,6 +1115,7 @@ fn check_ids_names_the_first_lying_blob_in_file_order() {
 /// still decides every check, at that blob, over valid blobs and over a
 /// payload the workers refused long before the walk reached the tail.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn checks_stop_on_a_late_partial_index_after_workers_start() {
     use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
     use pbfhogg::writer::{Compression, PbfWriter};
@@ -1154,44 +1158,53 @@ fn checks_stop_on_a_late_partial_index_after_workers_start() {
                 check_refs_outcome(&path, check_relations, None).expect("refs runs"),
             ));
             for full in [false, true] {
-                let ids_opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-                    max_errors: 0,
-                    direct_io: false,
-                    full,
-                    type_filter: None,
+                let ids_opts = pbfhogg::inspect::CheckIdsOptions {
+                    find_duplicates: full,
+                    max_violations: None,
+                    ..Default::default()
                 };
-                let refs_opts = pbfhogg::check::refs::CheckRefsOptions {
-                    direct_io: false,
-                    check_relations,
-                    show_ids: None,
+                let refs_opts = pbfhogg::inspect::CheckReferencesOptions {
+                    relations: check_relations,
+                    max_violations: Some(0),
+                    ..Default::default()
                 };
                 let pair =
-                    pbfhogg::check::pair::check_ids_and_refs(&path, &ids_opts, &refs_opts, &host)
+                    pbfhogg::inspect::check_ids_and_references(&path, &ids_opts, &refs_opts, &host)
                         .expect("the pair runs");
                 let label = format!("pair, full {full}, relations {check_relations}");
-                outcomes.push((format!("{label}: ids"), pair.ids));
+                outcomes.push((
+                    format!("{label}: ids"),
+                    pair.ids.expect("the pair's ids run"),
+                ));
                 refs_outcomes.push((
                     format!("{label}: refs"),
-                    pair.refs.expect("the pair's refs run"),
+                    pair.references.expect("the pair's refs run"),
                 ));
             }
         }
-        let stopped_at = |stopped: Option<pbfhogg::check::StoppedCheck>, check: &str| {
+        let stopped_at = |stopped: Option<pbfhogg::inspect::StoppedCheck>, check: &str| {
             let Some(stopped) = stopped else {
                 panic!("{what}, {check}: a late partial index stops the check");
             };
             assert!(
-                matches!(stopped.reason, pbfhogg::check::StopReason::PartiallyIndexed),
+                matches!(
+                    stopped.reason,
+                    pbfhogg::inspect::StopReason::PartiallyIndexed
+                ),
                 "{what}, {check}: {stopped:?}"
             );
             assert_eq!(stopped.blob, Some(2_049), "{what}, {check}");
-            assert_eq!(stopped.offset, Some(tail), "{what}, {check}");
+            assert_eq!(
+                stopped.offset,
+                Some(pbfhogg::ByteOffset(tail)),
+                "{what}, {check}"
+            );
         };
         for (check, outcome) in outcomes {
             stopped_at(
                 match outcome {
-                    pbfhogg::check::CheckOutcome::Stopped(s) => Some(s),
-                    pbfhogg::check::CheckOutcome::Complete(_) => None,
+                    pbfhogg::inspect::CheckOutcome::Stopped(s) => Some(s),
+                    pbfhogg::inspect::CheckOutcome::Complete(_) => None,
                 },
                 &check,
             );
@@ -1199,8 +1212,8 @@ fn checks_stop_on_a_late_partial_index_after_workers_start() {
         for (check, outcome) in refs_outcomes {
             stopped_at(
                 match outcome {
-                    pbfhogg::check::CheckOutcome::Stopped(s) => Some(s),
-                    pbfhogg::check::CheckOutcome::Complete(_) => None,
+                    pbfhogg::inspect::CheckOutcome::Stopped(s) => Some(s),
+                    pbfhogg::inspect::CheckOutcome::Complete(_) => None,
                 },
                 &check,
             );
@@ -1309,35 +1322,12 @@ impl Counters {
 }
 
 /// A refs report as comparable values: the counts and the sorted details.
-type RefsSummary = ([u64; 8], Vec<(char, i64, char, i64)>);
+type RefsSummary = (([u64; 4], Option<[u64; 7]>), Vec<String>);
 
-fn refs_summary(report: &pbfhogg::check::refs::RefCheckResult) -> RefsSummary {
-    let mut details: Vec<_> = report
-        .missing_refs
-        .iter()
-        .map(|m| {
-            (
-                m.missing_type,
-                m.missing_id,
-                m.referencing_type,
-                m.referencing_id,
-            )
-        })
-        .collect();
+fn refs_summary(report: &pbfhogg::inspect::ReferenceReport) -> RefsSummary {
+    let mut details: Vec<String> = report.missing.iter().map(ToString::to_string).collect();
     details.sort_unstable();
-    (
-        [
-            report.node_count,
-            report.way_count,
-            report.relation_count,
-            report.missing_node_refs,
-            report.missing_way_refs,
-            report.missing_node_members,
-            report.missing_relation_members,
-            report.missing_relation_member_occurrences,
-        ],
-        details,
-    )
+    (counts_of(report), details)
 }
 
 /// The elements of the unindexed fixtures below, and the indexed sorted
@@ -1416,15 +1406,14 @@ fn check_refs_judges_an_unindexed_file_as_its_indexed_twin_in_any_order() {
                 host.invocation =
                     pbfhogg::host::Invocation::with_sink(std::sync::Arc::clone(&counters)
                         as std::sync::Arc<dyn pbfhogg::debug::InstrumentSink>);
-                let opts = pbfhogg::check::refs::CheckRefsOptions {
-                    direct_io: false,
-                    check_relations,
-                    show_ids: show_ids
-                        .map(|max_errors| pbfhogg::check::refs::ShowIds { max_errors }),
+                let opts = pbfhogg::inspect::CheckReferencesOptions {
+                    relations: check_relations,
+                    max_violations: details(show_ids),
+                    ..Default::default()
                 };
-                let report = pbfhogg::check::refs::check_refs(&path, &opts, &host)
+                let report = pbfhogg::inspect::check_references(&path, &opts, &host)
                     .expect("check_refs")
-                    .complete()
+                    .into_report()
                     .expect("completes");
                 let what = format!("{name}, relations {check_relations}, show_ids {show_ids:?}");
                 assert_eq!(refs_summary(&report), want, "{what}");
@@ -1449,7 +1438,7 @@ fn check_refs_judges_an_unindexed_file_as_its_indexed_twin_in_any_order() {
                     "{what}: n99 twice, counted once per occurrence"
                 );
                 assert_eq!(
-                    report.missing_node_ref_occurrences, 2,
+                    report.missing_nodes.references, 2,
                     "{what}: the report carries the same occurrences"
                 );
             }
@@ -1528,7 +1517,7 @@ fn check_ids_reports_an_unindexed_file_as_its_indexed_twin() {
         for filter in filters {
             let report = |path: &std::path::Path| {
                 let r = verify_ids_outcome(path, full, filter)
-                    .complete()
+                    .into_report()
                     .expect("verify_ids completes");
                 // Compared in report order: no detail's place follows
                 // completion order on either file.
@@ -1539,18 +1528,10 @@ fn check_ids_reports_an_unindexed_file_as_its_indexed_twin() {
                     .iter()
                     .map(ToString::to_string)
                     .collect();
-                (
-                    [
-                        r.node_count,
-                        r.way_count,
-                        r.relation_count,
-                        r.total_violations,
-                    ],
-                    violations,
-                )
+                (id_counts(&r), r.total_violations, violations)
             };
             let want = report(&indexed);
-            assert!(want.0[3] > 0, "the fixture has violations");
+            assert!(want.1 > 0, "the fixture has violations");
             assert_eq!(report(&unindexed), want, "full {full}, filter {filter:?}");
         }
     }
@@ -1559,7 +1540,7 @@ fn check_ids_reports_an_unindexed_file_as_its_indexed_twin() {
 /// The stored violations of a complete `check --ids` report as JSON
 /// strings, and its type-order inversions as `(found, after)`, in report
 /// order.
-fn ids_violations(r: &pbfhogg::check::verify_ids::VerifyIdsReport) -> (Vec<String>, Vec<String>) {
+fn ids_violations(r: &pbfhogg::inspect::IdReport) -> (Vec<String>, Vec<String>) {
     let json = r.to_json_value("f");
     let violations = json["violations"].as_array().expect("violations");
     let pairs = violations
@@ -1626,10 +1607,10 @@ fn check_ids_judges_type_order_on_an_unindexed_file_as_on_its_indexed_twin() {
             for filter in [None, Some(NOT_NODES), Some(NODES_ONLY)] {
                 let judge = |path: &std::path::Path| {
                     let r = verify_ids_outcome(path, full, filter)
-                        .complete()
+                        .into_report()
                         .expect("verify_ids completes");
-                    let counts = [r.node_count, r.way_count, r.relation_count];
-                    (ids_violations(&r), r.total_violations, r.passed, counts)
+                    let counts = id_counts(&r);
+                    (ids_violations(&r), r.total_violations, r.passed(), counts)
                 };
                 let got = judge(&unindexed);
                 let what = format!("{name}, full {full}, filter {filter:?}");
@@ -1712,12 +1693,12 @@ fn check_ids_judges_an_unindexed_blob_by_its_group_order() {
         for full in [false, true] {
             for filter in [None, Some(NODES_ONLY)] {
                 let r = verify_ids_outcome(&path, full, filter)
-                    .complete()
+                    .into_report()
                     .expect("verify_ids completes");
                 let what = format!("{name}, full {full}, filter {filter:?}");
                 assert_eq!(ids_violations(&r).1, want, "{what}");
                 assert_eq!(r.total_violations, want.len() as u64, "{what}");
-                assert_eq!(r.passed, want.is_empty(), "{what}");
+                assert_eq!(r.passed(), want.is_empty(), "{what}");
             }
         }
     }
@@ -1750,7 +1731,7 @@ fn check_ids_type_order_is_reported_first_and_counted_past_the_limit() {
         write_blobs(&path, &blobs, indexed);
         for (max_errors, stored) in [(1, 1), (3, 3), (0, 4)] {
             let r = verify_ids_limited(&path, false, None, max_errors)
-                .complete()
+                .into_report()
                 .expect("verify_ids completes");
             let what = format!("indexed {indexed}, max_errors {max_errors}");
             assert_eq!(ids_violations(&r).0, all[..stored], "{what}");
@@ -1800,7 +1781,11 @@ fn an_unsupported_required_feature_refuses_every_reader() {
     let ok = dir.path().join("ok.osm.pbf");
     write_header_requiring(&ok, "DenseNodes");
     pbfhogg::ElementReader::from_path(&ok).expect("a supported requirement reads");
-    run_check_refs(&ok, false, None).expect("a supported requirement checks");
+    assert!(
+        run_check_refs(&ok, false, None)
+            .expect("a supported requirement checks")
+            .passed()
+    );
 
     let bad = dir.path().join("bad.osm.pbf");
     write_header_requiring(&bad, "UnsupportedExtension");
@@ -1809,22 +1794,20 @@ fn an_unsupported_required_feature_refuses_every_reader() {
         "element reader",
     );
     is_unsupported(run_check_refs(&bad, false, None).map(drop), "check refs");
-    let opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors: 0,
-        direct_io: false,
-        full: false,
-        type_filter: None,
+    let opts = pbfhogg::inspect::CheckIdsOptions {
+        max_violations: None,
+        ..Default::default()
     };
     is_unsupported(
-        pbfhogg::check::verify_ids::verify_ids(&bad, &opts, &crate::common::test_host()).map(drop),
+        pbfhogg::inspect::check_ids(&bad, &opts, &crate::common::test_host()).map(drop),
         "check ids",
     );
-    let opts = pbfhogg::check::index::CheckIndexOptions {
-        max_errors: 0,
-        direct_io: false,
+    let opts = pbfhogg::inspect::CheckBlobIndexesOptions {
+        max_violations: None,
+        ..Default::default()
     };
     is_unsupported(
-        pbfhogg::check::index::check_index(&bad, &opts, &crate::common::test_host()).map(drop),
+        pbfhogg::inspect::check_blob_indexes(&bad, &opts, &crate::common::test_host()).map(drop),
         "check index",
     );
     let opts = pbfhogg::inspect::InspectOptions {
@@ -1866,20 +1849,19 @@ fn an_unsupported_required_feature_refuses_every_reader() {
 
 /// An ID outcome as a comparable string: where it stopped, or its counts,
 /// totals and details in report order.
-fn ids_key(
-    outcome: &pbfhogg::check::CheckOutcome<pbfhogg::check::verify_ids::VerifyIdsReport>,
-) -> String {
+fn ids_key(outcome: &pbfhogg::inspect::CheckOutcome<pbfhogg::inspect::IdReport>) -> String {
     match outcome {
-        pbfhogg::check::CheckOutcome::Stopped(s) => format!("stopped {:?} {:?}", s.reason, s.blob),
-        pbfhogg::check::CheckOutcome::Complete(r) => format!(
-            "{} {} {} {} {} {} {} {:?}",
+        pbfhogg::inspect::CheckOutcome::Stopped(s) => {
+            format!("stopped {:?} {:?}", s.reason, s.blob)
+        }
+        pbfhogg::inspect::CheckOutcome::Complete(r) => format!(
+            "{} {} {:?} {:?} {:?} {} {:?}",
             r.header_sorted,
             r.indexed,
-            r.node_count,
-            r.way_count,
-            r.relation_count,
+            r.nodes,
+            r.ways,
+            r.relations,
             r.total_violations,
-            r.has_negative_ids,
             id_details(r)
         ),
     }
@@ -1888,20 +1870,20 @@ fn ids_key(
 /// A reference outcome as a comparable string: its error, where it
 /// stopped, or its counts and sorted details.
 fn refs_key(
-    result: &pbfhogg::Result<pbfhogg::check::CheckOutcome<pbfhogg::check::refs::RefCheckResult>>,
+    result: &pbfhogg::Result<pbfhogg::inspect::CheckOutcome<pbfhogg::inspect::ReferenceReport>>,
 ) -> String {
     match result {
         Err(e) => format!("error {e}"),
-        Ok(pbfhogg::check::CheckOutcome::Stopped(s)) => {
+        Ok(pbfhogg::inspect::CheckOutcome::Stopped(s)) => {
             format!("stopped {:?} {:?}", s.reason, s.blob)
         }
-        Ok(pbfhogg::check::CheckOutcome::Complete(r)) => format!("{:?}", refs_summary(r)),
+        Ok(pbfhogg::inspect::CheckOutcome::Complete(r)) => format!("{:?}", refs_summary(r)),
     }
 }
 
 /// Run the pair and the two separate calls with the same options and
-/// compare: an ID error ends both runs with the same message, otherwise
-/// each check's outcome is the one its own call returns.
+/// compare: each check's outcome or error is the one its own call returns, and
+/// the pair fails, with the ID check's error, only where both calls fail.
 fn assert_pair_matches_the_two_calls(
     path: &std::path::Path,
     full: bool,
@@ -1909,36 +1891,54 @@ fn assert_pair_matches_the_two_calls(
     check_relations: bool,
 ) {
     let host = crate::common::test_host();
-    let ids_opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors: 0,
-        direct_io: false,
-        full,
-        type_filter,
+    let ids_opts = pbfhogg::inspect::CheckIdsOptions {
+        type_filter: type_filter.unwrap_or_else(pbfhogg::TypeFilter::all),
+        find_duplicates: full,
+        max_violations: None,
+        ..Default::default()
     };
-    let refs_opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io: false,
-        check_relations,
-        show_ids: Some(pbfhogg::check::refs::ShowIds { max_errors: 0 }),
+    let refs_opts = pbfhogg::inspect::CheckReferencesOptions {
+        relations: check_relations,
+        max_violations: None,
+        ..Default::default()
     };
     let what = format!(
         "{}, full {full}, filter {}, relations {check_relations}",
         path.display(),
         type_filter.is_some()
     );
-    let pair = pbfhogg::check::pair::check_ids_and_refs(path, &ids_opts, &refs_opts, &host);
-    let ids = pbfhogg::check::verify_ids::verify_ids(path, &ids_opts, &host);
-    match (ids, pair) {
-        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{what}"),
-        (Ok(ids), Ok(pair)) => {
-            assert_eq!(ids_key(&pair.ids), ids_key(&ids), "{what}");
-            let refs = pbfhogg::check::refs::check_refs(path, &refs_opts, &host);
-            assert_eq!(refs_key(&pair.refs), refs_key(&refs), "{what}");
+    let pair = pbfhogg::inspect::check_ids_and_references(path, &ids_opts, &refs_opts, &host);
+    let ids = pbfhogg::inspect::check_ids(path, &ids_opts, &host);
+    let refs = pbfhogg::inspect::check_references(path, &refs_opts, &host);
+    match pair {
+        Ok(pair) => {
+            assert_eq!(
+                (ids_result_key(&pair.ids), refs_key(&pair.references)),
+                (ids_result_key(&ids), refs_key(&refs)),
+                "{what}"
+            );
+            assert!(
+                ids.is_ok() || refs.is_ok(),
+                "{what}: neither check has an outcome"
+            );
         }
-        (ids, pair) => panic!(
-            "{what}: the ID call {} but the pair {}",
-            if ids.is_ok() { "ran" } else { "failed" },
-            if pair.is_ok() { "ran" } else { "failed" }
-        ),
+        Err(pair) => {
+            assert_eq!(format!("error {pair}"), ids_result_key(&ids), "{what}");
+            assert!(
+                refs_key(&refs).starts_with("error "),
+                "{what}: the pair lost the outcome of the references"
+            );
+        }
+    }
+}
+
+/// [`ids_key`], or the error.
+fn ids_result_key(
+    result: &pbfhogg::Result<pbfhogg::inspect::CheckOutcome<pbfhogg::inspect::IdReport>>,
+) -> String {
+    match result {
+        Err(e) => format!("error {e}"),
+        Ok(outcome) => ids_key(outcome),
     }
 }
 
@@ -2099,21 +2099,18 @@ fn the_pair_reads_an_unindexed_file_once() {
     host.invocation = pbfhogg::host::Invocation::with_sink(
         std::sync::Arc::clone(&counters) as std::sync::Arc<dyn pbfhogg::debug::InstrumentSink>
     );
-    let ids_opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors: 0,
-        direct_io: false,
-        full: false,
-        type_filter: None,
+    let ids_opts = pbfhogg::inspect::CheckIdsOptions {
+        max_violations: None,
+        ..Default::default()
     };
-    let refs_opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io: false,
-        check_relations: false,
-        show_ids: None,
+    let refs_opts = pbfhogg::inspect::CheckReferencesOptions {
+        max_violations: Some(0),
+        ..Default::default()
     };
-    let pair = pbfhogg::check::pair::check_ids_and_refs(&path, &ids_opts, &refs_opts, &host)
+    let pair = pbfhogg::inspect::check_ids_and_references(&path, &ids_opts, &refs_opts, &host)
         .expect("the pair runs");
-    assert!(pair.ids.complete().is_some());
-    assert!(pair.refs.expect("refs runs").complete().is_some());
+    assert!(pair.ids.expect("ids runs").into_report().is_some());
+    assert!(pair.references.expect("refs runs").into_report().is_some());
     assert_eq!(counters.get("checkpair_physical_blobs"), 3);
     assert_eq!(counters.get("checkrefs_unindexed_blobs"), 3);
     assert_eq!(counters.get("checkrefs_node_blobs"), 0);
@@ -2136,21 +2133,18 @@ fn the_pair_reads_an_indexed_file_once() {
     host.invocation = pbfhogg::host::Invocation::with_sink(
         std::sync::Arc::clone(&counters) as std::sync::Arc<dyn pbfhogg::debug::InstrumentSink>
     );
-    let ids_opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors: 0,
-        direct_io: false,
-        full: false,
-        type_filter: None,
+    let ids_opts = pbfhogg::inspect::CheckIdsOptions {
+        max_violations: None,
+        ..Default::default()
     };
-    let refs_opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io: false,
-        check_relations: false,
-        show_ids: None,
+    let refs_opts = pbfhogg::inspect::CheckReferencesOptions {
+        max_violations: Some(0),
+        ..Default::default()
     };
-    let pair = pbfhogg::check::pair::check_ids_and_refs(&path, &ids_opts, &refs_opts, &host)
+    let pair = pbfhogg::inspect::check_ids_and_references(&path, &ids_opts, &refs_opts, &host)
         .expect("the pair runs");
-    assert!(pair.ids.complete().is_some());
-    assert!(pair.refs.expect("refs runs").complete().is_some());
+    assert!(pair.ids.expect("ids runs").into_report().is_some());
+    assert!(pair.references.expect("refs runs").into_report().is_some());
     // One blob per kind, each read once.
     assert_eq!(counters.get("checkpair_physical_blobs"), 3);
     assert_eq!(counters.get("checkrefs_node_blobs"), 1);
@@ -2188,10 +2182,10 @@ fn the_pair_attributes_an_unreadable_blob_to_each_check_reading_it() {
         ],
     );
     let host = crate::common::test_host();
-    let refs_opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io: false,
-        check_relations: true,
-        show_ids: None,
+    let refs_opts = pbfhogg::inspect::CheckReferencesOptions {
+        relations: true,
+        max_violations: Some(0),
+        ..Default::default()
     };
     for (route, source) in [("indexed", &indexed), ("unindexed", &unindexed)] {
         let bytes = std::fs::read(source).expect("read fixture");
@@ -2206,13 +2200,11 @@ fn the_pair_attributes_an_unreadable_blob_to_each_check_reading_it() {
             assert_pair_matches_everywhere(&path);
 
             let what = format!("{route}, unreadable {kind} blob");
-            let all = pbfhogg::check::verify_ids::VerifyIdsOptions {
-                max_errors: 0,
-                direct_io: false,
-                full: false,
-                type_filter: None,
+            let all = pbfhogg::inspect::CheckIdsOptions {
+                max_violations: None,
+                ..Default::default()
             };
-            let Err(e) = pbfhogg::check::pair::check_ids_and_refs(&path, &all, &refs_opts, &host)
+            let Err(e) = pbfhogg::inspect::check_ids_and_references(&path, &all, &refs_opts, &host)
             else {
                 panic!("{what}: the pair ran past the blob");
             };
@@ -2232,12 +2224,12 @@ fn the_pair_attributes_an_unreadable_blob_to_each_check_reading_it() {
                 ways: false,
                 relations: kind == "nodes",
             };
-            let filtered = pbfhogg::check::verify_ids::VerifyIdsOptions {
-                type_filter: Some(other),
+            let filtered = pbfhogg::inspect::CheckIdsOptions {
+                type_filter: other,
                 ..all
             };
             let pair =
-                pbfhogg::check::pair::check_ids_and_refs(&path, &filtered, &refs_opts, &host);
+                pbfhogg::inspect::check_ids_and_references(&path, &filtered, &refs_opts, &host);
             if route == "unindexed" {
                 let Err(filtered) = pair else {
                     panic!("{what}, filtered: the pair ran past the blob");
@@ -2248,13 +2240,459 @@ fn the_pair_attributes_an_unreadable_blob_to_each_check_reading_it() {
             let pair =
                 pair.unwrap_or_else(|e| panic!("{what}, filtered: the ID check failed: {e}"));
             assert!(
-                pair.ids.complete().is_some(),
+                pair.ids.is_ok_and(|outcome| outcome.report().is_some()),
                 "{what}: the ID check stopped"
             );
-            let Err(refs) = pair.refs else {
+            let Err(refs) = pair.references else {
                 panic!("{what}: the reference check ran past the blob");
             };
             assert_eq!(refs.to_string(), e.to_string(), "{what}");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Indexdata that is not to be believed
+// ---------------------------------------------------------------------------
+
+const WAYS_ONLY: pbfhogg::TypeFilter = pbfhogg::TypeFilter {
+    nodes: false,
+    ways: true,
+    relations: false,
+};
+
+/// Two way blobs, the second labelled relation, over one node: way 10, then way
+/// 9, which is out of order and uses the missing node 42.
+fn hidden_way_blob(dir: &std::path::Path) -> std::path::PathBuf {
+    let honest = dir.join("two-way-blobs.osm.pbf");
+    write_blobs(
+        &honest,
+        &[
+            Blob::Nodes(&[node(1)]),
+            Blob::Ways(&[way(10, &[1])]),
+            Blob::Ways(&[way(9, &[42])]),
+        ],
+        true,
+    );
+    let bytes = std::fs::read(&honest).expect("read the fixture");
+    let lying = crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 3, |index| {
+        assert_eq!(index[1], 1, "frame 3 is the second way blob");
+        index[1] = 2;
+    });
+    let path = dir.join("hidden-way.osm.pbf");
+    std::fs::write(&path, lying).expect("write the forged file");
+    path
+}
+
+/// A check that skips the blobs of a kind passes a file whose claims hide a
+/// fault there. Told to distrust the indexdata it finds the fault, alone and in
+/// the pair, where one of the two asking for it is enough.
+#[test]
+fn a_check_that_distrusts_the_indexdata_finds_what_a_claim_hides() {
+    let dir = crate::common::test_scratch();
+    let path = hidden_way_blob(dir.path());
+    let host = crate::common::test_host();
+    let ids = |distrust_blob_indexes| pbfhogg::inspect::CheckIdsOptions {
+        type_filter: WAYS_ONLY,
+        distrust_blob_indexes,
+        ..Default::default()
+    };
+    let refs = |distrust_blob_indexes| pbfhogg::inspect::CheckReferencesOptions {
+        distrust_blob_indexes,
+        ..Default::default()
+    };
+    let check_ids = |distrust| {
+        pbfhogg::inspect::check_ids(&path, &ids(distrust), &host).expect("the ID check runs")
+    };
+    let check_refs = |distrust| {
+        pbfhogg::inspect::check_references(&path, &refs(distrust), &host)
+            .expect("the reference check runs")
+    };
+
+    assert!(check_ids(false).passed(), "the way out of order is hidden");
+    assert!(check_refs(false).passed(), "its missing node is hidden");
+
+    let assert_ids_found = |outcome: &pbfhogg::inspect::CheckOutcome<_>, what: &str| {
+        let report: &pbfhogg::inspect::IdReport = outcome.report().expect(what);
+        assert_eq!(id_counts(report), [None, Some(2), None], "{what}");
+        assert_eq!(id_details(report), ["9 after 10"], "{what}");
+        assert!(
+            report.indexed,
+            "{what}: the file has indexdata all the same"
+        );
+        assert!(!outcome.passed(), "{what}");
+    };
+    let assert_refs_found = |outcome: &pbfhogg::inspect::CheckOutcome<_>, what: &str| {
+        let report: &pbfhogg::inspect::ReferenceReport = outcome.report().expect(what);
+        assert_eq!(report.ways, 2, "{what}");
+        assert_eq!(report.missing.len(), 1, "{what}");
+        assert_eq!(report.missing[0].to_string(), "n42 in w9", "{what}");
+        assert!(!outcome.passed(), "{what}");
+    };
+    assert_ids_found(&check_ids(true), "IDs alone");
+    assert_refs_found(&check_refs(true), "references alone");
+
+    for (ids_distrust, refs_distrust) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let what = format!("the pair, {ids_distrust} and {refs_distrust}");
+        let pair = pbfhogg::inspect::check_ids_and_references(
+            &path,
+            &ids(ids_distrust),
+            &refs(refs_distrust),
+            &host,
+        )
+        .expect("the pair runs");
+        let ids_outcome = pair.ids.expect("the IDs have an outcome");
+        let refs_outcome = pair.references.expect("the references have an outcome");
+        if ids_distrust || refs_distrust {
+            assert_ids_found(&ids_outcome, &what);
+            assert_refs_found(&refs_outcome, &what);
+        } else {
+            assert!(ids_outcome.passed() && refs_outcome.passed(), "{what}");
+        }
+    }
+}
+
+/// A false claim that a check meets stops it. Told to distrust the indexdata it
+/// goes on, and reports what the honest file shows, duplicates included.
+#[test]
+fn a_check_that_distrusts_the_indexdata_does_not_stop_at_a_false_claim() {
+    let dir = crate::common::test_scratch();
+    let host = crate::common::test_host();
+    let honest = dir.path().join("honest.osm.pbf");
+    write_relabel_fixture(&honest);
+    for kind in [0, 2] {
+        let lying = relabelled_way_blob(dir.path(), kind);
+        for find_duplicates in [false, true] {
+            let ids = |path: &std::path::Path, distrust_blob_indexes| {
+                let options = pbfhogg::inspect::CheckIdsOptions {
+                    find_duplicates,
+                    distrust_blob_indexes,
+                    ..Default::default()
+                };
+                pbfhogg::inspect::check_ids(path, &options, &host).expect("the ID check runs")
+            };
+            assert!(ids(&lying, false).report().is_none());
+            assert_eq!(ids(&lying, true), ids(&honest, false), "claims {kind}");
+            assert!(!ids(&lying, true).passed());
+        }
+        for relations in [false, true] {
+            let refs = |path: &std::path::Path, distrust_blob_indexes| {
+                let options = pbfhogg::inspect::CheckReferencesOptions {
+                    relations,
+                    distrust_blob_indexes,
+                    ..Default::default()
+                };
+                let report = pbfhogg::inspect::check_references(path, &options, &host)
+                    .expect("the reference check runs")
+                    .into_report()
+                    .expect("completes");
+                refs_summary(&report)
+            };
+            assert_eq!(refs(&lying, true), refs(&honest, false), "claims {kind}");
+        }
+    }
+
+    // A file of which only some blobs have indexdata stops the checks all the
+    // same.
+    let bytes = std::fs::read(&honest).expect("read the fixture");
+    let partial = dir.path().join("partial.osm.pbf");
+    let cleared =
+        crate::common::adversarial::mutate_blob_header_indexdata(&bytes, WAY_BLOB, Vec::clear);
+    std::fs::write(&partial, cleared).expect("write the fixture");
+    let ids = pbfhogg::inspect::CheckIdsOptions {
+        distrust_blob_indexes: true,
+        ..Default::default()
+    };
+    let refs = pbfhogg::inspect::CheckReferencesOptions {
+        distrust_blob_indexes: true,
+        ..Default::default()
+    };
+    let pbfhogg::inspect::CheckOutcome::Stopped(stopped) =
+        pbfhogg::inspect::check_ids(&partial, &ids, &host).expect("the ID check runs")
+    else {
+        panic!("a partially indexed file stops the ID check");
+    };
+    assert_eq!(
+        stopped.reason,
+        pbfhogg::inspect::StopReason::PartiallyIndexed
+    );
+    assert_eq!(stopped.blob, Some(WAY_BLOB as u64));
+    let refs = pbfhogg::inspect::check_references(&partial, &refs, &host).expect("runs");
+    assert!(refs.report().is_none() && !refs.passed());
+}
+
+/// By default a blob without elements counts as the kind it claims, so it can
+/// be out of order. Told to distrust the indexdata the check sees that nothing
+/// is.
+#[test]
+fn an_empty_blob_is_out_of_order_only_by_its_claim() {
+    let dir = crate::common::test_scratch();
+    let host = crate::common::test_host();
+    let honest = dir.path().join("honest.osm.pbf");
+    write_blobs(
+        &honest,
+        &[Blob::Ways(&[way(10, &[1])]), Blob::Nodes(&[node(1)])],
+        true,
+    );
+    let bytes = std::fs::read(&honest).expect("read the fixture");
+    let empty = crate::common::adversarial::mutate_blob_payload(&bytes, 1, |payload| {
+        // The required string table and no group.
+        *payload = vec![0x0a, 0x02, 0x0a, 0x00];
+    });
+    let path = dir.path().join("empty-way-blob.osm.pbf");
+    std::fs::write(&path, empty).expect("write the fixture");
+    for (distrust_blob_indexes, want) in [(false, vec!["node after way"]), (true, vec![])] {
+        let options = pbfhogg::inspect::CheckIdsOptions {
+            distrust_blob_indexes,
+            ..Default::default()
+        };
+        let report = pbfhogg::inspect::check_ids(&path, &options, &host)
+            .expect("runs")
+            .into_report()
+            .expect("completes");
+        assert_eq!(id_details(&report), want);
+        assert_eq!(id_counts(&report), [Some(1), Some(0), Some(0)]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a report knows
+// ---------------------------------------------------------------------------
+
+/// The number of duplicates is known where the order of the IDs proves that
+/// there are none, or where they were looked for, and is never a 0 that nobody
+/// established.
+#[test]
+fn an_id_report_tells_unknown_duplicates_from_none() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("ids.osm.pbf");
+    let duplicates = |ids: &[i64], find_duplicates| {
+        let nodes: Vec<_> = ids.iter().map(|&id| node(id)).collect();
+        crate::common::write_multi_block_test_pbf(&input, &nodes, &[], &[], 1);
+        let options = pbfhogg::inspect::CheckIdsOptions {
+            find_duplicates,
+            max_violations: Some(0),
+            ..Default::default()
+        };
+        let report = pbfhogg::inspect::check_ids(&input, &options, &crate::common::test_host())
+            .expect("runs")
+            .into_report()
+            .expect("completes");
+        assert!(report.violations.is_empty(), "none are described");
+        (
+            report.nodes.expect("nodes were checked").duplicates,
+            report.total_violations,
+        )
+    };
+    // In order, and out of order with blobs that cannot share an ID.
+    assert_eq!(duplicates(&[1, 2, 3], false), (Some(0), 0));
+    assert_eq!(duplicates(&[3, 1], false), (Some(0), 1));
+    // Twice out of order, and two more than the first 7.
+    assert_eq!(duplicates(&[7, 7, 7], false), (None, 2));
+    assert_eq!(duplicates(&[7, 7, 7], true), (Some(2), 4));
+}
+
+/// The order of the kinds is checked whatever kinds the IDs are checked of.
+#[test]
+fn no_kind_of_id_still_checks_the_order_of_the_kinds() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("reversed.osm.pbf");
+    for indexed in [false, true] {
+        write_blobs(
+            &path,
+            &[Blob::Ways(&[way(10, &[1])]), Blob::Nodes(&[node(1)])],
+            indexed,
+        );
+        let report = verify_ids_outcome(&path, true, Some(pbfhogg::TypeFilter::none()))
+            .into_report()
+            .expect("completes");
+        assert_eq!(id_counts(&report), [None; 3]);
+        assert_eq!(id_details(&report), ["node after way"]);
+        assert!(!report.passed());
+    }
+}
+
+/// Without a violation described the count stays, for the claims of blobs too,
+/// where the finding about the whole file is not described either.
+#[test]
+fn a_blob_index_report_can_describe_nothing() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("honest.osm.pbf");
+    write_relabel_fixture(&path);
+    let bytes = std::fs::read(&path).expect("read the fixture");
+    let lying = crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 1, |index| {
+        index[1] = 1;
+    });
+    let mut partial =
+        crate::common::adversarial::mutate_blob_header_indexdata(&lying, WAY_BLOB, Vec::clear);
+    // A blob of an unknown type behind the header has a number too: a
+    // BlobHeader of type "Extra", and a Blob with one raw byte.
+    let first = crate::common::adversarial::locate_blobs(&partial)[1].frame_start;
+    let extra = b"\0\0\0\x09\x0a\x05Extra\x18\x03\x0a\x01x";
+    partial.splice(first..first, extra.iter().copied());
+    let way_blob = WAY_BLOB as u64 + 1;
+    std::fs::write(&path, partial).expect("write the fixture");
+    let report = |max_violations| {
+        let options = pbfhogg::inspect::CheckBlobIndexesOptions {
+            max_violations,
+            ..Default::default()
+        };
+        pbfhogg::inspect::check_blob_indexes(&path, &options, &crate::common::test_host())
+            .expect("runs")
+    };
+    let all = report(None);
+    assert!(all.violations.len() >= 2 && !all.passed());
+    assert_eq!(all.total_violations, all.violations.len() as u64);
+    // Every violation names its blob by its place in the file.
+    let blobs = crate::common::adversarial::locate_blobs(&std::fs::read(&path).expect("read"));
+    for violation in &all.violations {
+        let blob = usize::try_from(violation.blob).expect("small");
+        assert_eq!(violation.offset.0, blobs[blob].frame_start as u64);
+    }
+    let last = all.violations.last().expect("not empty");
+    assert_eq!(
+        (&last.kind, last.blob),
+        (
+            &pbfhogg::inspect::BlobIndexViolationKind::MissingAmongIndexed,
+            way_blob
+        )
+    );
+    let one = report(Some(1));
+    assert_eq!(one.violations, std::slice::from_ref(last));
+    let none = report(Some(0));
+    assert!(none.violations.is_empty());
+    assert_eq!(none.total_violations, all.total_violations);
+}
+
+/// Once the reference check has an outcome, an error that the ID check meets
+/// later is its own: here a relation blob that cannot be decoded, which a
+/// reference check without relations does not need. Nothing is kept of a check
+/// that failed too.
+#[test]
+fn the_pair_keeps_a_finished_reference_check_beside_an_error_of_the_id_check() {
+    use crate::common::adversarial;
+
+    let dir = crate::common::test_scratch();
+    let (nodes, ways, relations) = refs_fixture_elements();
+    let honest = dir.path().join("honest.osm.pbf");
+    write_test_pbf_sorted(&honest, &nodes, &ways, &relations);
+    let bytes = std::fs::read(&honest).expect("read fixture");
+    let path = dir.path().join("unreadable-relations.osm.pbf");
+    let corrupt = adversarial::mutate_blob_payload(&bytes, 3, |payload| {
+        payload.truncate(payload.len() - 2);
+    });
+    std::fs::write(&path, corrupt).expect("write fixture");
+    let host = crate::common::test_host();
+    let pair = |relations| {
+        pbfhogg::inspect::check_ids_and_references(
+            &path,
+            &Default::default(),
+            &pbfhogg::inspect::CheckReferencesOptions {
+                relations,
+                ..Default::default()
+            },
+            &host,
+        )
+    };
+
+    let outcomes = pair(false).expect("the reference check has an outcome");
+    let error = outcomes.ids.expect_err("the ID check read the blob");
+    assert_eq!(error.blob_index(), Some(3));
+    let references = outcomes.references.expect("it had ended");
+    let alone = run_check_refs(&path, false, Some(0)).expect("the reference check alone");
+    assert_eq!(
+        refs_summary(references.report().expect("completes")),
+        refs_summary(&alone)
+    );
+
+    let Err(both) = pair(true) else {
+        panic!("neither check has an outcome");
+    };
+    assert_eq!(both.to_string(), error.to_string());
+
+    // A reference check that had stopped keeps that outcome as well.
+    let lying = adversarial::mutate_blob_header_indexdata(
+        &std::fs::read(&path).expect("read"),
+        WAY_BLOB,
+        |index| index[1] = 0,
+    );
+    std::fs::write(&path, lying).expect("write fixture");
+    let ids = pbfhogg::inspect::CheckIdsOptions {
+        type_filter: pbfhogg::TypeFilter {
+            relations: true,
+            ..pbfhogg::TypeFilter::none()
+        },
+        ..Default::default()
+    };
+    let outcomes =
+        pbfhogg::inspect::check_ids_and_references(&path, &ids, &Default::default(), &host)
+            .expect("the reference check has an outcome");
+    let error = outcomes.ids.expect_err("the ID check read the relations");
+    assert_eq!(error.blob_index(), Some(3));
+    let references = outcomes.references.expect("it had stopped");
+    assert!(references.report().is_none() && !references.passed());
+}
+
+/// An error of the pass that looks for duplicates does not cost the reference
+/// check its outcome either. That pass reads blobs that could be read before, so
+/// the file is cut short when it starts.
+#[test]
+fn the_pair_keeps_a_finished_reference_check_beside_a_failed_duplicate_pass() {
+    use crate::common::adversarial;
+
+    struct CutShort {
+        path: std::path::PathBuf,
+        len: u64,
+    }
+    impl pbfhogg::debug::InstrumentSink for CutShort {
+        fn marker(&self, name: &str) {
+            if name == "VERIFYIDS_DUPLICATES_START" {
+                let file = std::fs::File::options().write(true).open(&self.path);
+                file.and_then(|file| file.set_len(self.len))
+                    .expect("cut the fixture short");
+            }
+        }
+        fn counter(&self, _: &str, _: i64) {}
+    }
+    let dir = crate::common::test_scratch();
+    for indexed in [true, false] {
+        let twice = dir.path().join("twice.osm.pbf");
+        write_blobs(
+            &twice,
+            &[
+                Blob::Nodes(&[node(5)]),
+                Blob::Nodes(&[node(5)]),
+                Blob::Ways(&[way(10, &[5])]),
+            ],
+            indexed,
+        );
+        let bytes = std::fs::read(&twice).expect("read fixture");
+        let sink = CutShort {
+            path: twice.clone(),
+            len: adversarial::locate_blobs(&bytes)[1].frame_start as u64,
+        };
+        let host = pbfhogg::host::Host {
+            invocation: pbfhogg::host::Invocation::with_sink(std::sync::Arc::new(sink)),
+            ..crate::common::test_host()
+        };
+        let outcomes = pbfhogg::inspect::check_ids_and_references(
+            &twice,
+            &pbfhogg::inspect::CheckIdsOptions {
+                find_duplicates: true,
+                ..Default::default()
+            },
+            &Default::default(),
+            &host,
+        )
+        .expect("the reference check has an outcome");
+        let error = outcomes.ids.expect_err("the second read fails");
+        assert!(
+            matches!(error.blob_index(), Some(1 | 2)),
+            "indexed {indexed}: {error}"
+        );
+        let references = outcomes.references.expect("it had ended");
+        assert!(references.passed(), "indexed {indexed}");
     }
 }

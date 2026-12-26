@@ -450,12 +450,12 @@ fn digest(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg
 }
 
 fn check_refs(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::check::refs::check_refs(
+    pbfhogg::inspect::check_references(
         &i.path("base.osm.pbf"),
-        &pbfhogg::check::refs::CheckRefsOptions {
-            direct_io: false,
-            check_relations: true,
-            show_ids: None,
+        &pbfhogg::inspect::CheckReferencesOptions {
+            relations: true,
+            max_violations: Some(0),
+            ..Default::default()
         },
         host,
     )
@@ -463,11 +463,11 @@ fn check_refs(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbf
 }
 
 fn check_index(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::check::index::check_index(
+    pbfhogg::inspect::check_blob_indexes(
         &i.path("base.osm.pbf"),
-        &pbfhogg::check::index::CheckIndexOptions {
-            max_errors: 0,
-            direct_io: false,
+        &pbfhogg::inspect::CheckBlobIndexesOptions {
+            max_violations: None,
+            ..Default::default()
         },
         host,
     )
@@ -475,13 +475,12 @@ fn check_index(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pb
 }
 
 fn check_ids(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::check::verify_ids::verify_ids(
+    pbfhogg::inspect::check_ids(
         &i.path("base.osm.pbf"),
-        &pbfhogg::check::verify_ids::VerifyIdsOptions {
-            max_errors: 0,
-            direct_io: false,
-            full: true,
-            type_filter: None,
+        &pbfhogg::inspect::CheckIdsOptions {
+            find_duplicates: true,
+            max_violations: None,
+            ..Default::default()
         },
         host,
     )
@@ -492,22 +491,22 @@ fn check_ids(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfh
 /// relation members) over `input`; the reference check's own error is the
 /// run's when the ID check completed.
 fn check_pair(i: &Inputs, input: &str, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    let pair = pbfhogg::check::pair::check_ids_and_refs(
+    let pair = pbfhogg::inspect::check_ids_and_references(
         &i.path(input),
-        &pbfhogg::check::verify_ids::VerifyIdsOptions {
-            max_errors: 0,
-            direct_io: false,
-            full: true,
-            type_filter: None,
+        &pbfhogg::inspect::CheckIdsOptions {
+            find_duplicates: true,
+            max_violations: None,
+            ..Default::default()
         },
-        &pbfhogg::check::refs::CheckRefsOptions {
-            direct_io: false,
-            check_relations: true,
-            show_ids: None,
+        &pbfhogg::inspect::CheckReferencesOptions {
+            relations: true,
+            max_violations: Some(0),
+            ..Default::default()
         },
         host,
     )?;
-    pair.refs.map(drop)
+    pair.ids.map(drop)?;
+    pair.references.map(drop)
 }
 
 fn check_pair_indexed(
@@ -534,14 +533,11 @@ fn check_locations(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::check::locations::check_locations(
+    pbfhogg::inspect::check_way_locations(
         &i.path("altw.osm.pbf"),
-        &pbfhogg::check::locations::CheckLocationsOptions {
-            max_errors: 0,
-            direct_io: false,
-            agreement: false,
-            store_budget_bytes: None,
-            projection_budget_bytes: None,
+        &pbfhogg::inspect::CheckWayLocationsOptions {
+            max_violations: None,
+            ..Default::default()
         },
         host,
     )

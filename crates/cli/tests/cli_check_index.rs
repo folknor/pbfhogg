@@ -232,7 +232,8 @@ fn unindexable_blobs_without_indexdata_violate_partial_coverage() {
             assert_eq!(report["total_violations"], 1);
             let violations = report["violations"].as_array().expect("violations");
             assert_eq!(violations.len(), 1);
-            assert_eq!(violations[0]["blob"], blob - 1);
+            // The number every other message gives the blob: the header is 0.
+            assert_eq!(violations[0]["blob"], blob);
             assert_eq!(violations[0]["offset"], offset);
             assert!(
                 violations[0]["detail"]

@@ -29,6 +29,16 @@ What a person would type can still be an option: `count_tags` takes its tag
 expressions there, since without any it counts every key, where the filters
 take theirs as an argument and refuse an empty list.
 
+An operation that checks a file has its answer in the result too. That a file
+does not pass is no error, so the result is `#[must_use]` and `passed` tells. A
+check stops where it would have to go on from a claim it has found false, or
+from a partially indexed file, which operations refuse. That is an
+outcome of its own (`CheckOutcome`) beside a report and an error: it says no
+about the file, and has no counts that could be taken for facts. What a report
+could not or was not asked to find out is a `None`, never a 0. Two checks that
+share a read are one operation with an outcome or an error for each, and fail
+only where neither has an outcome, or at a defect in pbfhogg.
+
 An option that several operations share is a field of each one's options,
 under one name and with one meaning. There is no bundle of them. An operation
 has the field when some valid request gives it its documented effect:
@@ -58,7 +68,11 @@ has the field when some valid request gives it its documented effect:
   the version, time and user of an element. `allow_unindexed` does not cover
   the tag keys, which input without indexdata can have. An operation that
   trusts the header about the order of the elements inside a blob checks that
-  as well, since it decodes them anyway; its docs say so.
+  as well, since it decodes them anyway; its docs say so. It does not
+  accept a partially indexed file. Of two operations that share a read, both
+  distrust if one is told to.
+- `max_violations: Option<usize>`: how many violations the report of a check
+  describes. `None` is all. All are counted, whatever it says.
 - `header`: the header fields to write instead of the derived ones.
 
 A field can have another default in another operation, where the job calls for

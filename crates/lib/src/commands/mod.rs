@@ -16,7 +16,7 @@ pub(crate) mod apply_changes;
 #[cfg(feature = "transform")]
 pub(crate) mod cat;
 #[cfg(feature = "inspect")]
-pub mod check;
+pub(crate) mod check;
 #[cfg(feature = "transform")]
 pub(crate) mod degrade;
 #[cfg(feature = "changes")]

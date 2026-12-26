@@ -1165,10 +1165,9 @@ indexdata), its JSON section `{"complete": false, "passed": false,
 "partially_indexed": {"blob", "offset"}}`. Other selected checks still run
 and print, so `check --ids --index` reports the index check beside it. A
 `Note:` names [`cat`](#cat), which indexes every blob that lacks
-indexdata. The judgement is made on blob headers only: a data blob no index
+indexdata. The judgement is made on blob headers only, so a data blob no index
 can describe (empty, or mixed kinds) carrying no indexdata among indexed
-ones stops these checks too, while `--index`, which decodes it, passes the
-file.
+ones stops these checks too. `--index` reports it as a violation.
 
 **A wholly unindexed input is checked, not refused.** With no claims to read blobs by,
 `--ids` and `--refs` read each blob once and judge every kind it holds in
@@ -1224,7 +1223,9 @@ order requires `--ids`. These checks report defects; they do not repair them.
 OSMData blob, re-derives the metadata from the payload with the scanner
 `cat` indexes with (and, where the blob carries tagdata, the key set from
 the same walk), and
-reports each disagreement with the blob's ordinal and byte offset.
+reports each disagreement with the blob's number and byte offset. The number
+is the blob's place in the file, the header being blob 0, as in every other
+message of pbfhogg.
 
 The input is read front to back through one open, so with `--index` alone
 `<FILE>` may be a stream (a FIFO, `/dev/stdin`). Blobs are decompressed and
@@ -1246,9 +1247,11 @@ worthless, so the command installs no blob filter, never calls
 blobs whose stored index claims a kind nobody asked about. Distrust is the only
 mode it has.
 
-Absence is not a claim. A blob with no indexdata, or no tagdata, is not
-reported; that is the ordinary state of any third-party PBF, and of every v1
-(26-byte) index, which has no bbox field at all.
+Absence is not a claim. A file with no indexdata, and a blob with no tagdata,
+is not reported; that is the ordinary state of any third-party PBF. Neither is
+a v1 (26-byte) index, which has no bbox field at all. Indexdata on some blobs
+and not on others is one violation for the file, reported at the first blob
+that has none.
 
 **Unreadable is not the same as absent.** Indexdata whose length, version byte
 or element-kind byte the reader does not recognise is reported as a violation
@@ -1258,10 +1261,10 @@ claims something it cannot back up is not a file that claims nothing.
 Malformed tagdata is reported the same way - including a key list that is
 out of order, repeats a key, or is followed by stray bytes, which readers
 also treat as no tagdata - and so is a well-formed tagdata
-attached to a blob this crate refuses to index at all - a group mixing element
-kinds, where any key set is necessarily incomplete because the scanner sees
-only the first element field, and `tags-filter` would skip the blob on the
-strength of it.
+attached to a blob this crate refuses to index at all, such as one with a group
+mixing element kinds. The format does not allow such a group, the check does not
+say whether the key set is right for it, and `tags-filter` would skip the blob
+on the strength of it.
 
 Two checks are containment rather than equality:
 

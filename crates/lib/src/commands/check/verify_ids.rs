@@ -1,6 +1,6 @@
 //! Validate PBF ID integrity: monotonicity, type ordering, and optional duplicate detection.
 
-use crate::ElementKind;
+use super::has_room;
 use crate::element_kind::ElementKindSet;
 use crate::error::Result;
 use crate::idset::IdSet;
@@ -9,7 +9,8 @@ use crate::owned::TypeFilter;
 use crate::read::block::{BlockBuffer, NoProjection};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::read::project_ids::{IdScratch, KindIds};
-use crate::scan::classify::KindSchedules;
+use crate::scan::classify::{KindClaims, KindSchedules};
+use crate::{ElementId, ElementKind};
 
 /// True when `id` does not strictly follow `prev` in canonical OSM ID order.
 ///
@@ -33,145 +34,235 @@ fn not_after(id: i64, prev: i64) -> bool {
 // Options
 // ---------------------------------------------------------------------------
 
-/// Configuration for the `verify_ids` command.
-pub struct VerifyIdsOptions {
-    /// Maximum number of violations to retain in the report. Zero means
-    /// unlimited. Scanning and exact counting continue past it. It also
-    /// bounds the details retained while scanning (at most this many per
-    /// blob and per kind), though not the rest of the check's working
-    /// memory, such as the duplicate pass's ID sets.
-    pub max_errors: usize,
-    /// Read the input's front (header and first-blob probe) with `O_DIRECT`.
-    /// The blob reads are parallel preads of unaligned blob ranges that
-    /// ignore it.
-    pub direct_io: bool,
-    /// When true, use `IdSet` per type to detect duplicate IDs.
-    /// Increases memory usage but catches duplicates that monotonicity alone cannot.
-    pub full: bool,
-    /// Restrict the check to these element types. `None` = all types.
-    pub type_filter: Option<TypeFilter>,
+/// Options of [`check_ids`].
+#[derive(Debug, Clone, Copy)]
+pub struct CheckIdsOptions {
+    /// The kinds of element whose IDs are checked, by default all.
+    ///
+    /// That nodes come before ways, and ways before relations, is checked for
+    /// all kinds whatever this says, so with [`TypeFilter::none()`] it is all
+    /// that is checked.
+    pub type_filter: TypeFilter,
+    /// Find the IDs that occur more than once, where IDs are out of order.
+    ///
+    /// Without this, [`passed`](IdReport::passed) says the same: IDs of which
+    /// one occurs twice are out of order, so the file does not pass, but the
+    /// report may not say which it was. With it, the duplicates of kinds that
+    /// are out of order are counted, and are among the
+    /// [`violations`](IdReport::violations). That can take a second read of
+    /// those blobs, and gigabytes of memory for a large file. For IDs in order
+    /// it takes neither.
+    pub find_duplicates: bool,
+    /// How many violations to describe in
+    /// [`violations`](IdReport::violations). `None` is all, `Some(0)` none, and
+    /// the default 100. All are counted.
+    pub max_violations: Option<usize>,
+    /// Decode every blob, instead of trusting what its indexdata says it holds.
+    ///
+    /// [`check_ids`] says what trusting it can cost. This option can cost time
+    /// where [`type_filter`](Self::type_filter) leaves out a kind, since its
+    /// blobs are then decoded too.
+    pub distrust_blob_indexes: bool,
+    /// Reads no element data: only the probe of the front is direct.
+    // The blob reads are parallel preads of unaligned blob ranges that ignore
+    // it.
+    #[doc(hidden)]
+    pub direct_reads: bool,
 }
 
-pub(super) fn effective_error_limit(max_errors: usize) -> Option<usize> {
-    if max_errors == 0 {
-        None
-    } else {
-        Some(max_errors)
+impl Default for CheckIdsOptions {
+    fn default() -> Self {
+        Self {
+            type_filter: TypeFilter::all(),
+            find_duplicates: false,
+            max_violations: Some(crate::tunables::CHECK_MAX_VIOLATIONS),
+            distrust_blob_indexes: false,
+            direct_reads: false,
+        }
     }
-}
-
-fn should_store_violation(current_len: usize, limit: Option<usize>) -> bool {
-    match limit {
-        Some(limit) => current_len < limit,
-        None => true,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Violation types
-// ---------------------------------------------------------------------------
-
-/// A single ID integrity violation.
-pub enum IdViolation {
-    /// An element ID is not strictly greater than the previous ID of the same type.
-    NonMonotonic {
-        elem_type: &'static str,
-        id: i64,
-        prev_id: i64,
-    },
-    /// An element ID appears more than once (only detected in full mode).
-    Duplicate { elem_type: &'static str, id: i64 },
-    /// Element types appear out of canonical order (nodes, then ways, then relations).
-    TypeOrder {
-        found: &'static str,
-        after: &'static str,
-    },
 }
 
 // ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------
 
-/// Result of an ID integrity verification pass.
-pub struct VerifyIdsReport {
-    /// Whether the PBF header declares Sort.Type_then_ID.
-    pub header_sorted: bool,
-    /// Whether the PBF has blob-level indexdata.
-    pub indexed: bool,
-    /// Whether full (duplicate detection) mode was used.
-    pub full: bool,
-    /// Number of nodes scanned.
-    pub node_count: u64,
-    /// Number of ways scanned.
-    pub way_count: u64,
-    /// Number of relations scanned.
-    pub relation_count: u64,
-    /// Stored violations, limited by `max_errors` unless it is zero.
-    pub violations: Vec<IdViolation>,
-    /// Total violation count (may exceed `violations.len()`).
-    pub total_violations: u64,
-    /// Whether some element ID of a selected kind is negative. Element IDs
-    /// only, never a reference or member; independent of the verdict and of
-    /// `max_errors`.
-    pub has_negative_ids: bool,
-    /// True when no violations were found.
-    pub passed: bool,
+/// A fault that [`check_ids`] found.
+///
+/// As text it is one line that says what is wrong with which element, or which
+/// kinds.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdViolation {
+    /// An element has the same ID as the one of its kind before it in the file,
+    /// or one that belongs before that.
+    OutOfOrder {
+        /// The element.
+        element: ElementId,
+        /// The ID of the one before it.
+        previous: i64,
+    },
+    /// An ID occurs again. One that occurs three times is reported twice. Only
+    /// with [`find_duplicates`](CheckIdsOptions::find_duplicates).
+    Duplicate {
+        /// The element.
+        element: ElementId,
+    },
+    /// Elements of a kind come after those of a kind that belongs after them.
+    /// Each pair of kinds is reported once for the file.
+    KindOrder {
+        /// The kind that comes too late.
+        found: ElementKind,
+        /// The kind it comes after.
+        after: ElementKind,
+    },
 }
 
-impl VerifyIdsReport {
-    /// Build the report as a JSON value.
+impl std::fmt::Display for IdViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfOrder {
+                element: ElementId { kind, id },
+                previous,
+            } => write!(f, "{kind} {id}: non-monotonic (previous: {previous})"),
+            Self::Duplicate {
+                element: ElementId { kind, id },
+            } => write!(f, "{kind} {id}: duplicate"),
+            Self::KindOrder { found, after } => write!(f, "type order: {found} after {after}"),
+        }
+    }
+}
+
+/// What [`check_ids`] found out about the elements of one kind.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdKindReport {
+    /// How many there are.
+    pub count: u64,
+    /// Whether any of them has a negative ID. That is no violation.
+    pub has_negative: bool,
+    /// How many of them have an ID that another one had before, so that an ID
+    /// that occurs three times counts twice. `None` if that is not known: they
+    /// are out of order, and
+    /// [`find_duplicates`](CheckIdsOptions::find_duplicates) was off.
+    pub duplicates: Option<u64>,
+}
+
+/// What [`check_ids`] found.
+#[must_use = "a file that fails a check is not an error"]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdReport {
+    /// Whether the header declares the file sorted. A file that is in order
+    /// passes without that.
+    pub header_sorted: bool,
+    /// Whether the blobs have indexdata that can be read. True for a file
+    /// without any blob of elements.
+    pub indexed: bool,
+    /// The nodes, or `None` if [`type_filter`](CheckIdsOptions::type_filter)
+    /// left them out.
+    pub nodes: Option<IdKindReport>,
+    /// The ways, or `None` if they were left out.
+    pub ways: Option<IdKindReport>,
+    /// The relations, or `None` if they were left out.
+    pub relations: Option<IdKindReport>,
+    /// The first violations, up to
+    /// [`max_violations`](CheckIdsOptions::max_violations): the order of the
+    /// kinds first, then the nodes, the ways and the relations. For each kind,
+    /// that is what is out of order, by its place in the file, and then the
+    /// duplicates by ID.
+    pub violations: Vec<IdViolation>,
+    /// How many violations there are, described or not.
+    pub total_violations: u64,
+}
+
+impl super::CheckOutcome<IdReport> {
+    /// Whether the check was made to its end and [found no
+    /// fault](IdReport::passed).
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.report().is_some_and(IdReport::passed)
+    }
+}
+
+impl IdReport {
+    /// Whether there is no violation.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.total_violations == 0
+    }
+
+    /// The three kinds in file order.
+    fn kinds(&self) -> [Option<IdKindReport>; 3] {
+        [self.nodes, self.ways, self.relations]
+    }
+
+    /// The element counts, 0 for a kind that was left out, as the command line
+    /// prints it.
+    fn counts(&self) -> [u64; 3] {
+        self.kinds().map(|kind| kind.map_or(0, |kind| kind.count))
+    }
+
+    fn has_negative_ids(&self) -> bool {
+        self.kinds().iter().flatten().any(|kind| kind.has_negative)
+    }
+
+    /// The command line's JSON report.
+    #[doc(hidden)]
     pub fn to_json_value(&self, file_name: &str) -> serde_json::Value {
         let violations_json: Vec<serde_json::Value> =
             self.violations.iter().map(violation_to_json).collect();
+        let [nodes, ways, relations] = self.counts();
 
         serde_json::json!({
             "file": file_name,
             "header_sorted": self.header_sorted,
             "indexed": self.indexed,
             "counts": {
-                "nodes": self.node_count,
-                "ways": self.way_count,
-                "relations": self.relation_count,
+                "nodes": nodes,
+                "ways": ways,
+                "relations": relations,
             },
-            "has_negative_ids": self.has_negative_ids,
-            "passed": self.passed,
+            "has_negative_ids": self.has_negative_ids(),
+            "passed": self.passed(),
             "total_violations": self.total_violations,
             "violations": violations_json,
         })
     }
 
-    /// Serialize the report as a JSON string.
-    pub fn to_json(&self, file_name: &str) -> Result<String> {
-        serde_json::to_string_pretty(&self.to_json_value(file_name))
-            .map_err(|e| crate::Error::internal_with("failed to serialize the report as JSON", e))
-    }
-
-    /// Write the human-readable summary to `out`.
+    /// Write the command line's report to `out`. `full` is whether
+    /// [`CheckIdsOptions::find_duplicates`] was on.
     ///
     /// Takes a writer rather than printing so a closed stdout pipe surfaces
     /// as an `io::Error` the caller can handle instead of a `println!` panic.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error `out` reports.
+    #[doc(hidden)]
     pub fn write_human<W: std::io::Write>(
         &self,
         out: &mut W,
         file_name: &str,
+        full: bool,
     ) -> std::io::Result<()> {
         writeln!(out, "Verify IDs: {file_name}")?;
         writeln!(out, "  Header sorted: {}", yes_no(self.header_sorted))?;
         writeln!(out, "  Indexed: {}", yes_no(self.indexed))?;
-        write_mode_line(out, self.full)?;
-        writeln!(out, "  Negative IDs: {}", yes_no(self.has_negative_ids))?;
+        write_mode_line(out, full)?;
+        writeln!(out, "  Negative IDs: {}", yes_no(self.has_negative_ids()))?;
         writeln!(out)?;
 
+        let [nodes, ways, relations] = self.counts();
         writeln!(
             out,
             "Scanned {} nodes, {} ways, {} relations",
-            fmt_count(self.node_count),
-            fmt_count(self.way_count),
-            fmt_count(self.relation_count),
+            fmt_count(nodes),
+            fmt_count(ways),
+            fmt_count(relations),
         )?;
         writeln!(out)?;
 
-        if self.passed {
+        if self.passed() {
             writeln!(out, "ID integrity: OK")?;
         } else {
             write_violations(out, self)?;
@@ -198,10 +289,7 @@ fn write_mode_line(out: &mut impl std::io::Write, full: bool) -> std::io::Result
 }
 
 /// Write the violation summary and individual violation lines.
-fn write_violations(
-    out: &mut impl std::io::Write,
-    report: &VerifyIdsReport,
-) -> std::io::Result<()> {
+fn write_violations(out: &mut impl std::io::Write, report: &IdReport) -> std::io::Result<()> {
     let showing = report.violations.len();
     let total = report.total_violations;
 
@@ -211,31 +299,11 @@ fn write_violations(
     )?;
 
     for v in &report.violations {
-        write_single_violation(out, v)?;
+        writeln!(out, "  {v}")?;
     }
 
     writeln!(out)?;
     writeln!(out, "ID integrity: FAILED")
-}
-
-/// Write one violation line.
-fn write_single_violation(out: &mut impl std::io::Write, v: &IdViolation) -> std::io::Result<()> {
-    match v {
-        IdViolation::NonMonotonic {
-            elem_type,
-            id,
-            prev_id,
-        } => writeln!(
-            out,
-            "  {elem_type} {id}: non-monotonic (previous: {prev_id})"
-        ),
-        IdViolation::Duplicate { elem_type, id } => {
-            writeln!(out, "  {elem_type} {id}: duplicate")
-        }
-        IdViolation::TypeOrder { found, after } => {
-            writeln!(out, "  type order: {found} after {after}")
-        }
-    }
 }
 
 /// Format a count with thousands separators.
@@ -257,25 +325,26 @@ fn fmt_count(n: u64) -> String {
 
 fn violation_to_json(v: &IdViolation) -> serde_json::Value {
     match v {
-        IdViolation::NonMonotonic {
-            elem_type,
-            id,
-            prev_id,
+        IdViolation::OutOfOrder {
+            element: ElementId { kind, id },
+            previous,
         } => serde_json::json!({
             "type": "non_monotonic",
-            "elem_type": elem_type,
+            "elem_type": kind.as_str(),
             "id": id,
-            "prev_id": prev_id,
+            "prev_id": previous,
         }),
-        IdViolation::Duplicate { elem_type, id } => serde_json::json!({
+        IdViolation::Duplicate {
+            element: ElementId { kind, id },
+        } => serde_json::json!({
             "type": "duplicate",
-            "elem_type": elem_type,
+            "elem_type": kind.as_str(),
             "id": id,
         }),
-        IdViolation::TypeOrder { found, after } => serde_json::json!({
+        IdViolation::KindOrder { found, after } => serde_json::json!({
             "type": "type_order",
-            "found": found,
-            "after": after,
+            "found": found.as_str(),
+            "after": after.as_str(),
         }),
     }
 }
@@ -284,86 +353,137 @@ fn violation_to_json(v: &IdViolation) -> serde_json::Value {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Validate PBF ID integrity: monotonicity, type ordering, and optional duplicate detection.
+/// Check that the elements of a PBF are in order, and that no ID occurs twice.
 ///
-/// Two internal paths depending on `opts.full`:
+/// In order means nodes before ways and ways before relations, and in each kind
+/// 0 first, then the negative IDs from -1 down, then the positive ones from 1
+/// up. That is the order in which `pbfhogg::transform::sort` puts a file, and
+/// for a file without negative IDs simply ascending. An ID that occurs twice is
+/// out of order too, so a file that passes has none, of the kinds that were
+/// checked. Several versions of an element have the same ID, so they are out of
+/// order as well.
 ///
-/// - **Streaming (default):** one ordered pool over the blobs the header
-///   walk publishes as it runs (`streamed_scan`). Each blob's IDs are judged
-///   during validation, without building a block or populating an ID set.
-///   This checks ID monotonicity and type order, offset-based from the
-///   claims on an indexed file. A damaged file reports the first payload
-///   failure in file order.
-/// - **Full:** the same streamed scan first, which proves a kind with no
-///   order violation duplicate-free (strictly increasing under
-///   `osm_id_cmp`) and records every blob by kind, then for each kind it
-///   found out of order only, a second read of the blobs that may share an
-///   ID, with a shared `IdSet` populated via `try_insert_atomic_if_new` for
-///   cross-blob duplicate detection. A negative ID is judged like any other:
-///   its order by `osm_id_cmp`, its duplicates through the set's negative
-///   family, which no pre-allocation covers, so every negative goes through
-///   the phase's serial side set.
-///
-/// No kind's judgement depends on another's, so an unindexed blob, whose
-/// kind the header walk cannot know, is read once and its IDs judged per
-/// kind, its type order from the kinds the decode found; the duplicate pass
-/// reads the union of the kinds' replays once (`scan_kinds`).
-///
-/// Both modes use the same per-blob worker shape to keep the planet-scale
-/// memory floor bounded. Streaming mode previously walked
-/// `for_each_pipelined` directly and reached about 25 GB anon at planet scale
-/// before OOM at 29.2 GB in the 2026-04-26 overnight run. That was the former
-/// decoder's cross-thread allocation retention: decoded blocks now use inline
-/// string-table entries backed by pooled decompression buffers, and pipeline
-/// admission bounds the number of in-flight blocks.
-///
-/// # Planet-scale memory
-///
-/// Streaming mode: a per-blob `BlobVerifyResult` for every blob of a
-/// selected kind; no ID set. `--full` on a file in order per kind costs
-/// that plus the walk's record of every blob by kind.
-///
-/// `--full`'s duplicate pass: an `IdSet` per kind it reads, its bitset
-/// reserved over the range `check::id_alloc_bound` chooses from the file's
-/// size (at least the live-OSM range for the kind) for the workers' atomic
-/// setters; an ID above
-/// it goes into a side set from the phase's serial merge, moved into the
-/// kind's set after the phase. The planet node set alone is gigabytes, so an
-/// out-of-order file pays that peak and a second read of those kinds.
+/// This is about the elements, not about what the header declares, which is in
+/// [`IdReport::header_sorted`].
 ///
 /// # Input
 ///
-/// The input must be a regular file (`InvalidArgument` otherwise), and is pinned for the run (see [`PinnedInput`]); a caller's
-/// pin is used as it is. Where a later open cannot reach the pinned file, an
-/// input replaced mid-run fails with `InputReplaced`.
+/// The input must be a regular file, sorted or not. It is pinned for the run:
+/// see [`InputSource::pin`]. It needs no indexdata.
 ///
-/// # Kind claims
+/// If it has indexdata, the check takes the kind of element that each blob
+/// holds from there:
 ///
-/// On an indexed file the scan reads the blobs whose indexdata claims a
-/// selected kind, and type order is judged from those claims (an empty
-/// blob claiming a kind counts as that kind), so a decoded element of another
-/// kind in a scheduled blob stops the check
-/// ([`CheckOutcome::Stopped`](super::CheckOutcome)), discarding the type
-/// order and every other finding. Under a `type_filter` only the selected
-/// kinds' blobs are decoded, so a lie in another kind's blob goes unseen;
-/// `check --index` is the verifier of every claim.
+/// - It stops at a blob that it decodes and that holds another kind. The
+///   outcome is then [`Stopped`](super::CheckOutcome::Stopped).
+/// - A blob that claims to hold only kinds that
+///   [`type_filter`](CheckIdsOptions::type_filter) leaves out is not decoded.
+///   If the claim is false, elements in it go unchecked, and the file can pass
+///   although it should not.
+/// - A blob without any element counts as the kind it claims, so it can be
+///   reported as out of order.
+///
+/// [`distrust_blob_indexes`](CheckIdsOptions::distrust_blob_indexes) makes the
+/// check go by the elements alone. It stops at a file of which only some blobs
+/// have indexdata, whatever the options.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::inspect#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
+///   regular file.
+///
+/// # Example
+///
+/// Print the IDs that occur more than once.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::inspect::{CheckIdsOptions, CheckOutcome, IdViolation, check_ids};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let options = CheckIdsOptions {
+///     find_duplicates: true,
+///     max_violations: None,
+///     ..CheckIdsOptions::default()
+/// };
+/// match check_ids(Path::new("denmark.osm.pbf"), &options, host)? {
+///     CheckOutcome::Complete(report) if report.passed() => println!("all in order"),
+///     CheckOutcome::Complete(report) => {
+///         for violation in &report.violations {
+///             if let IdViolation::Duplicate { element } = violation {
+///                 println!("{element}");
+///             }
+///         }
+///     }
+///     CheckOutcome::Stopped(stopped) => println!("cannot tell: {stopped}"),
+/// }
+/// # Ok(())
+/// # }
+/// ```
+// Two internal paths depending on `find_duplicates`:
+//
+// - **Streaming (default):** one ordered pool over the blobs the header
+//   walk publishes as it runs (`streamed_scan`). Each blob's IDs are judged
+//   during validation, without building a block or populating an ID set.
+//   This checks ID monotonicity and type order, offset-based from the
+//   claims on an indexed file. A damaged file reports the first payload
+//   failure in file order.
+// - **Full:** the same streamed scan first, which proves a kind with no
+//   order violation duplicate-free (strictly increasing under
+//   `osm_id_cmp`) and records every blob by kind, then for each kind it
+//   found out of order only, a second read of the blobs that may share an
+//   ID, with a shared `IdSet` populated via `try_insert_atomic_if_new` for
+//   cross-blob duplicate detection. A negative ID is judged like any other:
+//   its order by `osm_id_cmp`, its duplicates through the set's negative
+//   family, which no pre-allocation covers, so every negative goes through
+//   the phase's serial side set.
+//
+// No kind's judgement depends on another's, so an unindexed blob, whose
+// kind the header walk cannot know, is read once and its IDs judged per
+// kind, its type order from the kinds the decode found; the duplicate pass
+// reads the union of the kinds' replays once (`scan_kinds`). A run that
+// distrusts the indexdata reads an indexed file the same way
+// (`KindClaims::Ignored`).
+//
+// Both modes use the same per-blob worker shape to keep the planet-scale
+// memory floor bounded. Streaming mode previously walked
+// `for_each_pipelined` directly and reached about 25 GB anon at planet scale
+// before OOM at 29.2 GB in the 2026-04-26 overnight run. That was the former
+// decoder's cross-thread allocation retention: decoded blocks now use inline
+// string-table entries backed by pooled decompression buffers, and pipeline
+// admission bounds the number of in-flight blocks.
+//
+// Planet-scale memory, streaming mode: a per-blob `BlobVerifyResult` for every
+// blob of a selected kind; no ID set. `--full` on a file in order per kind
+// costs that plus the walk's record of every blob by kind. Its duplicate
+// pass: an `IdSet` per kind it reads, its bitset reserved over the range
+// `check::id_alloc_bound` chooses from the file's size (at least the live-OSM
+// range for the kind) for the workers' atomic setters; an ID above it goes
+// into a side set from the phase's serial merge, moved into the kind's set
+// after the phase. The planet node set alone is gigabytes, so an out-of-order
+// file pays that peak and a second read of those kinds.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub fn verify_ids<'a>(
+pub fn check_ids<'a>(
     input: impl Into<InputSource<'a>>,
-    opts: &VerifyIdsOptions,
+    options: &CheckIdsOptions,
     host: &crate::host::Host,
-) -> Result<super::CheckOutcome<VerifyIdsReport>> {
+) -> Result<super::CheckOutcome<IdReport>> {
     let host = &host.enter()?;
     let input = input.into();
     host.invocation
-        .decided(|| super::CheckOutcome::stop_on_finding(verify_ids_inner(input, opts, host)))
+        .decided(|| super::CheckOutcome::stop_on_finding(check_ids_inner(input, options, host)))
 }
 
-pub(super) fn verify_ids_inner(
+pub(super) fn check_ids_inner(
     input: InputSource<'_>,
-    opts: &VerifyIdsOptions,
+    opts: &CheckIdsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<VerifyIdsReport> {
+) -> Result<IdReport> {
     {
         // Both engines open the input twice, each through its own open file
         // description: the header and indexdata probe (O_DIRECT when asked),
@@ -375,7 +495,7 @@ pub(super) fn verify_ids_inner(
         // (`PinnedInput` says what it does off Unix). Taken before any other
         // open of the input.
         let pin = input.pin(host)?;
-        if opts.full {
+        if opts.find_duplicates {
             return verify_ids_full_parallel(&pin, opts, host);
         }
         verify_ids_streaming_parallel(&pin, opts, host)
@@ -410,10 +530,10 @@ pub(super) fn selects(filter: &TypeFilter, kind: ElementKind) -> bool {
 }
 
 /// One selected kind's merged findings: its element count, its order
-/// violations in file order (stored up to `max_errors`, all counted), its
+/// violations in file order (stored up to the limit, all counted), its
 /// duplicates (`--full`'s replay only), and the blobs that replay must read.
 pub(super) struct KindScan {
-    elem_type: &'static str,
+    kind: ElementKind,
     count: u64,
     violations: Vec<IdViolation>,
     /// The order violations, all counted.
@@ -425,6 +545,9 @@ pub(super) struct KindScan {
     duplicates: Vec<i64>,
     /// Every duplicate, one per extra copy, counted.
     duplicate_total: u64,
+    /// Whether `duplicate_total` is known: nothing to replay, or the replay
+    /// was made.
+    duplicates_settled: bool,
     /// The schedule positions of the blobs that may share an ID with
     /// another blob of the kind or within themselves, ascending: empty on a
     /// kind in strict order. See [`replay_plan`].
@@ -440,23 +563,29 @@ pub(super) struct Scanned {
 }
 
 impl Scanned {
-    /// The counts, and the violations in report order (type order, then
-    /// nodes, ways and relations, each kind's order violations in file order
-    /// followed by its duplicates canonically smallest first), stored up to
-    /// `max_errors` and all counted. Each component already holds a prefix
-    /// of at most `max_errors`, so truncating the concatenation once stores
-    /// what a running remaining-limit would.
-    pub(super) fn into_report(self, max_errors: usize) -> Findings {
-        let limit = effective_error_limit(max_errors);
-        let mut counts = [0; 3];
+    /// The report: the kinds, and the violations in report order (type order,
+    /// then nodes, ways and relations, each kind's order violations in file
+    /// order followed by its duplicates canonically smallest first), stored
+    /// up to `limit` and all counted. Each component already holds a prefix
+    /// of at most `limit`, so truncating the concatenation once stores what a
+    /// running remaining-limit would.
+    pub(super) fn into_report(
+        self,
+        limit: Option<usize>,
+        header_sorted: bool,
+        indexed: bool,
+    ) -> IdReport {
+        let mut kinds = [None; 3];
         let mut violations = self.type_order;
         let mut total = self.type_order_total;
-        let mut negative = false;
-        for (count, kind) in counts.iter_mut().zip(self.kinds) {
+        for (slot, kind) in kinds.iter_mut().zip(self.kinds) {
             if let Some(kind) = kind {
-                *count = kind.count;
+                *slot = Some(IdKindReport {
+                    count: kind.count,
+                    has_negative: kind.negative,
+                    duplicates: kind.duplicates_settled.then_some(kind.duplicate_total),
+                });
                 total += kind.total + kind.duplicate_total;
-                negative |= kind.negative;
                 let mut duplicates = kind.duplicates;
                 let room = limit.map_or(duplicates.len(), |limit| {
                     limit
@@ -465,54 +594,25 @@ impl Scanned {
                 });
                 keep_smallest(&mut duplicates, room);
                 duplicates.sort_unstable_by(|a, b| osm_id_cmp(*a, *b));
-                let elem_type = kind.elem_type;
+                let kind_of = kind.kind;
                 violations.extend(kind.violations);
-                violations.extend(
-                    duplicates
-                        .into_iter()
-                        .map(|id| IdViolation::Duplicate { elem_type, id }),
-                );
+                violations.extend(duplicates.into_iter().map(|id| IdViolation::Duplicate {
+                    element: ElementId { kind: kind_of, id },
+                }));
             }
         }
-        if let Some(limit) = effective_error_limit(max_errors) {
+        if let Some(limit) = limit {
             violations.truncate(limit);
         }
-        Findings {
-            counts,
-            violations,
-            total,
-            negative,
-        }
-    }
-}
-
-/// What [`Scanned::into_report`] assembles for the report.
-pub(super) struct Findings {
-    counts: [u64; 3],
-    violations: Vec<IdViolation>,
-    total: u64,
-    negative: bool,
-}
-
-impl Findings {
-    pub(super) fn into_report(
-        self,
-        header_sorted: bool,
-        indexed: bool,
-        full: bool,
-    ) -> VerifyIdsReport {
-        let [node_count, way_count, relation_count] = self.counts;
-        VerifyIdsReport {
+        let [nodes, ways, relations] = kinds;
+        IdReport {
             header_sorted,
             indexed,
-            full,
-            node_count,
-            way_count,
-            relation_count,
-            passed: self.total == 0,
-            total_violations: self.total,
-            has_negative_ids: self.negative,
-            violations: self.violations,
+            nodes,
+            ways,
+            relations,
+            violations,
+            total_violations: total,
         }
     }
 }
@@ -536,10 +636,9 @@ fn scan_kinds(
     schedules: &KindSchedules,
     type_filter: &TypeFilter,
     mut sets: [Option<&mut IdSet>; 3],
-    max_errors: usize,
+    limit: Option<usize>,
     host: &crate::host::Entered<'_>,
 ) -> Result<Scanned> {
-    let limit = effective_error_limit(max_errors);
     let mut scanned = Scanned {
         type_order: Vec::new(),
         type_order_total: 0,
@@ -597,22 +696,19 @@ fn scan_kinds(
 
 fn verify_ids_streaming_parallel(
     pin: &PinnedInput,
-    opts: &VerifyIdsOptions,
+    opts: &CheckIdsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<VerifyIdsReport> {
+) -> Result<IdReport> {
     host.invocation.marker("VERIFYIDS_SCAN_START");
 
     let (header_sorted, indexed) =
-        crate::commands::input_front::sorted_and_indexed(pin, opts.direct_io, host)?;
+        crate::commands::input_front::sorted_and_indexed(pin, opts.direct_reads, host)?;
 
-    let type_filter = TypeFilter::or_all(opts.type_filter);
-    let (scanned, _) = streamed_scan(pin, &type_filter, opts.max_errors, None, host)?;
+    let (scanned, _) = streamed_scan(pin, opts, None, host)?;
 
     host.invocation.marker("VERIFYIDS_SCAN_END");
 
-    Ok(scanned
-        .into_report(opts.max_errors)
-        .into_report(header_sorted, indexed, false))
+    Ok(scanned.into_report(opts.max_violations, header_sorted, indexed))
 }
 
 /// The default mode's scan, on the header walk's stream: [`scan_kinds`]'s
@@ -640,14 +736,17 @@ fn verify_ids_streaming_parallel(
 /// schedule positions this scan's results are indexed by: a kind's position
 /// among the blobs claiming it, or an unindexed blob's among all of them.
 /// Returns the walk's file beside the scan.
+///
+/// A run that distrusts the indexdata sees every blob as unindexed.
 fn streamed_scan(
     pin: &PinnedInput,
-    type_filter: &TypeFilter,
-    max_errors: usize,
+    opts: &CheckIdsOptions,
     mut recorder: Option<&mut crate::scan::classify::KindRecorder>,
     host: &crate::host::Entered<'_>,
 ) -> Result<(Scanned, crate::read::input::InputFile)> {
-    let limit = effective_error_limit(max_errors);
+    let limit = opts.max_violations;
+    let type_filter = &opts.type_filter;
+    let claims: KindClaims = super::kind_claims(opts.distrust_blob_indexes);
     let mut kinds = ElementKindSet::default();
     for kind in KINDS {
         if selects(type_filter, kind) {
@@ -663,9 +762,7 @@ fn streamed_scan(
             note_unindexed: true,
             ..crate::scan::classify::StreamFilter::ALL
         },
-        crate::scan::classify::StreamIndex::RefusePartial(
-            crate::scan::classify::KindClaims::Refuse,
-        ),
+        crate::scan::classify::StreamIndex::RefusePartial(claims),
         None,
         None,
         |entry, index| {
@@ -744,7 +841,7 @@ fn streamed_scan(
 /// among them. Details are retained up to `limit` (`None`: all), every one
 /// counted, since the merge stores no more than that of any one list.
 pub(super) struct KindJudge {
-    elem_type: &'static str,
+    kind: ElementKind,
     prev: Option<i64>,
     limit: Option<usize>,
     pub(super) r: BlobVerifyResult,
@@ -753,7 +850,7 @@ pub(super) struct KindJudge {
 impl KindJudge {
     pub(super) fn new(kind: ElementKind, limit: Option<usize>) -> Self {
         Self {
-            elem_type: kind.as_str(),
+            kind,
             prev: None,
             limit,
             r: BlobVerifyResult::empty(),
@@ -794,11 +891,13 @@ impl KindJudge {
         let r = &mut self.r;
         if not_after(id, p) {
             r.within_total += 1;
-            if should_store_violation(r.within_violations.len(), self.limit) {
-                r.within_violations.push(IdViolation::NonMonotonic {
-                    elem_type: self.elem_type,
-                    id,
-                    prev_id: p,
+            if has_room(r.within_violations.len(), self.limit) {
+                r.within_violations.push(IdViolation::OutOfOrder {
+                    element: ElementId {
+                        kind: self.kind,
+                        id,
+                    },
+                    previous: p,
                 });
             }
             if r.strict {
@@ -1040,7 +1139,7 @@ impl crate::read::block::GroupProjection for GroupKinds {
 
 /// Merge one kind's per-blob results: counts summed, the order violations in
 /// file order (each blob's step down from the previous blob's last ID, at its
-/// first element, then the blob's own), stored up to `max_errors_remaining`
+/// first element, then the blob's own), stored up to `limit`
 /// and all counted; the duplicates, which [`Scanned::into_report`] lists
 /// after them in canonical ID order; and, on a kind out of order, the
 /// [`replay_plan`] `--full`'s duplicate pass reads.
@@ -1057,9 +1156,8 @@ impl crate::read::block::GroupProjection for GroupKinds {
 pub(super) fn merge_kind(
     per_blob: Vec<Option<BlobVerifyResult>>,
     kind: ElementKind,
-    max_errors_remaining: Option<usize>,
+    limit: Option<usize>,
 ) -> Result<KindScan> {
-    let elem_type = kind.as_str();
     let mut count: u64 = 0;
     let mut violations: Vec<IdViolation> = Vec::new();
     let mut total_violations: u64 = 0;
@@ -1083,25 +1181,24 @@ pub(super) fn merge_kind(
         {
             total_violations += 1;
             non_monotonic += 1;
-            if should_store_violation(violations.len(), max_errors_remaining) {
-                violations.push(IdViolation::NonMonotonic {
-                    elem_type,
-                    id: fi,
-                    prev_id: pl,
+            if has_room(violations.len(), limit) {
+                violations.push(IdViolation::OutOfOrder {
+                    element: ElementId { kind, id: fi },
+                    previous: pl,
                 });
             }
         }
         total_violations += r.within_total;
         non_monotonic += r.within_total;
         for v in r.within_violations {
-            if !should_store_violation(violations.len(), max_errors_remaining) {
+            if !has_room(violations.len(), limit) {
                 break;
             }
             violations.push(v);
         }
         duplicate_total += r.duplicate_total;
         for id in r.duplicate_ids {
-            push_bounded(&mut duplicates, id, max_errors_remaining);
+            push_bounded(&mut duplicates, id, limit);
         }
         if let (Some(first), Some(last)) = (r.first_id, r.last_id) {
             let (lo, hi) = if r.strict {
@@ -1124,13 +1221,14 @@ pub(super) fn merge_kind(
         Vec::new()
     };
     Ok(KindScan {
-        elem_type,
+        kind,
         count,
         violations,
         total: total_violations,
         negative,
         duplicates,
         duplicate_total,
+        duplicates_settled: replay.is_empty(),
         replay,
     })
 }
@@ -1188,7 +1286,7 @@ fn replay_plan(mut intervals: Vec<BlobInterval>) -> Vec<usize> {
 // totals beside them: the merge stores the first `limit` order violations in
 // file order, so no blob needs more than its own first `limit`, and the
 // `limit` canonically smallest duplicates, which lie among each blob's own
-// smallest `limit`. With `max_errors` 0 (unlimited) every detail is kept.
+// smallest `limit`. Without a limit every detail is kept.
 pub(super) struct BlobVerifyResult {
     first_id: Option<i64>,
     last_id: Option<i64>,
@@ -1246,16 +1344,14 @@ impl BlobVerifyResult {
 /// it found out of order.
 fn verify_ids_full_parallel(
     pin: &PinnedInput,
-    opts: &VerifyIdsOptions,
+    opts: &CheckIdsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<VerifyIdsReport> {
+) -> Result<IdReport> {
     host.invocation.marker("VERIFYIDS_SCAN_START");
 
     // Cheap: one front read of the header and the first data blob's header.
     let (header_sorted, indexed) =
-        crate::commands::input_front::sorted_and_indexed(pin, opts.direct_io, host)?;
-
-    let type_filter = TypeFilter::or_all(opts.type_filter);
+        crate::commands::input_front::sorted_and_indexed(pin, opts.direct_reads, host)?;
 
     // The proof pass: the default mode's scan, on the header walk's stream,
     // its errors in the same file order. `osm_id_cmp` is a strict total
@@ -1266,28 +1362,20 @@ fn verify_ids_full_parallel(
     // believed for this. The walk records every blob by kind meanwhile, for
     // the duplicate pass's replay.
     let mut recorder = crate::scan::classify::KindRecorder::new(true, false);
-    let (mut scanned, shared_file) = streamed_scan(
-        pin,
-        &type_filter,
-        opts.max_errors,
-        Some(&mut recorder),
-        host,
-    )?;
+    let (mut scanned, shared_file) = streamed_scan(pin, opts, Some(&mut recorder), host)?;
     let schedules = recorder.finish(&host.invocation)?.schedules;
     duplicate_pass(
         &mut scanned,
         &shared_file,
         &schedules,
         pin,
-        opts.max_errors,
+        opts.max_violations,
         host,
     )?;
 
     host.invocation.marker("VERIFYIDS_SCAN_END");
 
-    Ok(scanned
-        .into_report(opts.max_errors)
-        .into_report(header_sorted, indexed, true))
+    Ok(scanned.into_report(opts.max_violations, header_sorted, indexed))
 }
 
 /// `--full`'s duplicate pass: of the kinds the proof pass in `scanned` found
@@ -1303,14 +1391,10 @@ pub(super) fn duplicate_pass(
     shared_file: &crate::read::input::InputFile,
     schedules: &KindSchedules,
     pin: &PinnedInput,
-    max_errors: usize,
+    limit: Option<usize>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    let mut dup_filter = TypeFilter {
-        nodes: false,
-        ways: false,
-        relations: false,
-    };
+    let mut dup_filter = TypeFilter::none();
     for kind in KINDS {
         let index = usize::from(kind.ordinal());
         if scanned.kinds[index]
@@ -1377,7 +1461,7 @@ pub(super) fn duplicate_pass(
                 dup_filter.ways.then_some(ways),
                 dup_filter.relations.then_some(relations),
             ],
-            max_errors,
+            limit,
             host,
         )?;
         drop(sets);
@@ -1385,6 +1469,7 @@ pub(super) fn duplicate_pass(
             if let (Some(slot), Some(kind)) = (slot.as_mut(), kind) {
                 slot.duplicates = kind.duplicates;
                 slot.duplicate_total = kind.duplicate_total;
+                slot.duplicates_settled = true;
             }
         }
         host.invocation.marker("VERIFYIDS_DUPLICATES_END");
@@ -1433,24 +1518,24 @@ pub(super) fn settle_overflow(
 /// the lower kind's last position lies past the higher kind's first; equal
 /// positions (two kinds in one group) are in order.
 ///
-/// Emits one `TypeOrder` violation per inversion found (bounded at three:
+/// Emits one `KindOrder` violation per inversion found (bounded at three:
 /// node-way, node-relation, way-relation), each counted whether or not it
 /// is stored.
 pub(super) fn check_type_order<K: Ord + Copy>(
     spans: &KindSpans<K>,
     violations: &mut Vec<IdViolation>,
     total_violations: &mut u64,
-    max_errors: Option<usize>,
+    limit: Option<usize>,
 ) {
     // `found` is the kind whose blob sits out of place, `after` the kind it
     // was found after: a node blob past a way blob is "node after way".
-    let record = |found: &'static str,
-                  after: &'static str,
+    let record = |found: ElementKind,
+                  after: ElementKind,
                   violations: &mut Vec<IdViolation>,
                   total_violations: &mut u64| {
         *total_violations += 1;
-        if should_store_violation(violations.len(), max_errors) {
-            violations.push(IdViolation::TypeOrder { found, after });
+        if has_room(violations.len(), limit) {
+            violations.push(IdViolation::KindOrder { found, after });
         }
     };
 
@@ -1469,23 +1554,39 @@ pub(super) fn check_type_order<K: Ord + Copy>(
     if let (Some(mn), Some(mw)) = (max_node, min_way)
         && mn > mw
     {
-        record("node", "way", violations, total_violations);
+        record(
+            ElementKind::Node,
+            ElementKind::Way,
+            violations,
+            total_violations,
+        );
     }
     if let (Some(mn), Some(mr)) = (max_node, min_rel)
         && mn > mr
     {
-        record("node", "relation", violations, total_violations);
+        record(
+            ElementKind::Node,
+            ElementKind::Relation,
+            violations,
+            total_violations,
+        );
     }
     if let (Some(mw), Some(mr)) = (max_way, min_rel)
         && mw > mr
     {
-        record("way", "relation", violations, total_violations);
+        record(
+            ElementKind::Way,
+            ElementKind::Relation,
+            violations,
+            total_violations,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{IdViolation, VerifyIdsOptions, check_type_order, schedule_span, verify_ids_inner};
+    use super::{CheckIdsOptions, IdViolation, check_ids_inner, check_type_order, schedule_span};
+    use crate::ElementKind;
     use crate::block_builder::HeaderBuilder;
     use crate::read::wire_fixtures::{Group, block, dense, field_bytes, plain_node, relation, way};
     use crate::scan::classify::ScheduledBlob;
@@ -1537,13 +1638,12 @@ mod tests {
                 .write_primitive_block_no_indexdata(payload)
                 .expect("write fixture");
             writer.flush().expect("flush fixture");
-            verify_ids_inner(
+            check_ids_inner(
                 path.as_path().into(),
-                &VerifyIdsOptions {
-                    max_errors: 0,
-                    direct_io: false,
-                    full: true,
-                    type_filter: None,
+                &CheckIdsOptions {
+                    find_duplicates: true,
+                    max_violations: None,
+                    ..CheckIdsOptions::default()
                 },
                 &entered,
             )
@@ -1590,7 +1690,9 @@ mod tests {
         violations
             .into_iter()
             .map(|v| match v {
-                IdViolation::TypeOrder { found, after } => (found, after),
+                IdViolation::KindOrder { found, after } => {
+                    (ElementKind::as_str(found), ElementKind::as_str(after))
+                }
                 _ => panic!("check_type_order reported a non-type-order violation"),
             })
             .collect()

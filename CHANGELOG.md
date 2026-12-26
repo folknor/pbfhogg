@@ -128,6 +128,35 @@
     `DigestForm`. `ALGORITHM` and `FULL_DOMAIN` are no longer public API;
   - `tag_expr::validate_expressions` is gone: parse each text as a
     `TagExpression`.
+- `pbfhogg::check` moved to `pbfhogg::inspect`, with options that have defaults.
+  In all of them `max_errors`, where 0 was no limit, is `max_violations`, an
+  `Option`: `None` is no limit and `Some(0)` describes none. `direct_io` is
+  `direct_reads`. `CheckOutcome` has `report()` and `into_report()` instead of
+  `complete()`, and `passed()` without an argument. `StoppedCheck` has no
+  `path`, its `offset` holds a `ByteOffset`, and it can be printed. More fields can
+  be added to the results without notice (`#[non_exhaustive]`):
+  - `verify_ids::verify_ids` is `check_ids`. `type_filter` is a plain
+    `TypeFilter`, by default `TypeFilter::all()`, and `full` is
+    `find_duplicates`. In `IdReport`, `nodes`, `ways` and `relations` hold the
+    number of elements, whether there are negative IDs and, new, the number of
+    duplicates. They are `None` for a kind that was left out. `passed` is a
+    method, and a violation names its element by an `ElementId`;
+  - `refs::check_refs` is `check_references`. `check_relations` is `relations`,
+    and `show_ids` is `max_violations`, by default 100: `None` was what
+    `Some(0)` is now. `ReferenceReport` counts
+    the missing elements and the references to them for each kind of reference
+    in a `MissingCount`. What was found about relations is an `Option`, `None`
+    if they were not checked;
+  - `pair::check_ids_and_refs` is `check_ids_and_references`. An error of the
+    check of the IDs no longer hides the outcome of a check of the references
+    that had ended, unless it is a defect in pbfhogg, so
+    `IdAndReferenceOutcomes` has a `Result` for each;
+  - `index::check_index` is `check_blob_indexes`. `BlobIndexViolation` has the
+    number of the blob in the file, the header being 0, where it counted only
+    data blobs, and boxes are `BlobBbox`es, whose edges can now be read;
+  - `locations::check_locations` is `check_way_locations`. `agreement` is
+    `require_agreement`, and what it finds is in `WayLocationReport::agreement`.
+    `partitions` is `comparison_passes` and `blob_decodes` is `blobs_decoded`.
 - `pbfhogg::degrade` is no longer public API. The command `degrade` stays.
 - `pbfhogg::write::WriteOptions` is gone: each operation has the settings that
   apply to it as fields of its own options. `backend` is an
@@ -153,9 +182,15 @@
   indexdata, sort, renumber, give ways the locations of their nodes, and
   change how many elements a blob holds.
 - An `inspect` library feature with a documented module, `pbfhogg::inspect`:
-  count tags, and compute a digest that tells whether two PBFs hold the same.
+  count tags, compute a digest that tells whether two PBFs hold the same, and
+  check the order of a PBF, its references, its indexdata and the locations its
+  ways carry.
 - `CountTagsOptions::distrust_blob_indexes` counts from the elements alone,
   where false indexdata or a false list of tag keys can hide some.
+- `CheckIdsOptions::distrust_blob_indexes` and the same field of
+  `CheckReferencesOptions` check the elements alone, where false indexdata can
+  hide a fault or stops the check. `check_ids_and_references` does so for both
+  checks if one is told to.
 - `pbfhogg::ElementId`, the kind and ID of an element, read from and written
   as text such as `w123`.
 - Regions can be read from GeoJSON text, with `Polygon::from_geojson`, and
@@ -170,6 +205,11 @@
   blobs where it can instead of encoding all of them anew, so that way
   locations, compression and unknown fields in the data are kept. A copied blob
   is not checked as thoroughly as one that is encoded anew.
+- `check --index` numbers a blob by its place in the file, the header being blob
+  0, in its report and in `--json`. It counted only data blobs, so the same blob
+  had another number than in `check --ids` and in error messages. For a list of
+  tag keys on a blob that cannot be indexed, it now says that the list cannot be
+  verified, not that it cannot be complete.
 - The summary of `add-locations-to-ways` says which of its numbers come from
   indexdata that the run did not make sure of, on a line of their own.
 - The summary of `degrade` gives only the number of blobs for a run that copies

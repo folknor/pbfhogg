@@ -1,4 +1,4 @@
-//! `check::locations::check_locations`: inline way-node coordinates against
+//! `inspect::check_way_locations`: inline way-node coordinates against
 //! the node records of the same file.
 //!
 //! Every detection test has an honest counterpart through the same
@@ -12,8 +12,8 @@
 use std::path::Path;
 
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-use pbfhogg::check::locations::{
-    CheckLocationsOptions, LocationViolationKind, LocationsReport, check_locations,
+use pbfhogg::inspect::{
+    CheckWayLocationsOptions, WayLocationReport, WayLocationViolationKind, check_way_locations,
 };
 use pbfhogg::writer::{Compression, PbfWriter};
 
@@ -82,13 +82,12 @@ impl Fixture {
     }
 }
 
-fn opts(agreement: bool, budget: Option<u64>) -> CheckLocationsOptions {
-    CheckLocationsOptions {
-        max_errors: 0,
-        direct_io: false,
-        agreement,
+fn opts(agreement: bool, budget: Option<u64>) -> CheckWayLocationsOptions {
+    CheckWayLocationsOptions {
+        require_agreement: agreement,
+        max_violations: None,
         store_budget_bytes: budget,
-        projection_budget_bytes: None,
+        ..CheckWayLocationsOptions::default()
     }
 }
 
@@ -97,21 +96,21 @@ fn run_with(
     agreement: bool,
     budget: Option<u64>,
     projection: Option<u64>,
-) -> LocationsReport {
-    let opts = CheckLocationsOptions {
+) -> WayLocationReport {
+    let opts = CheckWayLocationsOptions {
         projection_budget_bytes: projection,
         ..opts(agreement, budget)
     };
-    check_locations(path, &opts, &crate::common::test_host())
+    check_way_locations(path, &opts, &crate::common::test_host())
         .unwrap()
-        .complete()
+        .into_report()
         .expect("the location check completes")
 }
 
 /// The default run, which projects every node blob on the test host, after
 /// checking that replaying every node blob from the file instead gives the
 /// same report but for the cost figures.
-fn run(path: &Path, agreement: bool, budget: Option<u64>) -> LocationsReport {
+fn run(path: &Path, agreement: bool, budget: Option<u64>) -> WayLocationReport {
     let projected = run_with(path, agreement, budget, None);
     let replayed = run_with(path, agreement, budget, Some(0));
     assert_eq!(
@@ -196,7 +195,7 @@ fn a_stale_coordinate_is_a_mismatch_naming_both_values() {
             .iter()
             .map(|v| &v.kind)
             .collect::<Vec<_>>(),
-        [&LocationViolationKind::Mismatch {
+        [&WayLocationViolationKind::Mismatch {
             way_id: 12,
             node_id: A,
             position: 1,
@@ -235,14 +234,24 @@ fn mixed() -> Fixture {
 
 /// The report with its cost figures cleared: what must not depend on the
 /// budget or on whether the file is indexed.
-fn comparable(mut r: LocationsReport) -> LocationsReport {
-    r.partitions = 0;
-    r.blob_decodes = 0;
+fn comparable(mut r: WayLocationReport) -> WayLocationReport {
+    r.comparison_passes = 0;
+    r.blobs_decoded = 0;
     r
 }
 
+fn absent(r: &WayLocationReport) -> u64 {
+    r.agreement.expect("agreement was asked for").nodes_absent
+}
+
+fn disagreeing(r: &WayLocationReport) -> u64 {
+    r.agreement
+        .expect("agreement was asked for")
+        .nodes_disagreeing
+}
+
 /// Every reference lands in exactly one bucket.
-fn assert_refs_partitioned(r: &LocationsReport) {
+fn assert_refs_partitioned(r: &WayLocationReport) {
     assert_eq!(
         r.refs,
         r.refs_verified
@@ -274,17 +283,17 @@ fn partitioned_runs_read_each_blob_only_where_needed() {
     // (indexed) or every blob (unindexed).
     for (projection, replays) in [(Some(0), 4), (None, 0)] {
         let indexed_report = run_with(&indexed, false, Some(1), projection);
-        assert_eq!(indexed_report.partitions, 4);
-        assert_eq!(indexed_report.blob_decodes, 2 + replays + 8);
+        assert_eq!(indexed_report.comparison_passes, 4);
+        assert_eq!(indexed_report.blobs_decoded, 2 + replays + 8);
         let plain_report = run_with(&plain, false, Some(1), projection);
-        assert_eq!(plain_report.partitions, 4);
-        assert_eq!(plain_report.blob_decodes, 4 + replays + 8);
+        assert_eq!(plain_report.comparison_passes, 4);
+        assert_eq!(plain_report.blobs_decoded, 4 + replays + 8);
     }
     // A credit that takes either node blob's projection (39 and 26 bytes)
     // but not both: which one depends on which worker finished first, each
     // meets two windows, and the answer is the same either way.
     let one = run_with(&indexed, false, Some(1), Some(40));
-    assert_eq!(one.blob_decodes, 2 + 2 + 8, "{one:?}");
+    assert_eq!(one.blobs_decoded, 2 + 2 + 8, "{one:?}");
     assert_eq!(
         format!("{:?}", comparable(one)),
         format!("{:?}", comparable(run(&indexed, false, Some(1))))
@@ -306,8 +315,8 @@ fn a_projected_and_a_replayed_record_join_the_same_slot() {
     let mixed = run_with(&path, false, None, Some(9));
     let replayed = run_with(&path, false, None, Some(0));
     // Up-front pass 2, replays 1 or 2, way phase 1.
-    assert_eq!(mixed.blob_decodes, 2 + 1 + 1, "{mixed:?}");
-    assert_eq!(replayed.blob_decodes, 2 + 2 + 1, "{replayed:?}");
+    assert_eq!(mixed.blobs_decoded, 2 + 1 + 1, "{mixed:?}");
+    assert_eq!(replayed.blobs_decoded, 2 + 2 + 1, "{replayed:?}");
     assert_eq!(mixed.nodes_conflicting, 1);
     assert_eq!(mixed.refs_to_conflicting_nodes, 1);
     assert_eq!(
@@ -333,14 +342,14 @@ fn one_partition_keeps_a_node_projection_across_build_windows() {
     let replayed = run_with(&path, false, Some(1024), Some(0));
     let whole = run_with(&path, false, Some(64 * 1024), Some(0));
 
-    assert_eq!(projected.partitions, 1);
-    assert_eq!(replayed.partitions, 1);
-    assert_eq!(whole.partitions, 1);
+    assert_eq!(projected.comparison_passes, 1);
+    assert_eq!(replayed.comparison_passes, 1);
+    assert_eq!(whole.comparison_passes, 1);
     // One node prepass and one way comparison in every run. Without the
     // projection, each build window adds a decode of the same node blob.
-    assert_eq!(projected.blob_decodes, 2);
-    assert_eq!(replayed.blob_decodes, 4);
-    assert_eq!(whole.blob_decodes, 3);
+    assert_eq!(projected.blobs_decoded, 2);
+    assert_eq!(replayed.blobs_decoded, 4);
+    assert_eq!(whole.blobs_decoded, 3);
     assert_eq!(projected.refs_verified, 1);
     assert_eq!(projected.refs_mismatched, 1);
     let expected = format!("{:?}", comparable(projected));
@@ -355,10 +364,13 @@ fn the_number_of_partitions_never_changes_the_answer() {
     mixed().write(&path);
     for agreement in [false, true] {
         let whole = run(&path, agreement, None);
-        assert_eq!(whole.partitions, 1);
+        assert_eq!(whole.comparison_passes, 1);
         for budget in [1, 9, 17, 25] {
             let split = run(&path, agreement, Some(budget));
-            assert!(split.partitions > 1, "budget {budget} must split the run");
+            assert!(
+                split.comparison_passes > 1,
+                "budget {budget} must split the run"
+            );
             assert_refs_partitioned(&split);
             assert_eq!(
                 format!("{:?}", comparable(split)),
@@ -390,7 +402,7 @@ fn the_mixed_fixture_reports_each_category() {
     // 3 twice, A+1 twice, D+1 twice (once from the way without arrays).
     assert_eq!(report.refs_without_node, 6);
     assert_eq!(report.refs_without_node_at_null_island, 2);
-    assert_eq!(report.nodes_absent, None);
+    assert_eq!(report.agreement, None);
     assert_eq!(report.total_violations(), 5);
     // Details come in key order: mismatches by file position, then the way
     // without coordinates, then the conflicting node.
@@ -398,29 +410,29 @@ fn the_mixed_fixture_reports_each_category() {
     assert_eq!(
         kinds,
         [
-            LocationViolationKind::Mismatch {
+            WayLocationViolationKind::Mismatch {
                 way_id: 20,
                 node_id: A,
                 position: 0,
                 inline: (100, 201),
                 node: (100, 200),
             },
-            LocationViolationKind::Mismatch {
+            WayLocationViolationKind::Mismatch {
                 way_id: 21,
                 node_id: D,
                 position: 2,
                 inline: (2, 1),
                 node: (1, 1),
             },
-            LocationViolationKind::Mismatch {
+            WayLocationViolationKind::Mismatch {
                 way_id: 24,
                 node_id: C,
                 position: 1,
                 inline: (0, 1),
                 node: (0, 0),
             },
-            LocationViolationKind::WayWithoutLocations { way_id: 22 },
-            LocationViolationKind::ConflictingNode { node_id: B },
+            WayLocationViolationKind::WayWithoutLocations { way_id: 22 },
+            WayLocationViolationKind::ConflictingNode { node_id: B },
         ]
     );
 }
@@ -433,14 +445,14 @@ fn agreement_mode_reports_absent_nodes_whose_refs_disagree() {
     let report = run(&path, true, Some(1));
     // A+1 appears at (9,9) and (9,8); 3 and D+1 agree (D+1's arrayless ref
     // has nothing to disagree with).
-    assert_eq!(report.nodes_disagreeing, 1);
-    assert_eq!(report.nodes_absent, Some(3));
+    assert_eq!(disagreeing(&report), 1);
+    assert_eq!(absent(&report), 3);
     assert_eq!(report.total_violations(), 6);
     assert!(
         report
             .violations
             .iter()
-            .any(|v| v.kind == LocationViolationKind::DisagreeingRefs { node_id: A + 1 })
+            .any(|v| v.kind == WayLocationViolationKind::DisagreeingRefs { node_id: A + 1 })
     );
 }
 
@@ -452,7 +464,7 @@ fn an_absent_node_without_any_coordinate_is_still_counted_absent() {
     let path = dir.path().join("arrayless.osm.pbf");
     Fixture::new(vec![vec![(1, 0, 0)]], vec![vec![(5, vec![1, 2], None)]]).write(&path);
     let report = run(&path, true, None);
-    assert_eq!(report.nodes_absent, Some(1));
+    assert_eq!(absent(&report), 1);
     assert_eq!(report.ways_without_locations, 1);
 }
 
@@ -521,7 +533,7 @@ fn a_file_without_the_locations_claim_is_refused() {
     let mut fixture = honest();
     fixture.header_locations = false;
     fixture.write(&path);
-    let err = check_locations(&path, &opts(false, None), &crate::common::test_host())
+    let err = check_way_locations(&path, &opts(false, None), &crate::common::test_host())
         .expect_err("no claim to check");
     assert!(
         matches!(err.kind(), pbfhogg::ErrorKind::MissingFeature(_)),
@@ -552,10 +564,10 @@ fn negative_node_ids_are_checked_like_any_other() {
     .write(&path);
     for budget in [None, Some(1), Some(9)] {
         let mut o = opts(false, budget);
-        o.max_errors = 0;
-        let report = check_locations(&path, &o, &crate::common::test_host())
+        o.max_violations = None;
+        let report = check_way_locations(&path, &o, &crate::common::test_host())
             .unwrap()
-            .complete()
+            .into_report()
             .unwrap();
         assert_eq!(report.refs_mismatched, 1, "budget {budget:?}");
         assert_eq!(report.refs_verified, 2, "budget {budget:?}");
@@ -564,22 +576,22 @@ fn negative_node_ids_are_checked_like_any_other() {
         assert_eq!(
             kinds,
             [
-                LocationViolationKind::Mismatch {
+                WayLocationViolationKind::Mismatch {
                     way_id: 5,
                     node_id: -1,
                     position: 0,
                     inline: (20, 20),
                     node: (10, 10),
                 },
-                LocationViolationKind::ConflictingNode { node_id: -9 },
-                LocationViolationKind::ConflictingNode { node_id: B },
+                WayLocationViolationKind::ConflictingNode { node_id: -9 },
+                WayLocationViolationKind::ConflictingNode { node_id: B },
             ],
             "budget {budget:?}"
         );
-        o.max_errors = 2;
-        let capped = check_locations(&path, &o, &crate::common::test_host())
+        o.max_violations = Some(2);
+        let capped = check_way_locations(&path, &o, &crate::common::test_host())
             .unwrap()
-            .complete()
+            .into_report()
             .unwrap();
         let capped: Vec<_> = capped.violations.iter().map(|v| v.kind.clone()).collect();
         assert_eq!(capped, kinds[..2], "budget {budget:?}");
@@ -719,7 +731,7 @@ fn coordinates_compare_after_each_block_framing() {
     assert!(
         matches!(
             report.violations[0].kind,
-            LocationViolationKind::Mismatch {
+            WayLocationViolationKind::Mismatch {
                 inline: (5_500_010, 1_199_995),
                 node: (550_000_000, 120_000_000),
                 ..
@@ -756,7 +768,7 @@ fn an_out_of_domain_node_record_is_a_violation_and_its_refs_are_not_compared() {
     assert!(!report.passed());
 }
 
-/// The detail list is the `max_errors` smallest violations by file
+/// The detail list is the `max_violations` smallest violations by file
 /// position, whatever the partitioning.
 #[test]
 fn retained_details_are_the_first_in_file_order() {
@@ -769,21 +781,48 @@ fn retained_details_are_the_first_in_file_order() {
     Fixture::new(vec![nodes], vec![ways[..20].to_vec(), ways[20..].to_vec()]).write(&path);
     for budget in [None, Some(1), Some(50)] {
         let mut o = opts(false, budget);
-        o.max_errors = 3;
-        let report = check_locations(&path, &o, &crate::common::test_host())
+        o.max_violations = Some(3);
+        let report = check_way_locations(&path, &o, &crate::common::test_host())
             .unwrap()
-            .complete()
+            .into_report()
             .unwrap();
         assert_eq!(report.refs_mismatched, 40);
         let ways: Vec<i64> = report
             .violations
             .iter()
             .map(|v| match v.kind {
-                LocationViolationKind::Mismatch { way_id, .. } => way_id,
+                WayLocationViolationKind::Mismatch { way_id, .. } => way_id,
                 ref other => panic!("unexpected {other:?}"),
             })
             .collect();
         assert_eq!(ways, [101, 102, 103], "budget {budget:?}");
+    }
+}
+
+/// A report that describes nothing counts what one that describes everything
+/// counts: the violations of ways, of nodes and of absent nodes.
+#[test]
+fn a_report_without_details_keeps_every_count() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("mixed.osm.pbf");
+    mixed().write(&path);
+    for budget in [None, Some(1)] {
+        let report = |max_violations| {
+            let options = CheckWayLocationsOptions {
+                max_violations,
+                ..opts(true, budget)
+            };
+            check_way_locations(&path, &options, &crate::common::test_host())
+                .unwrap()
+                .into_report()
+                .unwrap()
+        };
+        let mut all = report(None);
+        assert_eq!(all.total_violations(), 6);
+        assert_eq!(all.violations.len(), 6);
+        assert_eq!(all.agreement.unwrap().nodes_disagreeing, 1);
+        all.violations.clear();
+        assert_eq!(report(Some(0)), all, "budget {budget:?}");
     }
 }
 
@@ -805,10 +844,10 @@ fn capped_node_details_are_the_smallest_ids_across_partitions() {
     .write(&path);
     for budget in [None, Some(1), Some(9)] {
         let mut o = opts(false, budget);
-        o.max_errors = 2;
-        let report = check_locations(&path, &o, &crate::common::test_host())
+        o.max_violations = Some(2);
+        let report = check_way_locations(&path, &o, &crate::common::test_host())
             .unwrap()
-            .complete()
+            .into_report()
             .unwrap();
         assert_eq!(report.nodes_conflicting, 4);
         assert_eq!(report.refs_to_conflicting_nodes, 4);
@@ -816,8 +855,8 @@ fn capped_node_details_are_the_smallest_ids_across_partitions() {
         assert_eq!(
             kinds,
             [
-                LocationViolationKind::ConflictingNode { node_id: A },
-                LocationViolationKind::ConflictingNode { node_id: B },
+                WayLocationViolationKind::ConflictingNode { node_id: A },
+                WayLocationViolationKind::ConflictingNode { node_id: B },
             ],
             "budget {budget:?}"
         );
@@ -831,7 +870,7 @@ fn a_history_file_is_refused() {
     let mut fixture = honest();
     fixture.historical = true;
     fixture.write(&path);
-    let err = check_locations(&path, &opts(false, None), &crate::common::test_host())
+    let err = check_way_locations(&path, &opts(false, None), &crate::common::test_host())
         .expect_err("several versions of a node legitimately disagree");
     assert!(err.to_string().contains("history files"), "{err}");
 }
@@ -855,12 +894,12 @@ fn agreement_mode_checks_absent_negative_nodes() {
         let report = run(&path, true, budget);
         assert_eq!(report.refs_verified, 1, "budget {budget:?}");
         assert_eq!(report.refs_without_node, 2, "budget {budget:?}");
-        assert_eq!(report.nodes_absent, Some(1), "budget {budget:?}");
-        assert_eq!(report.nodes_disagreeing, 1, "budget {budget:?}");
+        assert_eq!(absent(&report), 1, "budget {budget:?}");
+        assert_eq!(disagreeing(&report), 1, "budget {budget:?}");
         let kinds: Vec<_> = report.violations.iter().map(|v| v.kind.clone()).collect();
         assert_eq!(
             kinds,
-            [LocationViolationKind::DisagreeingRefs { node_id: -1 }],
+            [WayLocationViolationKind::DisagreeingRefs { node_id: -1 }],
             "budget {budget:?}"
         );
     }
@@ -902,7 +941,7 @@ fn an_understated_node_range_hides_nothing() {
         assert_eq!(report.refs_mismatched, 1, "budget {budget:?}: {report:?}");
         assert_eq!(report.refs_without_node, 0, "budget {budget:?}");
     }
-    assert!(run(&lying_path, false, Some(1)).partitions > 1);
+    assert!(run(&lying_path, false, Some(1)).comparison_passes > 1);
 }
 
 /// A block holding a string table (`entries`) and one group.
@@ -1033,7 +1072,7 @@ fn blobs_the_reader_refuses_are_refused() {
 
             let path = dir.path().join("malformed.osm.pbf");
             write(&path, &[nodes.clone(), ways.clone()]);
-            let err = check_locations(&path, &opts(false, None), &crate::common::test_host())
+            let err = check_way_locations(&path, &opts(false, None), &crate::common::test_host())
                 .expect_err(what);
             assert!(expected(err.kind()), "{what}, {how}: {err}");
         }
@@ -1071,14 +1110,14 @@ fn a_way_claim_over_two_foreign_kinds_names_the_same_witness_in_any_order() {
         });
         let path = dir.path().join("two-foreign.osm.pbf");
         std::fs::write(&path, lying).unwrap();
-        let outcome = check_locations(&path, &opts(false, None), &crate::common::test_host())
+        let outcome = check_way_locations(&path, &opts(false, None), &crate::common::test_host())
             .expect("the check runs");
-        let pbfhogg::check::CheckOutcome::Stopped(stopped) = outcome else {
+        let pbfhogg::inspect::CheckOutcome::Stopped(stopped) = outcome else {
             panic!("a way claim over nodes and a relation must stop the check");
         };
         assert_eq!(
-            stopped.contradiction(),
-            Some(pbfhogg::KindContradiction {
+            stopped.reason,
+            pbfhogg::inspect::StopReason::KindContradiction(pbfhogg::KindContradiction {
                 claimed: pbfhogg::ElementKind::Way,
                 found: pbfhogg::ElementKind::Node,
             })
@@ -1125,7 +1164,7 @@ fn a_lying_way_blob_the_reader_refuses_is_refused_in_both_modes() {
     let path = dir.path().join("lying.osm.pbf");
     std::fs::write(&path, lying).unwrap();
     for agreement in [false, true] {
-        let err = check_locations(&path, &opts(agreement, None), &crate::common::test_host())
+        let err = check_way_locations(&path, &opts(agreement, None), &crate::common::test_host())
             .expect_err("the reader's refusal comes before the claim");
         assert!(
             matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. })
@@ -1146,7 +1185,7 @@ fn a_lying_way_blob_the_reader_refuses_is_refused_in_both_modes() {
 /// received the malformed blob's error.
 #[test]
 fn a_late_partial_index_stops_the_check_after_the_pass_refused_a_blob() {
-    use pbfhogg::check::{CheckOutcome, StopReason};
+    use pbfhogg::inspect::{CheckOutcome, StopReason};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1176,7 +1215,7 @@ fn a_late_partial_index_stops_the_check_after_the_pass_refused_a_blob() {
             invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
             ..crate::common::test_host()
         };
-        let outcome = check_locations(&input, &opts(false, None), &host);
+        let outcome = check_way_locations(&input, &opts(false, None), &host);
         assert!(ran.0.load(Ordering::Relaxed), "the pass's pool ran");
         outcome
     };
@@ -1220,14 +1259,17 @@ fn a_late_partial_index_stops_the_check_after_the_pass_refused_a_blob() {
             panic!("a partially indexed file stops the check (head indexed {head_indexed})");
         };
         assert!(matches!(stopped.reason, StopReason::PartiallyIndexed));
-        assert_eq!(stopped.path.as_deref(), Some(input.as_path()));
         let (blob, offset) = if head_indexed {
             (NODE_BLOBS + 1, tail)
         } else {
             (1, first_blob)
         };
         assert_eq!(stopped.blob, Some(blob), "head indexed {head_indexed}");
-        assert_eq!(stopped.offset, Some(offset), "head indexed {head_indexed}");
+        assert_eq!(
+            stopped.offset,
+            Some(pbfhogg::ByteOffset(offset)),
+            "head indexed {head_indexed}"
+        );
     }
 }
 

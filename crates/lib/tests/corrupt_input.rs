@@ -689,12 +689,11 @@ fn check_refs_rejects_unreadable_leading_header() {
     });
     std::fs::write(&input, &pbf).unwrap();
 
-    let opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io: false,
-        check_relations: false,
-        show_ids: None,
+    let opts = pbfhogg::inspect::CheckReferencesOptions {
+        max_violations: Some(0),
+        ..Default::default()
     };
-    let result = pbfhogg::check::refs::check_refs(&input, &opts, &crate::common::test_host());
+    let result = pbfhogg::inspect::check_references(&input, &opts, &crate::common::test_host());
     let err = match result {
         Ok(_) => panic!("expected check_refs to refuse an unreadable leading header"),
         Err(e) => e,
@@ -731,12 +730,11 @@ fn check_refs_rejects_schedule_entry_past_eof() {
     let truncated = &full[..full.len() - 20];
     std::fs::write(&input, truncated).unwrap();
 
-    let opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io: false,
-        check_relations: false,
-        show_ids: None,
+    let opts = pbfhogg::inspect::CheckReferencesOptions {
+        max_violations: Some(0),
+        ..Default::default()
     };
-    let result = pbfhogg::check::refs::check_refs(&input, &opts, &crate::common::test_host());
+    let result = pbfhogg::inspect::check_references(&input, &opts, &crate::common::test_host());
     let err = match result {
         Ok(_) => panic!("expected check_refs to error on truncated PBF"),
         Err(e) => e,

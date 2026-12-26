@@ -42,7 +42,7 @@ Four consequences follow, and are binding on new code (the fourth added on
 2. **Anything sized from unverified metadata must survive that metadata being
    wrong.** `check`'s `id_alloc_bound` sizes the ID bitset from the input
    file's own length alone, floored at the live-OSM ID range, so no claim
-   enters the allocation at all; `verify_ids --full` and `check_refs`
+   enters the allocation at all; `check --ids --full` and `check --refs`
    insert decoded IDs the allocation does not cover (above it, or
    negative) after the parallel pass; `repack`
    bounds its `BlockBuilder` pre-allocation by the file size.

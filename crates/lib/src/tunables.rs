@@ -1603,6 +1603,12 @@ pub(crate) const WAY_ID_FLOOR: i64 = 2_000_000_000;
 /// Minimum relation ID-space allocation used by check commands.
 pub(crate) const RELATION_ID_FLOOR: i64 = 25_000_000;
 
+/// How many violations a check describes unless told otherwise, as the command
+/// line's `--max-errors` does: enough to see what is wrong with a file, and a
+/// bound on the report of one that is wrong everywhere. Every violation is
+/// counted whatever the limit.
+pub(crate) const CHECK_MAX_VIOLATIONS: usize = 100;
+
 /// IDs of range per input byte that `id_alloc_bound` reserves above the
 /// floor: at one bit per ID, a bitset no larger than the input file.
 pub(crate) const CHECK_IDS_PER_BYTE: u64 = 8;

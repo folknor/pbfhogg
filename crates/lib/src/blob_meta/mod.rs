@@ -142,6 +142,38 @@ impl BlobBbox {
         }
     }
 
+    /// The southern edge, in units of 10^-7 degrees.
+    #[must_use]
+    pub const fn min_lat(&self) -> i32 {
+        self.min_lat
+    }
+
+    /// The northern edge, in units of 10^-7 degrees.
+    #[must_use]
+    pub const fn max_lat(&self) -> i32 {
+        self.max_lat
+    }
+
+    /// The western edge, in units of 10^-7 degrees.
+    #[must_use]
+    pub const fn min_lon(&self) -> i32 {
+        self.min_lon
+    }
+
+    /// The eastern edge, in units of 10^-7 degrees.
+    #[must_use]
+    pub const fn max_lon(&self) -> i32 {
+        self.max_lon
+    }
+
+    /// Whether the box is only about nodes that are not deleted. If not, it
+    /// is about every node of its blob. Two boxes with the same edges are
+    /// equal only if this is the same too.
+    #[must_use]
+    pub const fn visible_only(&self) -> bool {
+        self.visible_only
+    }
+
     /// This box as a claim covering the visible records only.
     pub(crate) const fn of_visible_records(self) -> Self {
         Self {

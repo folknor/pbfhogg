@@ -2,7 +2,7 @@
 
 use crate::counters::Stopwatch;
 
-use crate::{ElementKind, MemberId};
+use crate::{ElementId, ElementKind, MemberId};
 
 use crate::error::Result;
 use crate::idset::{AtomicWordBatch, IdSet};
@@ -15,55 +15,94 @@ use crate::scan::classify::{
 };
 use crate::tunables::{NODE_ID_FLOOR, RELATION_ID_FLOOR, WAY_ID_FLOOR};
 
-/// A single missing reference entry (populated under `show_ids`).
-pub struct MissingRef {
-    /// The missing element, e.g. "n123".
-    pub missing_type: char,
-    pub missing_id: i64,
-    /// The element that references it, e.g. "w456".
-    pub referencing_type: char,
-    pub referencing_id: i64,
+/// A reference to an element that is not in the file.
+///
+/// As text it is the two elements, such as `n123 in w456`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingReference {
+    /// The element that is not there.
+    pub missing: ElementId,
+    /// The way or relation that refers to it.
+    pub referenced_by: ElementId,
 }
 
-/// Result of a referential integrity check.
-pub struct RefCheckResult {
-    pub node_count: u64,
-    pub way_count: u64,
-    pub relation_count: u64,
-    /// Distinct node IDs missing from ways.
-    pub missing_node_refs: u64,
-    /// Way node refs that point to missing nodes, every occurrence counted:
-    /// osmium check-refs's `Nodes in ways missing`. May exceed
-    /// `missing_node_refs` when a missing node is referenced more than once.
-    pub missing_node_ref_occurrences: u64,
-    pub missing_way_refs: u64,
-    pub missing_node_members: u64,
-    pub missing_relation_members: u64,
-    /// Number of relation-to-relation references that point to missing IDs.
-    /// May exceed `missing_relation_members` when multiple relations reference
-    /// the same missing relation.
-    pub missing_relation_member_occurrences: u64,
-    /// Missing reference occurrences retained under
-    /// [`CheckRefsOptions::show_ids`], at most [`ShowIds::max_errors`] unless
-    /// it is zero. Empty when `show_ids` is `None`.
-    pub missing_refs: Vec<MissingRef>,
-}
-
-impl RefCheckResult {
-    /// True if all references resolve.
-    pub fn is_valid(&self) -> bool {
-        self.missing_node_refs == 0
-            && self.missing_way_refs == 0
-            && self.missing_node_members == 0
-            && self.missing_relation_members == 0
+impl std::fmt::Display for MissingReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} in {}", self.missing, self.referenced_by)
     }
+}
 
-    /// Total number of missing references.
-    pub fn total_missing(&self) -> u64 {
-        self.missing_node_refs
-            + self.missing_way_refs
-            + self.missing_node_members
-            + self.missing_relation_members
+/// How much is missing, of one kind, from the ways or from the relations.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissingCount {
+    /// How many elements are missing, each counted once. A node that is missing
+    /// both from a way and from a relation counts in both numbers.
+    pub elements: u64,
+    /// How many references there are to them. A way that uses a missing node
+    /// twice counts twice.
+    pub references: u64,
+}
+
+/// What [`check_references`] found out about the members of relations.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationReferences {
+    /// How many relations there are.
+    pub relations: u64,
+    /// The nodes that are members and are not in the file.
+    pub missing_nodes: MissingCount,
+    /// The ways that are members and are not in the file.
+    pub missing_ways: MissingCount,
+    /// The relations that are members and are not in the file.
+    pub missing_relations: MissingCount,
+}
+
+/// What [`check_references`] found.
+#[must_use = "a file that fails a check is not an error"]
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct ReferenceReport {
+    /// How many nodes there are.
+    pub nodes: u64,
+    /// How many ways there are.
+    pub ways: u64,
+    /// The nodes that ways use and that are not in the file.
+    pub missing_nodes: MissingCount,
+    /// The relations and their members, or `None` if
+    /// [`relations`](CheckReferencesOptions::relations) was off.
+    pub relations: Option<RelationReferences>,
+    /// Some of the missing references, up to
+    /// [`max_violations`](CheckReferencesOptions::max_violations).
+    ///
+    /// They are in no particular order. If there are more, which ones are here
+    /// can differ from run to run. An element that refers twice to the same
+    /// missing one can be here twice.
+    pub missing: Vec<MissingReference>,
+}
+
+impl super::CheckOutcome<ReferenceReport> {
+    /// Whether the check was made to its end and [found nothing
+    /// missing](ReferenceReport::passed).
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.report().is_some_and(ReferenceReport::passed)
+    }
+}
+
+impl ReferenceReport {
+    /// Whether nothing is missing of what was checked. Without
+    /// [`relations`](CheckReferencesOptions::relations), that is the nodes of
+    /// ways.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.missing_nodes.elements == 0
+            && self.relations.is_none_or(|relations| {
+                relations.missing_nodes.elements == 0
+                    && relations.missing_ways.elements == 0
+                    && relations.missing_relations.elements == 0
+            })
     }
 }
 
@@ -79,8 +118,8 @@ pub(super) struct WayBlobResult {
     missing_node_ref_occurrences: u64,
     /// The distinct missing node IDs, sorted (`sort_dedup`).
     missing_node_refs: Vec<i64>,
-    /// Populated only under `show_ids`.
-    missing_refs: Vec<MissingRef>,
+    /// The described ones, up to the limit.
+    missing_refs: Vec<MissingReference>,
 }
 
 /// Per-relation-blob classify result. The two missing-ID vectors are sorted
@@ -98,36 +137,72 @@ pub(super) struct RelBlobResult {
     missing_node_members: Vec<i64>,
     missing_way_refs: Vec<i64>,
     deferred_relation_refs: Vec<i64>,
-    /// Parallel to `deferred_relation_refs`, populated only under `show_ids`.
+    /// Parallel to `deferred_relation_refs`, populated only
+    /// when references are described.
     deferred_relation_ref_sources: Vec<i64>,
-    /// Populated only under `show_ids`.
-    missing_refs: Vec<MissingRef>,
+    /// The described ones, up to the limit.
+    missing_refs: Vec<MissingReference>,
 }
 
-/// Options for [`check_refs`].
+/// Options of [`check_references`].
 #[derive(Debug, Clone, Copy)]
-pub struct CheckRefsOptions {
+pub struct CheckReferencesOptions {
+    /// Check the members of relations too, not only the nodes of ways.
+    ///
+    /// This is off by default, since a file with a part of the world usually
+    /// lacks members of some relations.
+    pub relations: bool,
+    /// How many missing references to describe in
+    /// [`missing`](ReferenceReport::missing). `None` is all, `Some(0)` none,
+    /// and the default 100. All are counted.
+    ///
+    /// Unless this is `Some(0)`, a check of relations remembers which relation
+    /// each member that is a relation belongs to, however low the number is.
+    pub max_violations: Option<usize>,
+    /// Decode every blob, instead of trusting what its indexdata says it holds.
+    ///
+    /// [`check_references`] says what trusting it can cost. This option costs
+    /// time: the blobs with relations are then decoded even where
+    /// [`relations`](Self::relations) is off, and some blobs with missing
+    /// references are decoded again.
+    pub distrust_blob_indexes: bool,
     /// Accepted and has no effect: the check reads only through the schedule
     /// walk and the parallel readers' unaligned blob preads. Kept as the
     /// place O_DIRECT reaches once those reads take it.
-    pub direct_io: bool,
-    /// Also check relation member references.
-    pub check_relations: bool,
-    /// Retain each missing reference occurrence with the element referencing
-    /// it in [`RefCheckResult::missing_refs`]. `None` retains none; the
-    /// counts are the same either way.
-    pub show_ids: Option<ShowIds>,
+    #[doc(hidden)]
+    pub direct_reads: bool,
 }
 
-/// Settings of [`CheckRefsOptions::show_ids`].
-#[derive(Debug, Clone, Copy)]
-pub struct ShowIds {
-    /// Maximum number of missing reference occurrences to retain. Zero means
-    /// unlimited. This bounds the detail list, not the check's working
-    /// memory: scanning and exact counting continue past it, and every
-    /// deferred relation-to-relation reference keeps its source until the
-    /// relation phase has judged it.
-    pub max_errors: usize,
+impl Default for CheckReferencesOptions {
+    fn default() -> Self {
+        Self {
+            relations: false,
+            max_violations: Some(crate::tunables::CHECK_MAX_VIOLATIONS),
+            distrust_blob_indexes: false,
+            direct_reads: false,
+        }
+    }
+}
+
+fn node(id: i64) -> ElementId {
+    ElementId {
+        kind: ElementKind::Node,
+        id,
+    }
+}
+
+fn way_id(id: i64) -> ElementId {
+    ElementId {
+        kind: ElementKind::Way,
+        id,
+    }
+}
+
+fn relation_id(id: i64) -> ElementId {
+    ElementId {
+        kind: ElementKind::Relation,
+        id,
+    }
 }
 
 /// Sort and deduplicate one blob's missing IDs in the worker, so the serial
@@ -147,174 +222,228 @@ fn unknown_member_error(rid: i64, raw_type: i32, id: i64) -> crate::Error {
     ))
 }
 
-fn should_store_missing_ref(current_len: usize, max_errors: usize) -> bool {
-    max_errors == 0 || current_len < max_errors
-}
-
 fn append_capped_missing_refs(
-    target: &mut Vec<MissingRef>,
-    entries: impl IntoIterator<Item = MissingRef>,
-    max_errors: usize,
+    target: &mut Vec<MissingReference>,
+    entries: impl IntoIterator<Item = MissingReference>,
+    limit: Option<usize>,
 ) {
-    let remaining = if max_errors == 0 {
-        usize::MAX
-    } else {
-        max_errors.saturating_sub(target.len())
-    };
+    let remaining = limit.map_or(usize::MAX, |limit| limit.saturating_sub(target.len()));
     target.extend(entries.into_iter().take(remaining));
 }
 
-/// Check referential integrity of a PBF file.
+/// Check that the elements that ways and relations refer to are in the file.
 ///
-/// Verifies that all node references in ways point to existing nodes.
-/// If `check_relations` is true, also verifies that relation members
-/// (node, way, relation) point to existing elements.
+/// By default this checks the nodes of ways. With
+/// [`relations`](CheckReferencesOptions::relations) it checks the members of
+/// relations too.
 ///
-/// Reports unique missing IDs for nodes and ways (every node and way is in
-/// its set before a reference to it is finally judged, whatever the file's
-/// order). Reports unique missing relation IDs for relation-to-relation
-/// members (deferred to a post-pass to handle forward references, then
-/// deduplicated). Node refs in ways and relation-to-relation members also
-/// carry their occurrence counts, the quantity osmium check-refs reports for
-/// those two classes.
-///
-/// # Errors
-///
-/// `InvalidData` for a relation member of an unknown type, besides the read
-/// and decode errors of any scan.
-///
-/// # Architecture
-///
-/// One header walk sorts the blobs by kind. The node phase reads the node
-/// blobs as the walk publishes them (`stream_node_phase`, on the unordered
-/// pool `parallel_project_phase` runs), while the walk records the way and
-/// relation blobs; each later phase dispatches through
-/// `parallel_project_phase` once the walk has ended. A refusal from the
-/// walk outranks every phase error. Workers pread
-/// and decompress each blob and validate it through a projection on the block
-/// validator instead of building a block (`read::project_ids`: the node IDs,
-/// each way's ID and `refs` position, each relation's ID and member-array
-/// positions). The projection checks framing, array lengths, string-table
-/// UTF-8 and kind claims. Only after the blob is accepted does the worker
-/// replay what the projection recorded, in element-walk order, through the
-/// same checks the element walk ran (shared-set insertion, the
-/// unknown-member refusal, missing references), so a blob's first refusal is the one the walk
-/// found first. The main thread merges per-blob results in completion order.
-///
-/// On an indexed file, phase 1 reads the node blobs and writes `node_ids` via
-/// a word batch per blob. Phase 2 reads the way blobs, checks their refs
-/// against `node_ids` and, under `check_relations`, writes `way_ids`. Phase 3
-/// (only under `check_relations`) reads the relation blobs, checks their
-/// members against both and populates `relation_ids`. Forward
-/// relation-relation references are deferred to a post-pass when
-/// `relation_ids` is complete.
-///
-/// # Unindexed input
-///
-/// A blob without indexdata could hold any kind, and a way cannot be judged
-/// before every node is in `node_ids`. Rather than read such a blob in every
-/// phase, an unindexed file is read once by a combined phase that records
-/// node IDs, ways and (under `check_relations`) relations in one validation
-/// pass, and replays each accepted blob's nodes, then its ways, then its
-/// relations, each way's and relation's ID inserted as it is judged. A
-/// reference found in its set is final, since the sets only grow and only
-/// accepted elements enter them. A miss is not, as the node blob holding the
-/// target may not have been replayed yet (or holds an ID above the
-/// pre-allocation, which joins the set only after the phase), so a blob whose
-/// way judgement found any missing reference has that judgement dropped
-/// whole and is read again by phase 2, after `node_ids` is complete; one
-/// whose relation judgement missed a node or way member likewise by phase 3.
-/// The refusal of an unknown member type does not depend on order, so it
-/// stands wherever it is met.
-/// A sorted file re-reads only the blobs whose references raced the blobs
-/// still being replayed and the blobs with references that are missing in
-/// fact; no blob is read more than once per phase, so no order costs more
-/// than reading every blob in every phase would.
-///
-/// # Planet-scale memory usage
-///
-/// Uses `IdSet` for all three ID sets, each reserved as a bitset over the
-/// ID range `check::id_alloc_bound` chooses from the file's size (at least
-/// the live-OSM range for the kind) and grown after each phase by the
-/// IDs above it, which the phase's merge collects into a side set as results
-/// arrive. The node set is about 1.6 GB, ways about 175 MB and relations
-/// about 3 MB.
-///
-/// Missing node and way references go into one `IdSet` per reported
-/// category, so their cost follows the range of missing IDs, not the number
-/// of missing references: a ways-only planet, every ref missing, costs about
-/// one node-range bitset. Workers keep the `Vec` push in their hot loop and
-/// sort and deduplicate each blob's misses; the serial merge inserts them
-/// (the push-then-drain shape `reference/performance/classify.md` records,
-/// never a set insertion per element). A file with no missing references
-/// allocates nothing for them.
-///
-/// Two stores still grow with occurrences. Relation-to-relation members are
-/// deferred until every relation ID is known, one `i64` each (plus their
-/// source under `show_ids`); a valid file holds few, but nothing bounds
-/// them. And [`ShowIds::max_errors`] caps retained display details only when
-/// non-zero: zero keeps one detail per missing occurrence.
-///
-/// # Negative IDs
-///
-/// A negative ID is checked like any other: the sets are signed. No
-/// pre-allocation covers a negative, so every negative element ID takes the
-/// path an ID above the allocation takes (the phase's side set, merged after
-/// the phase), and on an unindexed file a reference to a negative element
-/// that the combined phase met before the merge is judged again by the next
-/// phase, as one above the allocation is. A positive-only file pays nothing
-/// for this. A member of an unknown type is refused, since no set can
-/// resolve it.
-///
-/// # What a phase reads
-///
-/// Node IDs; each way's ID and node refs; each relation's ID and member IDs
-/// and types. Coordinates, tags, metadata and roles supply no values to
-/// the verdict. The projection checks their outer framing and countable
-/// packed arrays.
+/// A file that lacks elements is not broken: it can be a part of a larger one.
+/// But what draws or measures its ways needs all of their nodes.
 ///
 /// # Input
 ///
-/// Opened once (the schedule walk, whose descriptor the worker pools
-/// preread), so this takes no pin of its own; a caller that composes it with
-/// other checks on the same input pins once and hands the pin here, and the
-/// walk opens through it. That walk reads by position, so the input has to be
-/// seekable: a FIFO is not checked.
+/// The input is read by position, so it cannot be a pipe. It can be in any
+/// order, and needs no indexdata. It is opened once.
 ///
-/// # Kind claims
+/// If it has indexdata, the check takes the kind of element that each blob
+/// holds from there:
 ///
-/// Each phase reads the blobs whose indexdata claims its kind, and a decoded
-/// element of another kind in one of them stops the check
-/// ([`CheckOutcome::Stopped`](super::CheckOutcome)): the phase that needed
-/// that element never reads the blob. A blob claiming relations is decoded
-/// only under `check_relations`, so without it a lie there goes unseen;
-/// `check --index` is the verifier of every claim. An unindexed blob claims
-/// nothing, and the combined phase takes each element by its own kind.
+/// - It stops at a blob that it decodes and that holds another kind. The
+///   outcome is then [`Stopped`](super::CheckOutcome::Stopped).
+/// - Without [`relations`](CheckReferencesOptions::relations), a blob that
+///   claims to hold relations is not decoded. If the claim is false, ways in it
+///   go unchecked and nodes in it count as missing, so the outcome can be wrong
+///   either way.
+///
+/// [`distrust_blob_indexes`](CheckReferencesOptions::distrust_blob_indexes)
+/// makes the check go by the elements alone. It stops at a file of which only
+/// some blobs have indexdata, whatever the options.
+///
+/// # Memory
+///
+/// The check remembers which IDs there are, with one bit for each number in the
+/// ranges that are used. For nodes that can be more than a gigabyte, and not only
+/// for the whole planet: the IDs in a part of it are as high, and spread as wide.
+/// With [`relations`](CheckReferencesOptions::relations) it also keeps every
+/// member that is a relation until the end.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::inspect#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): a relation has a member
+///   that is neither a node nor a way nor a relation. Only with
+///   [`relations`](CheckReferencesOptions::relations).
+///
+/// # Example
+///
+/// Tell whether every way has all of its nodes.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::inspect::{CheckOutcome, CheckReferencesOptions, check_references};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let options = CheckReferencesOptions::default();
+/// match check_references(Path::new("extract.osm.pbf"), &options, host)? {
+///     CheckOutcome::Complete(report) => {
+///         let missing = report.missing_nodes;
+///         println!("{} nodes missing, used {} times", missing.elements, missing.references);
+///         for reference in &report.missing {
+///             println!("{reference}");
+///         }
+///     }
+///     CheckOutcome::Stopped(stopped) => println!("cannot tell: {stopped}"),
+/// }
+/// # Ok(())
+/// # }
+/// ```
+// One header walk sorts the blobs by kind. The node phase reads the node
+// blobs as the walk publishes them (`stream_node_phase`, on the unordered
+// pool `parallel_project_phase` runs), while the walk records the way and
+// relation blobs; each later phase dispatches through
+// `parallel_project_phase` once the walk has ended. A refusal from the
+// walk outranks every phase error. Workers pread
+// and decompress each blob and validate it through a projection on the block
+// validator instead of building a block (`read::project_ids`: the node IDs,
+// each way's ID and `refs` position, each relation's ID and member-array
+// positions). The projection checks framing, array lengths, string-table
+// UTF-8 and kind claims. Only after the blob is accepted does the worker
+// replay what the projection recorded, in element-walk order, through the
+// same checks the element walk ran (shared-set insertion, the
+// unknown-member refusal, missing references), so a blob's first refusal is the one the walk
+// found first. The main thread merges per-blob results in completion order.
+//
+// On an indexed file, phase 1 reads the node blobs and writes `node_ids` via
+// a word batch per blob. Phase 2 reads the way blobs, checks their refs
+// against `node_ids` and, under `check_relations`, writes `way_ids`. Phase 3
+// (only under `check_relations`) reads the relation blobs, checks their
+// members against both and populates `relation_ids`. Forward
+// relation-relation references are deferred to a post-pass when
+// `relation_ids` is complete.
+//
+// # Unindexed input
+//
+// A blob without indexdata could hold any kind, and a way cannot be judged
+// before every node is in `node_ids`. Rather than read such a blob in every
+// phase, an unindexed file is read once by a combined phase that records
+// node IDs, ways and (under `check_relations`) relations in one validation
+// pass, and replays each accepted blob's nodes, then its ways, then its
+// relations, each way's and relation's ID inserted as it is judged. A
+// reference found in its set is final, since the sets only grow and only
+// accepted elements enter them. A miss is not, as the node blob holding the
+// target may not have been replayed yet (or holds an ID above the
+// pre-allocation, which joins the set only after the phase), so a blob whose
+// way judgement found any missing reference has that judgement dropped
+// whole and is read again by phase 2, after `node_ids` is complete; one
+// whose relation judgement missed a node or way member likewise by phase 3.
+// The refusal of an unknown member type does not depend on order, so it
+// stands wherever it is met.
+// A sorted file re-reads only the blobs whose references raced the blobs
+// still being replayed and the blobs with references that are missing in
+// fact; no blob is read more than once per phase, so no order costs more
+// than reading every blob in every phase would.
+//
+// # Planet-scale memory usage
+//
+// Uses `IdSet` for all three ID sets, each reserved as a bitset over the
+// ID range `check::id_alloc_bound` chooses from the file's size (at least
+// the live-OSM range for the kind) and grown after each phase by the
+// IDs above it, which the phase's merge collects into a side set as results
+// arrive. The node set is about 1.6 GB, ways about 175 MB and relations
+// about 3 MB.
+//
+// Missing node and way references go into one `IdSet` per reported
+// category, so their cost follows the range of missing IDs, not the number
+// of missing references: a ways-only planet, every ref missing, costs about
+// one node-range bitset. Workers keep the `Vec` push in their hot loop and
+// sort and deduplicate each blob's misses; the serial merge inserts them
+// (the push-then-drain shape `reference/performance/classify.md` records,
+// never a set insertion per element). A file with no missing references
+// allocates nothing for them.
+//
+// Two stores still grow with occurrences. Relation-to-relation members are
+// deferred until every relation ID is known, one `i64` each (plus their
+// source when references are described); a valid file holds few, but nothing bounds
+// them. And `max_violations` caps retained details only when set: `None`
+// keeps one per missing occurrence.
+//
+// # Negative IDs
+//
+// A negative ID is checked like any other: the sets are signed. No
+// pre-allocation covers a negative, so every negative element ID takes the
+// path an ID above the allocation takes (the phase's side set, merged after
+// the phase), and on an unindexed file a reference to a negative element
+// that the combined phase met before the merge is judged again by the next
+// phase, as one above the allocation is. A positive-only file pays nothing
+// for this. A member of an unknown type is refused, since no set can
+// resolve it.
+//
+// # What a phase reads
+//
+// Node IDs; each way's ID and node refs; each relation's ID and member IDs
+// and types. Coordinates, tags, metadata and roles supply no values to
+// the verdict. The projection checks their outer framing and countable
+// packed arrays.
+//
+// # Input
+//
+// Opened once (the schedule walk, whose descriptor the worker pools
+// preread), so this takes no pin of its own; a caller that composes it with
+// other checks on the same input pins once and hands the pin here, and the
+// walk opens through it. That walk reads by position, so the input has to be
+// seekable: a FIFO is not checked.
+//
+// # Kind claims
+//
+// Each phase reads the blobs whose indexdata claims its kind, and a decoded
+// element of another kind in one of them stops the check
+// (`CheckOutcome::Stopped`): the phase that needed that element never reads
+// the blob. A blob claiming relations is decoded only under
+// `check_relations`, so without it a lie there goes unseen; a run that
+// distrusts the indexdata takes the unindexed route for every file
+// (`KindClaims::Ignored`). An unindexed blob claims
+// nothing, and the combined phase takes each element by its own kind.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub fn check_refs<'a>(
+pub fn check_references<'a>(
     input: impl Into<InputSource<'a>>,
-    opts: &CheckRefsOptions,
+    options: &CheckReferencesOptions,
     host: &crate::host::Host,
-) -> Result<super::CheckOutcome<RefCheckResult>> {
+) -> Result<super::CheckOutcome<ReferenceReport>> {
     let host = &host.enter()?;
     let input = input.into();
     host.invocation
-        .decided(|| super::CheckOutcome::stop_on_finding(check_refs_inner(input, opts, host)))
+        .decided(|| super::CheckOutcome::stop_on_finding(check_refs_inner(input, options, host)))
 }
 
 /// What judging a blob's ways and relations needs besides the sets.
 #[derive(Clone, Copy)]
 pub(super) struct Judge {
     pub(super) check_relations: bool,
-    pub(super) show_ids: Option<ShowIds>,
+    /// How many missing references to describe.
+    pub(super) limit: Option<usize>,
 }
 
 impl Judge {
+    pub(super) fn new(options: &CheckReferencesOptions) -> Self {
+        Self {
+            check_relations: options.relations,
+            limit: options.max_violations,
+        }
+    }
+
+    /// Whether any missing reference is described.
+    fn keeps_details(self) -> bool {
+        self.limit != Some(0)
+    }
+
     /// Whether a missing reference found with `retained` details already
     /// held is retained as one more.
     fn keeps_detail(self, retained: usize) -> bool {
-        self.show_ids
-            .is_some_and(|show_ids| should_store_missing_ref(retained, show_ids.max_errors))
+        super::has_room(retained, self.limit)
     }
 }
 
@@ -410,11 +539,9 @@ pub(super) fn judge_ways(
             if !sets.nodes.get(nref) {
                 r.missing_node_refs.push(nref);
                 if judge.keeps_detail(r.missing_refs.len()) {
-                    r.missing_refs.push(MissingRef {
-                        missing_type: 'n',
-                        missing_id: nref,
-                        referencing_type: 'w',
-                        referencing_id: wid,
+                    r.missing_refs.push(MissingReference {
+                        missing: node(nref),
+                        referenced_by: way_id(wid),
                     });
                 }
             }
@@ -449,11 +576,9 @@ pub(super) fn judge_relations(
                     if !sets.nodes.get(id) {
                         r.missing_node_members.push(id);
                         if judge.keeps_detail(r.missing_refs.len()) {
-                            r.missing_refs.push(MissingRef {
-                                missing_type: 'n',
-                                missing_id: id,
-                                referencing_type: 'r',
-                                referencing_id: rid,
+                            r.missing_refs.push(MissingReference {
+                                missing: node(id),
+                                referenced_by: relation_id(rid),
                             });
                         }
                     }
@@ -463,11 +588,9 @@ pub(super) fn judge_relations(
                     if !sets.ways.get(id) {
                         r.missing_way_refs.push(id);
                         if judge.keeps_detail(r.missing_refs.len()) {
-                            r.missing_refs.push(MissingRef {
-                                missing_type: 'w',
-                                missing_id: id,
-                                referencing_type: 'r',
-                                referencing_id: rid,
+                            r.missing_refs.push(MissingReference {
+                                missing: way_id(id),
+                                referenced_by: relation_id(rid),
                             });
                         }
                     }
@@ -478,7 +601,7 @@ pub(super) fn judge_relations(
                     // Every deferred reference keeps its source, uncapped:
                     // which of them turn out missing is known only after
                     // the relation phase.
-                    if judge.show_ids.is_some() {
+                    if judge.keeps_details() {
                         r.deferred_relation_ref_sources.push(rid);
                     }
                 }
@@ -518,7 +641,7 @@ pub(super) struct Tally {
     missing_node_members_occurrences: u64,
     deferred_relation_refs: Vec<i64>,
     deferred_relation_ref_sources: Vec<i64>,
-    missing_refs: Vec<MissingRef>,
+    missing_refs: Vec<MissingReference>,
     way_refs_checked: u64,
     rel_node_members_checked: u64,
     rel_way_members_checked: u64,
@@ -555,9 +678,7 @@ impl Tally {
         for id in r.missing_node_refs {
             self.missing_nodes_in_ways.insert(id);
         }
-        if let Some(show_ids) = judge.show_ids {
-            append_capped_missing_refs(&mut self.missing_refs, r.missing_refs, show_ids.max_errors);
-        }
+        append_capped_missing_refs(&mut self.missing_refs, r.missing_refs, judge.limit);
     }
 
     pub(super) fn merge_relations(
@@ -580,11 +701,9 @@ impl Tally {
             self.missing_ways_in_relations.insert(id);
         }
         self.deferred_relation_refs.extend(r.deferred_relation_refs);
-        if let Some(show_ids) = judge.show_ids {
-            self.deferred_relation_ref_sources
-                .extend(r.deferred_relation_ref_sources);
-            append_capped_missing_refs(&mut self.missing_refs, r.missing_refs, show_ids.max_errors);
-        }
+        self.deferred_relation_ref_sources
+            .extend(r.deferred_relation_ref_sources);
+        append_capped_missing_refs(&mut self.missing_refs, r.missing_refs, judge.limit);
     }
 }
 
@@ -788,7 +907,7 @@ impl Again {
     }
 }
 
-/// The combined phase of an unindexed file (see `check_refs`, "Unindexed
+/// The combined phase of an unindexed file (see `check_references`, "Unindexed
 /// input"): every blob read once, its nodes inserted and its ways and
 /// relations judged against the sets as they stand. Returns the blobs whose
 /// way and whose relation judgements have to be made again, in file order.
@@ -840,14 +959,11 @@ fn unindexed_phase(
 #[allow(clippy::too_many_lines)]
 pub(super) fn check_refs_inner(
     input: InputSource<'_>,
-    opts: &CheckRefsOptions,
+    opts: &CheckReferencesOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<RefCheckResult> {
-    let judge = Judge {
-        check_relations: opts.check_relations,
-        show_ids: opts.show_ids,
-    };
-    // `opts.direct_io` is accepted and has no effect: every read here
+) -> Result<ReferenceReport> {
+    let judge = Judge::new(opts);
+    // `opts.direct_reads` is accepted and has no effect: every read here
     // is the schedule walk or a `parallel_project_phase` pread of an
     // unaligned blob range, neither of which takes O_DIRECT. The field stays
     // as plumbing for when those reads honour it. The CLI refuses
@@ -873,7 +989,7 @@ pub(super) fn check_refs_inner(
     host.invocation.marker("CHECKREFS_NODES_START");
     let ((shared_file, mut sets), rest) = crate::scan::classify::stream_node_phase(
         input,
-        crate::scan::classify::KindClaims::Refuse,
+        super::kind_claims(opts.distrust_blob_indexes),
         false,
         host,
         |file, size, entries, ready| {
@@ -940,7 +1056,7 @@ pub(super) fn later_phases(
     way_schedule: &[ScheduledBlob],
     rel_schedule: &[ScheduledBlob],
     host: &crate::host::Entered<'_>,
-) -> Result<RefCheckResult> {
+) -> Result<ReferenceReport> {
     // ------------------------------------------------------------------
     // Phase 2 - way scan. Workers read the complete `node_ids`, optionally
     // write `way_ids`, and collect per-blob missing-ref vecs.
@@ -983,6 +1099,36 @@ pub(super) fn later_phases(
     Ok(finish(tally, sets, judge, &blobs, host))
 }
 
+/// The deferred relation members that are not in the complete relation set,
+/// described in `missing_refs` up to the limit.
+fn resolve_deferred(
+    tally: &Tally,
+    sets: &Sets,
+    judge: Judge,
+    missing_refs: &mut Vec<MissingReference>,
+) -> MissingCount {
+    let mut missing = IdSet::new();
+    let mut references: u64 = 0;
+    // `deferred_relation_ref_sources` is parallel to `deferred_relation_refs`
+    // when references are described, and empty otherwise.
+    for (i, &id) in tally.deferred_relation_refs.iter().enumerate() {
+        if !sets.relations.get(id) {
+            missing.insert(id);
+            references += 1;
+            if judge.keeps_detail(missing_refs.len()) {
+                missing_refs.push(MissingReference {
+                    missing: relation_id(id),
+                    referenced_by: relation_id(tally.deferred_relation_ref_sources[i]),
+                });
+            }
+        }
+    }
+    MissingCount {
+        elements: missing.len(),
+        references,
+    }
+}
+
 /// The report of a reference check whose phases have all run and merged
 /// into `tally` and `sets`: the unique-missing counts, the deferred
 /// relation-to-relation references resolved against the complete relation
@@ -993,80 +1139,57 @@ pub(super) fn finish(
     judge: Judge,
     blobs: &PhaseBlobs,
     host: &crate::host::Entered<'_>,
-) -> RefCheckResult {
-    let mut result = RefCheckResult {
-        node_count: tally.node_count,
-        way_count: tally.way_count,
-        relation_count: tally.relation_count,
-        missing_node_refs: 0,
-        missing_node_ref_occurrences: 0,
-        missing_way_refs: 0,
-        missing_node_members: 0,
-        missing_relation_members: 0,
-        missing_relation_member_occurrences: 0,
-        missing_refs: Vec::new(),
-    };
-
+) -> ReferenceReport {
     // Unique-missing counts are the sets' cardinalities. The timer keeps its
     // `missing_dedup` name from the sort-and-dedup it replaced.
     let t_dedup = Stopwatch::start();
-    result.missing_node_refs = tally.missing_nodes_in_ways.len();
-    result.missing_node_ref_occurrences = tally.missing_node_refs_occurrences;
-    result.missing_way_refs = tally.missing_ways_in_relations.len();
-    result.missing_node_members = tally.missing_nodes_in_relations.len();
+    let missing_nodes = MissingCount {
+        elements: tally.missing_nodes_in_ways.len(),
+        references: tally.missing_node_refs_occurrences,
+    };
+    let missing_way_members = MissingCount {
+        elements: tally.missing_ways_in_relations.len(),
+        references: tally.missing_way_refs_occurrences,
+    };
+    let missing_node_members = MissingCount {
+        elements: tally.missing_nodes_in_relations.len(),
+        references: tally.missing_node_members_occurrences,
+    };
     let missing_dedup_ms = t_dedup.elapsed_ms();
 
     // Resolve deferred relation refs against the complete relation_ids set.
     host.invocation.marker("CHECKREFS_DEFERRED_RESOLVE_START");
     let t_deferred = Stopwatch::start();
     let mut missing_refs = std::mem::take(&mut tally.missing_refs);
-    if judge.check_relations {
-        let mut missing_relation_members = IdSet::new();
-        let mut occurrences: u64 = 0;
-        // `deferred_relation_ref_sources` is parallel to
-        // `deferred_relation_refs` under `show_ids`, and empty otherwise.
-        for (i, &id) in tally.deferred_relation_refs.iter().enumerate() {
-            if !sets.relations.get(id) {
-                missing_relation_members.insert(id);
-                occurrences += 1;
-                if judge.keeps_detail(missing_refs.len()) {
-                    missing_refs.push(MissingRef {
-                        missing_type: 'r',
-                        missing_id: id,
-                        referencing_type: 'r',
-                        referencing_id: tally.deferred_relation_ref_sources[i],
-                    });
-                }
-            }
-        }
-        result.missing_relation_members = missing_relation_members.len();
-        result.missing_relation_member_occurrences = occurrences;
-    }
+    let relations = judge.check_relations.then(|| RelationReferences {
+        relations: tally.relation_count,
+        missing_nodes: missing_node_members,
+        missing_ways: missing_way_members,
+        missing_relations: resolve_deferred(&tally, sets, judge, &mut missing_refs),
+    });
     let deferred_resolve_ms = t_deferred.elapsed_ms();
     host.invocation.marker("CHECKREFS_DEFERRED_RESOLVE_END");
-
-    result.missing_refs = missing_refs;
 
     // Brokkr stores named counters generically and reports changes in sidecar
     // comparisons; this sample is inert unless the invocation has a sink.
     crate::debug::emit_mallinfo2(&host.invocation, "checkrefs_final");
     host.invocation
-        .counter("checkrefs_node_count", result.node_count);
+        .counter("checkrefs_node_count", tally.node_count);
     host.invocation
-        .counter("checkrefs_way_count", result.way_count);
+        .counter("checkrefs_way_count", tally.way_count);
     host.invocation
-        .counter("checkrefs_relation_count", result.relation_count);
+        .counter("checkrefs_relation_count", tally.relation_count);
     host.invocation
-        .counter("checkrefs_missing_node_refs", result.missing_node_refs);
+        .counter("checkrefs_missing_node_refs", missing_nodes.elements);
     host.invocation
-        .counter("checkrefs_missing_way_refs", result.missing_way_refs);
+        .counter("checkrefs_missing_way_refs", missing_way_members.elements);
     host.invocation.counter(
         "checkrefs_missing_node_members",
-        result.missing_node_members,
+        missing_node_members.elements,
     );
     host.invocation.counter(
         "checkrefs_missing_relation_members",
-        result.missing_relation_members,
+        relations.map_or(0, |relations| relations.missing_relations.elements),
     );
 
     // One-shot post-pass timers, sampled where each step ended.
@@ -1111,12 +1234,18 @@ pub(super) fn finish(
         tally.missing_node_members_occurrences,
     );
 
-    result
+    ReferenceReport {
+        nodes: tally.node_count,
+        ways: tally.way_count,
+        missing_nodes,
+        relations,
+        missing: missing_refs,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckRefsOptions, check_refs_inner, replay_nodes};
+    use super::{CheckReferencesOptions, check_refs_inner, replay_nodes};
     use crate::ElementKind;
     use crate::block_builder::HeaderBuilder;
     use crate::idset::IdSet;
@@ -1156,10 +1285,9 @@ mod tests {
             writer.flush().expect("flush fixture");
             path
         };
-        let options = CheckRefsOptions {
-            direct_io: false,
-            check_relations: true,
-            show_ids: None,
+        let options = CheckReferencesOptions {
+            relations: true,
+            ..CheckReferencesOptions::default()
         };
         for path in [
             fixture("good.pbf", 2, &[], 0, 1),
@@ -1167,10 +1295,14 @@ mod tests {
         ] {
             let report =
                 check_refs_inner(path.as_path().into(), &options, &entered).expect("ref verdict");
-            assert!(report.is_valid());
+            assert!(report.passed());
             assert_eq!(
-                (report.node_count, report.way_count, report.relation_count),
-                (1, 1, 1)
+                (
+                    report.nodes,
+                    report.ways,
+                    report.relations.map(|relations| relations.relations)
+                ),
+                (1, 1, Some(1))
             );
         }
         let bad_type = fixture("bad-type.pbf", 127, &[0x08], 127, 7);

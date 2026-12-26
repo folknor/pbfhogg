@@ -117,7 +117,8 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
 `time-filter` builds no per-kind schedule and reads no indexdata, so it has
 no kind claim to refuse (its order checks are below).
 `tags-filter --distrust-metadata`, `sort --distrust-metadata` and the
-library's `count_tags` with `distrust_blob_indexes` believe no
+library's `count_tags`, `check_ids` and `check_references` with
+`distrust_blob_indexes` believe no
 claim and are never refused for one. A blob a phase skips or copies on its claim without decoding
 it is still believed, which is the residual the table below records; in
 getid's single-pass scan, which handles every decoded element by
@@ -444,7 +445,11 @@ ID-bitset callers take the bound from `IdSet::file_bounded_max_id`.
   schedules come from the indexdata kind; a scheduled blob holding another
   kind stops it and fails the file, but a lie in a blob no selected phase
   reads (under `-t`) is not seen, which `check --index` covers. Combine the
-  two selectors to run both; flag order implies no sequencing.
+  two selectors to run both; flag order implies no sequencing. The library's
+  `check_ids` and `check_references` can be told to believe no claim
+  (`distrust_blob_indexes`): they then take the unindexed route
+  (`KindClaims::Ignored`), so they see such a blob, and an empty blob counts
+  as no kind.
 
 How `check --index` is built, so its verdict means what it says:
 
@@ -459,7 +464,8 @@ How `check --index` is built, so its verdict means what it says:
   never return a partial index.
 - It reads a field's presence separately from its parsed value, because a
   reader's collapse of an unparseable field to "absent" would pass the most
-  obviously broken input there is. Absence itself is not reported: a blob
+  obviously broken input there is. Absence itself is not reported, except for
+  indexdata missing from a blob of a file whose other blobs carry it: a blob
   without a sidecar claims nothing, and a v1 (26-byte) index has no bbox.
 - The bbox is containment, not equality: the scan rounds outward, so a
   wider stored box is sound. What a box claims to contain is the exact
@@ -557,10 +563,9 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   right?", so the refusal becomes the check's stopped outcome (exit 1, the
   other selected checks still run and print, `--index` included, and a
   `Note:` names `pbfhogg cat`) rather than ending the run (exit 2). This is
-  a policy verdict, not a proof of a false claim: the walks see headers
-  only, so a blob no index can describe (empty, or mixed kinds) carrying no
-  indexdata among indexed ones stops them while `check --index`, which
-  decodes it and exempts it, passes the file. `inspect --nodes` and
+  a policy verdict, not a proof of a false claim: a blob no index can
+  describe (empty, or mixed kinds) carrying no indexdata among indexed ones
+  stops them, and `check --index` reports it too. `inspect --nodes` and
   `inspect tags` are not descriptions of the file but analyses of its
   elements, and refuse. Probes that look at the front of a file only are
   not reads of it and are not armed: the first-blob gate, whose command's
@@ -628,7 +633,8 @@ Current behaviour recorded as such, not as a contract to preserve:
 - The walks see headers only, so they cannot tell a blob no index can
   describe (empty, or mixed kinds), which carries no indexdata legitimately,
   from an unindexed one; such a blob among indexed ones is refused (and
-  stops `check`'s walking checks). `check --index` exempts it. Since `cat` (and `sort`, and `cat --dedupe`)
+  stops `check`'s walking checks). `check --index` can, but reports it all the
+  same, as a violation of the file's coverage. Since `cat` (and `sort`, and `cat --dedupe`)
   re-encode such blocks into indexable ones, only a hand-made file has one.
 - `inspect --indexed` reports the first-blob probe, so it says yes for a
   partially indexed file whose first data blob is indexed, and no for one
@@ -636,6 +642,7 @@ Current behaviour recorded as such, not as a contract to preserve:
   `--get indexed` answer across every data blob, and `--indexed` refuses
   every report flag, so the two answers are never printed together.
 - Only `tags-filter`, `inspect` and `sort` have `--distrust-metadata`
-  (`inspect tags` has not, though the library's `count_tags` can be told to
+  (`inspect tags`, `check --ids` and `check --refs` have not, though the
+  library's `count_tags`, `check_ids` and `check_references` can be told to
   decode every blob); every
   other command believes the claims with no way to decline them.

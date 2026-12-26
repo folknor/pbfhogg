@@ -22,7 +22,7 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::check::verify_ids::{VerifyIdsOptions, verify_ids};
+use pbfhogg::inspect::{CheckIdsOptions, CheckOutcome, check_ids};
 use pbfhogg::read::input::{InputSource, PinnedInput};
 
 use crate::common::{
@@ -85,19 +85,23 @@ fn run<'a>(
     input: impl Into<InputSource<'a>>,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<serde_json::Value> {
-    let opts = VerifyIdsOptions {
-        max_errors: 0,
-        direct_io: route.direct,
-        full: route.full,
-        type_filter: route.ways_only.then_some(pbfhogg::TypeFilter {
-            nodes: false,
-            ways: true,
-            relations: false,
-        }),
+    let opts = CheckIdsOptions {
+        type_filter: if route.ways_only {
+            pbfhogg::TypeFilter {
+                ways: true,
+                ..pbfhogg::TypeFilter::none()
+            }
+        } else {
+            pbfhogg::TypeFilter::all()
+        },
+        find_duplicates: route.full,
+        max_violations: None,
+        direct_reads: route.direct,
+        ..CheckIdsOptions::default()
     };
-    Ok(match verify_ids(input, &opts, host)? {
-        pbfhogg::check::CheckOutcome::Complete(report) => report.to_json_value("in"),
-        pbfhogg::check::CheckOutcome::Stopped(stopped) => stopped.to_json_value("in"),
+    Ok(match check_ids(input, &opts, host)? {
+        CheckOutcome::Complete(report) => report.to_json_value("in"),
+        CheckOutcome::Stopped(stopped) => stopped.to_json_value("in"),
     })
 }
 
@@ -233,29 +237,29 @@ fn check_single_open(
 
 #[test]
 fn index_reads_only_the_pinned_input() {
-    use pbfhogg::check::index::{CheckIndexOptions, check_index};
+    use pbfhogg::inspect::{CheckBlobIndexesOptions, check_blob_indexes};
 
     // Four node blobs and one way blob. The replacement has six and one.
-    check_single_open("check index", "D", 5, |pin, direct_io, host| {
-        let opts = CheckIndexOptions {
-            max_errors: 0,
-            direct_io,
+    check_single_open("check index", "D", 5, |pin, direct_reads, host| {
+        let opts = CheckBlobIndexesOptions {
+            direct_reads,
+            ..CheckBlobIndexesOptions::default()
         };
-        check_index(pin, &opts, host).map(|report| report.blobs)
+        check_blob_indexes(pin, &opts, host).map(|report| report.blobs)
     });
 }
 
 #[test]
 fn refs_reads_only_the_pinned_input() {
-    use pbfhogg::check::refs::{CheckRefsOptions, check_refs};
+    use pbfhogg::inspect::{CheckReferencesOptions, check_references};
 
-    check_single_open("check refs", "B", 100, |pin, direct_io, host| {
-        let opts = CheckRefsOptions {
-            direct_io,
-            check_relations: false,
-            show_ids: None,
+    check_single_open("check refs", "B", 100, |pin, direct_reads, host| {
+        let opts = CheckReferencesOptions {
+            direct_reads,
+            ..CheckReferencesOptions::default()
         };
-        check_refs(pin, &opts, host).map(|report| report.complete().expect("complete").node_count)
+        check_references(pin, &opts, host)
+            .map(|report| report.into_report().expect("complete").nodes)
     });
 }
 

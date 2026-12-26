@@ -1,8 +1,8 @@
 //! The default pair of `check`: the ID check and the reference check over
 //! one read of the file.
 //!
-//! Run as two calls ([`verify_ids`](super::verify_ids::verify_ids) then
-//! [`check_refs`](super::refs::check_refs)), the pair walks the header chain
+//! Run as two calls ([`check_ids`](super::verify_ids::check_ids) then
+//! [`check_references`](super::refs::check_references)), the pair walks the header chain
 //! twice and preads, decompresses and validates every node and way blob
 //! twice. Here one walk schedules the blobs and each kind's phase reads its
 //! blobs once, for every check that reads that kind: the node phase for both
@@ -36,13 +36,21 @@
 //! reading a phase is untouched by it and runs on into the later phases, so
 //! `-t r` with a lie in a node blob stops the reference check while the ID
 //! check completes, as the two calls would. A read failure that is not a
-//! finding (`CheckOutcome::stop_on_finding`) ends the whole call when the ID
-//! check is still consuming the phase, since the ID check runs first and
-//! its error is what the two calls would have reported; otherwise it is the
-//! reference check's error, returned beside a complete ID report.
+//! finding (`CheckOutcome::stop_on_finding`) is each such check's error.
 //!
-//! Internal invariant failures (a span read against the wrong blob, an
-//! unfilled result slot) end the call whichever check met them.
+//! An error the ID check meets ends the scan: a reference check still
+//! running would consume the phase too, so it has the same error, and one
+//! that has ended keeps its outcome. [`IdAndReferenceOutcomes::settled`] is
+//! the one rule for what the call returns: an error only where neither check
+//! has an outcome, the ID check's where both failed, since the ID check runs
+//! first and its error is what the two calls would have reported. Internal
+//! invariant failures (a span read against the wrong blob, an unfilled result
+//! slot) end the call whichever check met them.
+//!
+//! # Distrusted indexdata
+//!
+//! The checks share the read, so where either is told to distrust the
+//! indexdata both take the unindexed route below.
 //!
 //! # Memory
 //!
@@ -51,8 +59,8 @@
 //! phase and before `--full`'s duplicate pass allocates its own sets, so
 //! those never coexist. What does coexist with the reference sets is the ID
 //! check's per-blob results, one slot per scheduled blob of the phase, each
-//! retaining at most `--max-errors` violation details (all of them when it
-//! is 0), as in the ID check alone.
+//! retaining at most the limit's violation details (all of them without
+//! one), as in the ID check alone.
 //!
 //! # Unindexed input
 //!
@@ -83,17 +91,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::refs::{
-    self, CheckRefsOptions, Judge, PhaseBlobs, RefCheckResult, RelBlobResult, Sets, Tally,
+    self, CheckReferencesOptions, Judge, PhaseBlobs, ReferenceReport, RelBlobResult, Sets, Tally,
     WayBlobResult,
 };
 use super::verify_ids::{
-    self, BlobVerifyResult, GroupKinds, KINDS, KindJudge, KindSpans, Scanned, VerifyIdsOptions,
-    VerifyIdsReport,
+    self, BlobVerifyResult, CheckIdsOptions, GroupKinds, IdReport, KINDS, KindJudge, KindSpans,
+    Scanned,
 };
 use super::{CheckOutcome, StoppedCheck};
 use crate::ElementKind;
 use crate::error::Result;
-use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
 use crate::read::project_ids::{IdScratch, KindIds};
 use crate::read::project_spans::{RelationSpan, RelationSpans, WaySpan, WaySpans};
@@ -102,38 +109,121 @@ use crate::scan::classify::{
     KindSchedules, PhasedRest, ScheduledBlob, parallel_project_phase, run_stream_unordered,
 };
 
-/// The outcomes of [`check_ids_and_refs`]: each check's own, as the two
-/// separate calls would have returned them. The ID check's error ends the
-/// call, as it ends a run of the two calls before the reference check
-/// starts; the reference check's error is carried here.
-pub struct PairOutcome {
-    /// The ID check's outcome.
-    pub ids: CheckOutcome<VerifyIdsReport>,
-    /// The reference check's outcome, or its error.
-    pub refs: Result<CheckOutcome<RefCheckResult>>,
+/// How the two checks of [`check_ids_and_references`] ended.
+///
+/// At least one of the two is `Ok`. If one check failed with an error, the
+/// other could still have been made to its end.
+#[must_use = "a file that fails a check is not an error, and neither is a check that failed alone"]
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct IdAndReferenceOutcomes {
+    /// The check of the IDs, or its error.
+    pub ids: Result<CheckOutcome<IdReport>>,
+    /// The check of the references, or its error.
+    pub references: Result<CheckOutcome<ReferenceReport>>,
 }
 
-/// Run the ID check and the reference check over one read of `input`.
+impl IdAndReferenceOutcomes {
+    /// What the call returns: the outcomes, or where neither check has one,
+    /// the ID check's error. An internal error, or a panic, ends the call
+    /// whichever check met it: what the other found with the same code and the
+    /// same read is not to be relied on.
+    fn settled(
+        ids: Result<CheckOutcome<IdReport>>,
+        references: Result<CheckOutcome<ReferenceReport>>,
+    ) -> Result<Self> {
+        match (ids, references) {
+            (Err(error), _) if is_defect(&error) => Err(error),
+            (_, Err(error)) if is_defect(&error) => Err(error),
+            (Err(error), Err(_)) => Err(error),
+            (ids, references) => Ok(Self { ids, references }),
+        }
+    }
+}
+
+/// Whether `error` is a defect in pbfhogg rather than something wrong with the
+/// input or the system. The pair never lets another error stand in for one.
+fn is_defect(error: &crate::Error) -> bool {
+    matches!(
+        error.kind(),
+        crate::ErrorKind::Internal { .. } | crate::ErrorKind::Panicked { .. }
+    )
+}
+
+/// Keep the first failure of a check, or the first defect after it.
+fn note_failure(failed: &mut Option<crate::Error>, error: crate::Error) {
+    if failed
+        .as_ref()
+        .is_none_or(|first| is_defect(&error) && !is_defect(first))
+    {
+        *failed = Some(error);
+    }
+}
+
+/// Check the IDs and the references of a PBF, and share the work that the two
+/// checks have in common.
 ///
-/// Reports as [`verify_ids`](super::verify_ids::verify_ids) and
-/// [`check_refs`](super::refs::check_refs) report, with the same options;
-/// see the module documentation for how failures are attributed.
+/// This is [`check_ids`](crate::inspect::check_ids) and
+/// [`check_references`](crate::inspect::check_references) in one call, with the
+/// options of each. Where both need a blob, the first read of it is for both.
+/// Either can still have to read some again by itself. Each check finds, stops
+/// at and fails on its own what it would alone, with these exceptions:
+///
+/// - If either is told to distrust the indexdata, both do, and decode every
+///   blob. What [`type_filter`](CheckIdsOptions::type_filter) and
+///   [`relations`](CheckReferencesOptions::relations) choose stays as it is.
+/// - Where a file has several faults that stop a check or make it fail, another
+///   one of them can be named.
+/// - What keeps the call from starting, such as an input that cannot be opened,
+///   and a defect in pbfhogg, end both.
+///
+/// # Input
+///
+/// The input must be a regular file, sorted or not, and is pinned for the run:
+/// see [`InputSource::pin`]. It needs no indexdata. Each check says what it does
+/// with a file that has it.
 ///
 /// # Errors
 ///
-/// What [`verify_ids`](super::verify_ids::verify_ids) returns as an error;
-/// the reference check's errors are in [`PairOutcome::refs`].
+/// If neither check has an outcome, this returns the error of the check of the
+/// IDs. If one has, the error of the other is beside it in
+/// [`IdAndReferenceOutcomes`]. Only a defect in pbfhogg and a cancelled host
+/// end the call whatever there is to show. The kinds are
+/// those of [`check_ids`](crate::inspect::check_ids#errors) and
+/// [`check_references`](crate::inspect::check_references#errors).
+///
+/// # Example
+///
+/// Tell whether a file passes both.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::inspect::{CheckIdsOptions, CheckReferencesOptions, check_ids_and_references};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<bool> {
+/// let outcomes = check_ids_and_references(
+///     Path::new("denmark.osm.pbf"),
+///     &CheckIdsOptions::default(),
+///     &CheckReferencesOptions::default(),
+///     host,
+/// )?;
+/// let (ids, references) = (outcomes.ids?, outcomes.references?);
+/// Ok(ids.passed() && references.passed())
+/// # }
+/// ```
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub fn check_ids_and_refs<'a>(
+pub fn check_ids_and_references<'a>(
     input: impl Into<InputSource<'a>>,
-    ids: &VerifyIdsOptions,
-    refs: &CheckRefsOptions,
+    ids: &CheckIdsOptions,
+    references: &CheckReferencesOptions,
     host: &crate::host::Host,
-) -> Result<PairOutcome> {
+) -> Result<IdAndReferenceOutcomes> {
     let host = &host.enter()?;
     let input = input.into();
     host.invocation
-        .decided(|| pair_inner(input, ids, refs, host))
+        .decided(|| pair_inner(input, ids, references, host))
 }
 
 /// The reference check's state through the pair: still consuming phases
@@ -144,12 +234,22 @@ pub fn check_ids_and_refs<'a>(
 )]
 enum RefsState {
     Live { sets: Sets, tally: Tally },
-    Done(Result<CheckOutcome<RefCheckResult>>),
+    Done(Result<CheckOutcome<ReferenceReport>>),
 }
 
 impl RefsState {
     fn is_live(&self) -> bool {
         matches!(self, Self::Live { .. })
+    }
+
+    /// What the reference check has to show once the ID check has failed
+    /// with `error`: its outcome if it had ended, else the same error, since
+    /// it was reading what the ID check failed to read.
+    fn after(self, error: &crate::Error) -> Result<CheckOutcome<ReferenceReport>> {
+        match self {
+            Self::Done(outcome) => outcome,
+            Self::Live { .. } => Err(error.clone()),
+        }
     }
 
     /// The sets the workers judge against and the tally the merge writes,
@@ -188,14 +288,11 @@ struct PairScratch {
 #[allow(clippy::too_many_lines)]
 fn pair_inner(
     input: InputSource<'_>,
-    ids_opts: &VerifyIdsOptions,
-    refs_opts: &CheckRefsOptions,
+    ids_opts: &CheckIdsOptions,
+    refs_opts: &CheckReferencesOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<PairOutcome> {
-    let judge = Judge {
-        check_relations: refs_opts.check_relations,
-        show_ids: refs_opts.show_ids,
-    };
+) -> Result<IdAndReferenceOutcomes> {
+    let judge = Judge::new(refs_opts);
     // The ID check opens its input twice (front probe, schedule walk), so
     // it pins; the reference check reads through the same walk.
     let pin = input.pin(host)?;
@@ -207,15 +304,15 @@ fn pair_inner(
     let mut front = None;
     match CheckOutcome::stop_on_finding(crate::commands::input_front::sorted_and_indexed(
         &pin,
-        ids_opts.direct_io,
+        ids_opts.direct_reads,
         host,
     ))? {
         CheckOutcome::Complete(probe) => front = Some(probe),
         CheckOutcome::Stopped(stopped) => ids_stopped = Some(stopped),
     }
 
-    let type_filter = TypeFilter::or_all(ids_opts.type_filter);
-    let limit = verify_ids::effective_error_limit(ids_opts.max_errors);
+    let type_filter = ids_opts.type_filter;
+    let limit = ids_opts.max_violations;
 
     // One walk, which both checks would have made identically, with the
     // shared node phase on its stream while it records the rest: a walk
@@ -231,7 +328,7 @@ fn pair_inner(
         ids_stopped.is_none() && verify_ids::selects(&type_filter, ElementKind::Node);
     let walked = CheckOutcome::stop_on_finding(crate::scan::classify::stream_node_phase(
         (&pin).into(),
-        crate::scan::classify::KindClaims::Refuse,
+        super::kind_claims(ids_opts.distrust_blob_indexes || refs_opts.distrust_blob_indexes),
         true,
         host,
         |file, size, entries, ready| {
@@ -294,19 +391,21 @@ fn pair_inner(
         Ok(CheckOutcome::Stopped(stopped)) => {
             host.invocation.marker("CHECKPAIR_NODES_END");
             host.invocation.marker("CHECKPAIR_SCAN_END");
-            return Ok(PairOutcome {
-                ids: CheckOutcome::Stopped(ids_stopped.unwrap_or_else(|| stopped.clone())),
-                refs: Ok(CheckOutcome::Stopped(stopped)),
-            });
+            return IdAndReferenceOutcomes::settled(
+                Ok(CheckOutcome::Stopped(
+                    ids_stopped.unwrap_or_else(|| stopped.clone()),
+                )),
+                Ok(CheckOutcome::Stopped(stopped)),
+            );
         }
         Err(error) => {
             host.invocation.marker("CHECKPAIR_NODES_END");
             if let Some(stopped) = ids_stopped {
                 host.invocation.marker("CHECKPAIR_SCAN_END");
-                return Ok(PairOutcome {
-                    ids: CheckOutcome::Stopped(stopped),
-                    refs: Err(error),
-                });
+                return IdAndReferenceOutcomes::settled(
+                    Ok(CheckOutcome::Stopped(stopped)),
+                    Err(error),
+                );
             }
             return Err(error);
         }
@@ -328,9 +427,9 @@ fn pair_inner(
                 &pin,
                 ids_opts,
                 host,
-            )?;
+            );
             host.invocation.marker("CHECKPAIR_SCAN_END");
-            return Ok(PairOutcome { ids, refs });
+            return IdAndReferenceOutcomes::settled(ids, refs);
         }
         PhasedRest::Indexed {
             node_entries,
@@ -375,7 +474,11 @@ fn pair_inner(
         host,
     };
     let mut physical_blobs = nodes.len() as u64;
-    settle.apply(node_run, nodes.len())?;
+    if let Err(error) = settle.apply(node_run, nodes.len()) {
+        host.invocation.marker("CHECKPAIR_SCAN_END");
+        let refs = refs.after(&error);
+        return IdAndReferenceOutcomes::settled(Err(error), refs);
+    }
 
     for (kind, schedule) in [
         (ElementKind::Way, &ways),
@@ -429,7 +532,11 @@ fn pair_inner(
             )
         };
         host.invocation.marker(end);
-        settle.apply(run, schedule.len())?;
+        if let Err(error) = settle.apply(run, schedule.len()) {
+            host.invocation.marker("CHECKPAIR_SCAN_END");
+            let refs = refs.after(&error);
+            return IdAndReferenceOutcomes::settled(Err(error), refs);
+        }
     }
     host.invocation
         .counter("checkpair_physical_blobs", physical_blobs);
@@ -457,9 +564,9 @@ fn pair_inner(
         &pin,
         ids_opts,
         host,
-    )?;
+    );
     host.invocation.marker("CHECKPAIR_SCAN_END");
-    Ok(PairOutcome { ids, refs })
+    IdAndReferenceOutcomes::settled(ids, refs)
 }
 
 /// One shared phase's outcome, before it is applied to the two checks:
@@ -515,16 +622,14 @@ fn merge_blob(
     let (Some(tally), Some(result)) = (tally, blob.refs) else {
         return;
     };
-    if refs_failed.is_some() {
-        return;
-    }
     match result {
+        Ok(_) if refs_failed.is_some() => {}
         Ok(RefsBlob::Nodes(count, overflow)) => tally.merge_nodes(count, overflow, host),
         Ok(RefsBlob::Ways(r)) => tally.merge_ways(r, judge, host),
         Ok(RefsBlob::Relations(r)) => tally.merge_relations(r, judge, host),
         Err(error) => {
             refs_dead.store(true, Ordering::Relaxed);
-            *refs_failed = Some(file.locate_blob(entry, error));
+            note_failure(refs_failed, file.locate_blob(entry, error));
         }
     }
 }
@@ -542,8 +647,8 @@ struct Settle<'s, 'h> {
 
 impl Settle<'_, '_> {
     /// Apply `run`, a phase over `len` blobs, to each check reading it. An
-    /// error is one that ends the pair: a read failure that is not a
-    /// finding while the ID check reads the phase.
+    /// error is the ID check's, and ends the scan ([`RefsState::after`]): a
+    /// read failure that is not a finding while it reads the phase.
     fn apply(&mut self, run: PhaseRun, len: usize) -> Result<()> {
         let PhaseRun {
             kind,
@@ -560,6 +665,9 @@ impl Settle<'_, '_> {
             *self.refs = RefsState::Done(Err(error));
         }
         if let Err(error) = phase {
+            if is_defect(&error) {
+                return Err(error);
+            }
             match StoppedCheck::from_error(&error) {
                 Some(stopped) => {
                     if refs_reads && self.refs.is_live() {
@@ -633,35 +741,33 @@ fn ids_outcome(
     file: &crate::read::input::InputFile,
     schedules: &KindSchedules,
     pin: &PinnedInput,
-    ids_opts: &VerifyIdsOptions,
+    ids_opts: &CheckIdsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<CheckOutcome<VerifyIdsReport>> {
+) -> Result<CheckOutcome<IdReport>> {
     match (ids_stopped, front) {
         (Some(stopped), _) => Ok(CheckOutcome::Stopped(stopped)),
         (None, None) => Err(crate::Error::internal(
             "check pair: no front probe for a live ID check",
         )),
         (None, Some((header_sorted, indexed))) => {
-            let duplicates = if ids_opts.full {
+            let duplicates = if ids_opts.find_duplicates {
                 CheckOutcome::stop_on_finding(verify_ids::duplicate_pass(
                     &mut scanned,
                     file,
                     schedules,
                     pin,
-                    ids_opts.max_errors,
+                    ids_opts.max_violations,
                     host,
                 ))?
             } else {
                 CheckOutcome::Complete(())
             };
             Ok(match duplicates {
-                CheckOutcome::Complete(()) => {
-                    CheckOutcome::Complete(scanned.into_report(ids_opts.max_errors).into_report(
-                        header_sorted,
-                        indexed,
-                        ids_opts.full,
-                    ))
-                }
+                CheckOutcome::Complete(()) => CheckOutcome::Complete(scanned.into_report(
+                    ids_opts.max_violations,
+                    header_sorted,
+                    indexed,
+                )),
                 CheckOutcome::Stopped(stopped) => CheckOutcome::Stopped(stopped),
             })
         }
@@ -768,12 +874,12 @@ fn unindexed_pass(
     blobs: &[ScheduledBlob],
     mut refs: RefsState,
     ids_stopped: &mut Option<StoppedCheck>,
-    ids_opts: &VerifyIdsOptions,
+    ids_opts: &CheckIdsOptions,
     judge: Judge,
     host: &crate::host::Entered<'_>,
-) -> Result<(Scanned, Result<CheckOutcome<RefCheckResult>>)> {
-    let type_filter = TypeFilter::or_all(ids_opts.type_filter);
-    let limit = verify_ids::effective_error_limit(ids_opts.max_errors);
+) -> Result<(Scanned, Result<CheckOutcome<ReferenceReport>>)> {
+    let type_filter = ids_opts.type_filter;
+    let limit = ids_opts.max_violations;
     let mut scanned = Scanned {
         type_order: Vec::new(),
         type_order_total: 0,
@@ -893,14 +999,12 @@ fn unindexed_pass(
                 let (Some(tally), Some(result)) = (tally.as_deref_mut(), blob.refs) else {
                     return;
                 };
-                if refs_failed.is_some() {
-                    return;
-                }
                 match result {
+                    Ok(_) if refs_failed.is_some() => {}
                     Ok(r) => again.merge(seq, r, tally, judge, host),
                     Err(error) => {
                         refs_dead.store(true, Ordering::Relaxed);
-                        refs_failed = Some(file.locate_blob(&blobs[seq], error));
+                        note_failure(&mut refs_failed, file.locate_blob(&blobs[seq], error));
                     }
                 }
             },
@@ -917,6 +1021,9 @@ fn unindexed_pass(
         refs = RefsState::Done(Err(error));
     }
     if let Err(error) = phase {
+        if is_defect(&error) {
+            return Err(error);
+        }
         match StoppedCheck::from_error(&error) {
             Some(stopped) => {
                 if refs.is_live() {
@@ -926,7 +1033,12 @@ fn unindexed_pass(
                     *ids_stopped = Some(stopped);
                 }
             }
-            None if ids_reads => return Err(error),
+            None if ids_reads => {
+                return Err(match refs {
+                    RefsState::Done(Err(defect)) if is_defect(&defect) => defect,
+                    _ => error,
+                });
+            }
             None => {
                 if refs.is_live() {
                     refs = RefsState::Done(Err(error));
@@ -972,4 +1084,128 @@ fn unindexed_pass(
         }
     };
     Ok((scanned, refs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CheckOutcome, IdAndReferenceOutcomes, Judge, PhaseBlobs, PhaseRun, RefsState, Scanned,
+        Sets, Settle, Tally, note_failure,
+    };
+    use crate::commands::check::{StopReason, StoppedCheck};
+    use crate::{ElementKind, Error, ErrorKind};
+
+    fn stopped<R>() -> CheckOutcome<R> {
+        CheckOutcome::Stopped(StoppedCheck {
+            reason: StopReason::PartiallyIndexed,
+            blob: None,
+            offset: None,
+        })
+    }
+
+    fn failed<R>(what: &'static str) -> crate::Result<CheckOutcome<R>> {
+        Err(Error::invalid_data(what))
+    }
+
+    fn broken<R>(what: &'static str) -> crate::Result<CheckOutcome<R>> {
+        Err(Error::internal(what))
+    }
+
+    /// An error of one check stays beside the outcome of the other, a stop
+    /// included. The call fails where neither has one, with the ID check's.
+    #[test]
+    fn the_call_fails_only_where_neither_check_has_an_outcome() {
+        let one = IdAndReferenceOutcomes::settled(failed("ids"), Ok(stopped())).expect("one");
+        crate::test_support::assert_err_kind!(
+            one.ids,
+            ErrorKind::InvalidData { msg, .. } if msg == "ids",
+        );
+        assert!(one.references.expect("an outcome").report().is_none());
+
+        let other = IdAndReferenceOutcomes::settled(Ok(stopped()), failed("refs")).expect("one");
+        crate::test_support::assert_err_kind!(
+            other.references,
+            ErrorKind::InvalidData { msg, .. } if msg == "refs",
+        );
+
+        crate::test_support::assert_err_kind!(
+            IdAndReferenceOutcomes::settled(failed("ids"), failed("refs")),
+            ErrorKind::InvalidData { msg, .. } if msg == "ids",
+        );
+    }
+
+    /// A defect is kept over the failures before it, and nothing over it.
+    #[test]
+    fn a_defect_replaces_an_earlier_failure() {
+        let mut failed = None;
+        for (error, kept) in [
+            (Error::invalid_data("first"), "first"),
+            (Error::invalid_data("second"), "first"),
+            (Error::internal("defect"), "defect"),
+            (Error::internal("another"), "defect"),
+            (Error::invalid_data("last"), "defect"),
+        ] {
+            note_failure(&mut failed, error);
+            let text = failed.as_ref().expect("a failure").to_string();
+            assert!(text.contains(kept), "{text}");
+        }
+    }
+
+    /// A phase that ends in a defect ends the call, also where only the
+    /// reference check read it and had failed before.
+    #[test]
+    fn a_defect_that_ends_a_phase_is_not_lost_behind_a_failed_check() {
+        let host = crate::host::Host::for_tests();
+        let entered = host.entered();
+        let judge = Judge {
+            check_relations: true,
+            limit: Some(0),
+        };
+        let mut refs = RefsState::Live {
+            sets: Sets::allocate(0, judge),
+            tally: Tally::default(),
+        };
+        let mut scanned = Scanned {
+            type_order: Vec::new(),
+            type_order_total: 0,
+            kinds: [None, None, None],
+        };
+        let mut settle = Settle {
+            refs: &mut refs,
+            ids_stopped: &mut None,
+            scanned: &mut scanned,
+            limit: None,
+            judge,
+            refs_blobs: &PhaseBlobs {
+                node: 0,
+                unindexed: 0,
+                way: 0,
+                relation: 1,
+            },
+            host: &entered,
+        };
+        let mut run = PhaseRun::new(ElementKind::Relation, false, true);
+        run.refs_failed = Some(Error::invalid_data("a member"));
+        run.phase = Err(Error::internal("defect"));
+        crate::test_support::assert_err_kind!(
+            settle.apply(run, 1),
+            ErrorKind::Internal { msg, .. } if msg == "defect",
+        );
+    }
+
+    /// A defect ends the call, whatever the other check has to show.
+    #[test]
+    fn an_internal_error_of_either_check_fails_the_call() {
+        for (ids, references) in [
+            (broken("defect"), Ok(stopped())),
+            (Ok(stopped()), broken("defect")),
+            (failed("ids"), broken("defect")),
+            (broken("defect"), failed("refs")),
+        ] {
+            crate::test_support::assert_err_kind!(
+                IdAndReferenceOutcomes::settled(ids, references),
+                ErrorKind::Internal { msg, .. } if msg == "defect",
+            );
+        }
+    }
 }

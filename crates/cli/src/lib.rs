@@ -3883,6 +3883,8 @@ fn run_check(
         .file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
+    // On the command line 0 is no limit; in the library it is 0.
+    let max_violations = (max_errors > 0).then_some(max_errors);
     // One --max-errors and one --direct-io go to every selected check, each
     // of which retains its own details: there is no shared detail budget.
     // The ref and location checks ignore --direct-io; `validate_check`
@@ -3915,15 +3917,14 @@ fn run_check(
     // leave that figure far below what the run can use. The report order
     // below is unchanged.
     let locations_report = if run_locations {
-        let opts = pbfhogg::check::locations::CheckLocationsOptions {
-            max_errors,
-            direct_io,
-            agreement,
-            store_budget_bytes: None,
-            projection_budget_bytes: None,
+        let opts = pbfhogg::inspect::CheckWayLocationsOptions {
+            require_agreement: agreement,
+            max_violations,
+            direct_reads: direct_io,
+            ..Default::default()
         };
-        let report = pbfhogg::check::locations::check_locations(input, &opts, host)?;
-        if !report.passed(pbfhogg::check::locations::LocationsReport::passed) {
+        let report = pbfhogg::inspect::check_way_locations(input, &opts, host)?;
+        if !report.passed() {
             failed = true;
         }
         Some(report)
@@ -3931,18 +3932,20 @@ fn run_check(
         None
     };
 
-    let ids_opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors,
-        direct_io,
-        full,
-        type_filter,
+    let ids_opts = pbfhogg::inspect::CheckIdsOptions {
+        type_filter: TypeFilter::or_all(type_filter),
+        find_duplicates: full,
+        max_violations,
+        direct_reads: direct_io,
+        ..Default::default()
     };
     // Without --show-ids refs retains no details, so --max-errors (still
     // read by the other checks a run may select) does not reach it.
-    let refs_opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io,
-        check_relations,
-        show_ids: show_ids.then_some(pbfhogg::check::refs::ShowIds { max_errors }),
+    let refs_opts = pbfhogg::inspect::CheckReferencesOptions {
+        relations: check_relations,
+        max_violations: if show_ids { max_violations } else { Some(0) },
+        direct_reads: direct_io,
+        ..Default::default()
     };
     // The ID and reference checks together read the file once. Their
     // outcomes are consumed where the two separate calls stood, so an ID
@@ -3952,13 +3955,13 @@ fn run_check(
     let ids_report = if run_ids {
         let report = if run_refs {
             let pair =
-                pbfhogg::check::pair::check_ids_and_refs(input, &ids_opts, &refs_opts, host)?;
-            paired_refs = Some(pair.refs);
-            pair.ids
+                pbfhogg::inspect::check_ids_and_references(input, &ids_opts, &refs_opts, host)?;
+            paired_refs = Some(pair.references);
+            pair.ids?
         } else {
-            pbfhogg::check::verify_ids::verify_ids(input, &ids_opts, host)?
+            pbfhogg::inspect::check_ids(input, &ids_opts, host)?
         };
-        if !report.passed(|r| r.passed) {
+        if !report.passed() {
             failed = true;
         }
         Some(report)
@@ -3967,11 +3970,11 @@ fn run_check(
     };
 
     let index_report = if run_index {
-        let opts = pbfhogg::check::index::CheckIndexOptions {
-            max_errors,
-            direct_io,
+        let opts = pbfhogg::inspect::CheckBlobIndexesOptions {
+            max_violations,
+            direct_reads: direct_io,
         };
-        let report = pbfhogg::check::index::check_index(input, &opts, host)?;
+        let report = pbfhogg::inspect::check_blob_indexes(input, &opts, host)?;
         if !report.passed() {
             failed = true;
         }
@@ -3983,9 +3986,9 @@ fn run_check(
     let refs_result = if run_refs {
         let result = match paired_refs {
             Some(result) => result?,
-            None => pbfhogg::check::refs::check_refs(input, &refs_opts, host)?,
+            None => pbfhogg::inspect::check_references(input, &refs_opts, host)?,
         };
-        if !result.passed(pbfhogg::check::refs::RefCheckResult::is_valid) {
+        if !result.passed() {
             failed = true;
         }
         Some(result)
@@ -3999,7 +4002,7 @@ fn run_check(
     let printed = (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut out = output::buffered();
         if json {
-            use pbfhogg::check::CheckOutcome;
+            use pbfhogg::inspect::CheckOutcome;
             let mut combined = serde_json::Map::new();
             if let Some(ref report) = ids_report {
                 let value = match report {
@@ -4015,25 +4018,34 @@ fn run_check(
                 combined.insert("refs".to_string(), stopped.to_json_value(&file_name));
             }
             if let Some(CheckOutcome::Complete(result)) = &refs_result {
+                // Without --check-relations the relation counts print as 0.
+                let relations = result.relations.as_ref();
+                let count =
+                    |of: fn(&pbfhogg::inspect::RelationReferences) -> u64| relations.map_or(0, of);
                 let mut refs_obj = serde_json::json!({
-                    "node_count": result.node_count,
-                    "way_count": result.way_count,
-                    "relation_count": result.relation_count,
-                    "missing_node_refs": result.missing_node_refs,
-                    "missing_node_ref_occurrences": result.missing_node_ref_occurrences,
-                    "missing_way_refs": result.missing_way_refs,
-                    "missing_node_members": result.missing_node_members,
-                    "missing_relation_members": result.missing_relation_members,
-                    "missing_relation_member_occurrences": result.missing_relation_member_occurrences,
-                    "passed": result.is_valid(),
+                    "node_count": result.nodes,
+                    "way_count": result.ways,
+                    "relation_count": count(|r| r.relations),
+                    "missing_node_refs": result.missing_nodes.elements,
+                    "missing_node_ref_occurrences": result.missing_nodes.references,
+                    "missing_way_refs": count(|r| r.missing_ways.elements),
+                    "missing_node_members": count(|r| r.missing_nodes.elements),
+                    "missing_relation_members": count(|r| r.missing_relations.elements),
+                    "missing_relation_member_occurrences":
+                        count(|r| r.missing_relations.references),
+                    "passed": result.passed(),
                 });
                 if show_ids {
-                    let details: Vec<_> = result.missing_refs.iter().map(|mref| {
-                    serde_json::json!({
-                        "missing": format!("{}{}", mref.missing_type, mref.missing_id),
-                        "referenced_by": format!("{}{}", mref.referencing_type, mref.referencing_id),
-                    })
-                }).collect();
+                    let details: Vec<_> = result
+                        .missing
+                        .iter()
+                        .map(|reference| {
+                            serde_json::json!({
+                                "missing": reference.missing.to_string(),
+                                "referenced_by": reference.referenced_by.to_string(),
+                            })
+                        })
+                        .collect();
                     if let Some(m) = refs_obj.as_object_mut() {
                         m.insert(
                             "missing_details".to_string(),
@@ -4056,12 +4068,14 @@ fn run_check(
                 serde_json::to_string_pretty(&serde_json::Value::Object(combined))?
             )?;
         } else if !quiet {
-            use pbfhogg::check::CheckOutcome;
+            use pbfhogg::inspect::CheckOutcome;
             match &ids_report {
-                Some(CheckOutcome::Complete(report)) => report.write_human(&mut out, &file_name)?,
+                Some(CheckOutcome::Complete(report)) => {
+                    report.write_human(&mut out, &file_name, full)?;
+                }
                 Some(CheckOutcome::Stopped(stopped)) => {
                     writeln!(out, "Verify IDs: {file_name}")?;
-                    writeln!(out, "{}", stopped.describe("ID check"))?;
+                    writeln!(out, "ID check stopped: {stopped}")?;
                 }
                 None => {}
             }
@@ -4081,19 +4095,12 @@ fn run_check(
                 if ids_report.is_some() || index_report.is_some() {
                     writeln!(out, "\n---\n")?;
                 }
-                writeln!(out, "{}", stopped.describe("Reference check"))?;
+                writeln!(out, "Reference check stopped: {stopped}")?;
             }
             if let Some(CheckOutcome::Complete(result)) = &refs_result {
                 if show_ids {
-                    for mref in &result.missing_refs {
-                        writeln!(
-                            out,
-                            "{}{} in {}{}",
-                            mref.missing_type,
-                            mref.missing_id,
-                            mref.referencing_type,
-                            mref.referencing_id,
-                        )?;
+                    for reference in &result.missing {
+                        writeln!(out, "{reference}")?;
                     }
                 }
                 if ids_report.is_some() || index_report.is_some() {
@@ -4102,64 +4109,57 @@ fn run_check(
                 writeln!(
                     out,
                     "Elements: {} nodes, {} ways, {} relations",
-                    result.node_count, result.way_count, result.relation_count
+                    result.nodes,
+                    result.ways,
+                    result.relations.map_or(0, |found| found.relations)
                 )?;
-                if result.missing_node_refs > 0 {
-                    if result.missing_node_ref_occurrences > result.missing_node_refs {
-                        writeln!(
-                            out,
-                            "Missing node refs in ways: {} ({} references)",
-                            result.missing_node_refs, result.missing_node_ref_occurrences,
-                        )?;
-                    } else {
-                        writeln!(
-                            out,
-                            "Missing node refs in ways: {}",
-                            result.missing_node_refs
-                        )?;
-                    }
+                // The occurrences are named where osmium check-refs counts them.
+                let missing = result.missing_nodes;
+                let mut total = missing.elements;
+                if missing.references > missing.elements {
+                    writeln!(
+                        out,
+                        "Missing node refs in ways: {} ({} references)",
+                        missing.elements, missing.references,
+                    )?;
+                } else if missing.elements > 0 {
+                    writeln!(out, "Missing node refs in ways: {}", missing.elements)?;
                 }
-                if check_relations {
-                    if result.missing_way_refs > 0 {
+                if let Some(found) = result.relations {
+                    total += found.missing_ways.elements
+                        + found.missing_nodes.elements
+                        + found.missing_relations.elements;
+                    if found.missing_ways.elements > 0 {
                         writeln!(
                             out,
                             "Missing way refs in relations: {}",
-                            result.missing_way_refs
+                            found.missing_ways.elements
                         )?;
                     }
-                    if result.missing_node_members > 0 {
+                    if found.missing_nodes.elements > 0 {
                         writeln!(
                             out,
                             "Missing node members in relations: {}",
-                            result.missing_node_members
+                            found.missing_nodes.elements
                         )?;
                     }
-                    if result.missing_relation_members > 0 {
-                        if result.missing_relation_member_occurrences
-                            > result.missing_relation_members
-                        {
-                            writeln!(
-                                out,
-                                "Missing relation members: {} ({} references)",
-                                result.missing_relation_members,
-                                result.missing_relation_member_occurrences,
-                            )?;
-                        } else {
-                            writeln!(
-                                out,
-                                "Missing relation members: {}",
-                                result.missing_relation_members
-                            )?;
-                        }
+                    let missing = found.missing_relations;
+                    if missing.references > missing.elements {
+                        writeln!(
+                            out,
+                            "Missing relation members: {} ({} references)",
+                            missing.elements, missing.references,
+                        )?;
+                    } else if missing.elements > 0 {
+                        writeln!(out, "Missing relation members: {}", missing.elements)?;
                     }
                 }
-                if result.is_valid() {
+                if result.passed() {
                     writeln!(out, "Referential integrity: OK")?;
                 } else {
                     writeln!(
                         out,
-                        "Referential integrity: FAILED ({} missing references)",
-                        result.total_missing()
+                        "Referential integrity: FAILED ({total} missing references)"
                     )?;
                 }
             }
@@ -4178,7 +4178,7 @@ fn run_check(
                         }
                     }
                     CheckOutcome::Stopped(stopped) => {
-                        writeln!(out, "{}", stopped.describe("Location check"))?;
+                        writeln!(out, "Location check stopped: {stopped}")?;
                     }
                 }
             }
@@ -4194,10 +4194,10 @@ fn run_check(
         ];
         let any_contradiction = reasons
             .iter()
-            .any(|r| matches!(r, Some(pbfhogg::check::StopReason::KindContradiction(_))));
+            .any(|r| matches!(r, Some(pbfhogg::inspect::StopReason::KindContradiction(_))));
         let any_partial = reasons
             .iter()
-            .any(|r| matches!(r, Some(pbfhogg::check::StopReason::PartiallyIndexed)));
+            .any(|r| matches!(r, Some(pbfhogg::inspect::StopReason::PartiallyIndexed)));
         if any_partial {
             host::cli_note(
                 "cli.check_stopped_on_partial_index",
@@ -4234,10 +4234,10 @@ fn run_check(
 
 /// Why a check stopped, if it ran and stopped.
 fn stop_reason<R>(
-    outcome: Option<&pbfhogg::check::CheckOutcome<R>>,
-) -> Option<pbfhogg::check::StopReason> {
+    outcome: Option<&pbfhogg::inspect::CheckOutcome<R>>,
+) -> Option<pbfhogg::inspect::StopReason> {
     match outcome {
-        Some(pbfhogg::check::CheckOutcome::Stopped(stopped)) => Some(stopped.reason),
+        Some(pbfhogg::inspect::CheckOutcome::Stopped(stopped)) => Some(stopped.reason),
         _ => None,
     }
 }

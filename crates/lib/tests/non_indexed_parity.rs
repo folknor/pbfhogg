@@ -1235,43 +1235,24 @@ fn check_refs_non_indexed_parity() {
     let in_non = dir.path().join("in_non.osm.pbf");
     write_both(&in_idx, &in_non);
 
-    let opts = pbfhogg::check::refs::CheckRefsOptions {
-        direct_io: false,
-        check_relations: true,
-        show_ids: None,
+    let opts = pbfhogg::inspect::CheckReferencesOptions {
+        relations: true,
+        max_violations: Some(0),
+        ..Default::default()
     };
-    let idx = pbfhogg::check::refs::check_refs(&in_idx, &opts, &crate::common::test_host())
+    let idx = pbfhogg::inspect::check_references(&in_idx, &opts, &crate::common::test_host())
         .expect("check_refs indexed")
-        .complete()
+        .into_report()
         .expect("complete");
-    let non = pbfhogg::check::refs::check_refs(&in_non, &opts, &crate::common::test_host())
+    let non = pbfhogg::inspect::check_references(&in_non, &opts, &crate::common::test_host())
         .expect("check_refs non-indexed")
-        .complete()
+        .into_report()
         .expect("complete");
 
-    assert_eq!(idx.node_count, non.node_count, "node_count parity");
-    assert_eq!(idx.way_count, non.way_count, "way_count parity");
-    assert_eq!(
-        idx.relation_count, non.relation_count,
-        "relation_count parity"
-    );
-    assert_eq!(
-        idx.missing_node_refs, non.missing_node_refs,
-        "missing_node_refs parity"
-    );
-    assert_eq!(
-        idx.missing_way_refs, non.missing_way_refs,
-        "missing_way_refs parity"
-    );
-    assert_eq!(
-        idx.missing_node_members, non.missing_node_members,
-        "missing_node_members parity"
-    );
-    assert_eq!(
-        idx.missing_relation_members, non.missing_relation_members,
-        "missing_relation_members parity"
-    );
-    assert_eq!(idx.is_valid(), non.is_valid(), "is_valid parity");
+    assert_eq!((idx.nodes, idx.ways), (non.nodes, non.ways), "elements");
+    assert_eq!(idx.missing_nodes, non.missing_nodes, "nodes of ways");
+    assert_eq!(idx.relations, non.relations, "relations");
+    assert_eq!(idx.passed(), non.passed(), "verdict");
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,19 +1333,17 @@ fn check_ids_non_indexed_parity() {
     let in_non = dir.path().join("in_non.osm.pbf");
     write_both(&in_idx, &in_non);
 
-    let opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
-        max_errors: 100,
-        direct_io: false,
-        full: true,
-        type_filter: None,
+    let opts = pbfhogg::inspect::CheckIdsOptions {
+        find_duplicates: true,
+        ..Default::default()
     };
-    let idx = pbfhogg::check::verify_ids::verify_ids(&in_idx, &opts, &crate::common::test_host())
+    let idx = pbfhogg::inspect::check_ids(&in_idx, &opts, &crate::common::test_host())
         .expect("verify_ids indexed")
-        .complete()
+        .into_report()
         .expect("complete");
-    let non = pbfhogg::check::verify_ids::verify_ids(&in_non, &opts, &crate::common::test_host())
+    let non = pbfhogg::inspect::check_ids(&in_non, &opts, &crate::common::test_host())
         .expect("verify_ids non-indexed")
-        .complete()
+        .into_report()
         .expect("complete");
 
     // `indexed` field deliberately WILL differ - that's its whole point.
@@ -1375,19 +1354,9 @@ fn check_ids_non_indexed_parity() {
         "non-indexed fixture must self-report as non-indexed"
     );
 
-    assert_eq!(idx.header_sorted, non.header_sorted, "header_sorted parity");
-    assert_eq!(idx.full, non.full, "full parity");
-    assert_eq!(idx.node_count, non.node_count, "node_count parity");
-    assert_eq!(idx.way_count, non.way_count, "way_count parity");
-    assert_eq!(
-        idx.relation_count, non.relation_count,
-        "relation_count parity"
-    );
-    assert_eq!(
-        idx.total_violations, non.total_violations,
-        "total_violations parity"
-    );
-    assert_eq!(idx.passed, non.passed, "passed parity");
+    let mut non = non;
+    non.indexed = true;
+    assert_eq!(idx, non, "all but the indexdata");
 }
 
 // ---------------------------------------------------------------------------

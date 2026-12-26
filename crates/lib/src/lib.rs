@@ -326,9 +326,6 @@ pub use read::reader::{ElementReader, PipelinedBlocks};
 
 // Module re-exports: short internal paths (`crate::blob`, `crate::block_builder`, etc.)
 // Required by imports and doc links in commands/, read/, and write/ modules.
-#[cfg(feature = "inspect")]
-#[doc(hidden)]
-pub use commands::check;
 #[cfg(any(feature = "subset", feature = "transform"))]
 pub use commands::clean::CleanAttrs;
 #[cfg(feature = "geojson")]

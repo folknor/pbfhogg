@@ -42,7 +42,7 @@
 //!
 //! - [`Output`](crate::ErrorKind::Output): the output could not be put in its
 //!   place. An error after it replaced a file can leave the new one there:
-//!   see [`publication`](crate::publication).
+//!   see [`Output`](crate::Output#the-contract).
 //! - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output was
 //!   bound to another invocation than the host's.
 //!
@@ -127,6 +127,7 @@ pub use crate::commands::apply_changes::{
     ApplyChangesOptions, ApplyChangesStats, LocationStats, LocationsOnWays, apply_changes,
 };
 pub use crate::commands::diff::derive::{DeriveChangesOptions, DeriveChangesStats, derive_changes};
+// Whether the name of an OSC output is one the operations take.
 pub use crate::commands::diff::{CompareOptions, DiffOptions, DiffStats, diff, diff_stats};
 pub use crate::commands::merge_changes::{
     MergeChangesOptions, MergeChangesStats, SimplifyChangesOptions, merge_changes, simplify_changes,
@@ -134,3 +135,5 @@ pub use crate::commands::merge_changes::{
 pub use crate::commands::tags_filter::osc::{
     FilterChangesOptions, FilterChangesStats, filter_changes,
 };
+#[doc(hidden)]
+pub use crate::osc::write::output_is_gzip;

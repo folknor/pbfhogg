@@ -7,14 +7,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
 use pbfhogg::geo::Bbox;
 use pbfhogg::geojson::{
     ExportFormat, ExportKinds, ExportOptions, LocateAndExportWaysOptions, LocateAndExportWaysStats,
     export, locate_and_export_ways,
 };
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{ErrorKind, HeaderBlock};
+use pbfhogg::write::PbfWriter;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder};
+use pbfhogg::{Compression, ErrorKind, HeaderBlock};
 
 use crate::common::{
     TestNode, TestWay, scratch_in, test_host, test_scratch, write_multi_block_test_pbf,

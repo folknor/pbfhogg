@@ -6,9 +6,8 @@
 //! accepted, with automatic parallelism, no locations on ways and the
 //! header's replication fields left to the command's policy.
 
-use pbfhogg::OutputBackend;
 use pbfhogg::host::Host;
-use pbfhogg::writer::Compression;
+use pbfhogg::{Compression, OutputBackend};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -42,7 +41,11 @@ pub(crate) fn merge(
     };
     let output = pbfhogg::Output::with_staging(
         target.output,
-        pbfhogg::Overwrite::from_flag(target.overwrite),
+        if target.overwrite {
+            pbfhogg::Overwrite::Replace
+        } else {
+            pbfhogg::Overwrite::Refuse
+        },
         pbfhogg::Staging::dir(target.staging_dir),
         &host.diagnostics,
     )?;

@@ -277,51 +277,53 @@ pub fn read_ids_from_pbf<'a>(
     }
 
     let host = &host.enter()?;
-    let pin = input.into().pin(host)?;
-    let mut set = ElementIds::new();
+    host.invocation.decided(|| {
+        let pin = input.into().pin(host)?;
+        let mut set = ElementIds::new();
 
-    // Every element's ID, read through the shared ID projection on the
-    // scoped block validator. The three sets are independent unions, so
-    // the order between kinds does not matter.
-    let mut all_kinds = crate::element_kind::ElementKindSet::default();
-    for kind in [ElementKind::Node, ElementKind::Way, ElementKind::Relation] {
-        all_kinds.add(kind);
-    }
-    crate::scan::classify::stream_project_phase_unordered(
-        InputSource::Pinned(&pin),
-        crate::scan::classify::StreamFilter::ALL,
-        crate::read::project_ids::IdScratch::default,
-        |buffer, scratch| {
-            scratch.lend(|scratch| {
-                let (crate::read::project_ids::KindIds { .. }, accepted) = buffer
-                    .project_ids_and_refs(|_, _| {
-                        crate::read::project_ids::KindIds::new(all_kinds, &mut *scratch)
+        // Every element's ID, read through the shared ID projection on the
+        // scoped block validator. The three sets are independent unions, so
+        // the order between kinds does not matter.
+        let mut all_kinds = crate::element_kind::ElementKindSet::default();
+        for kind in [ElementKind::Node, ElementKind::Way, ElementKind::Relation] {
+            all_kinds.add(kind);
+        }
+        crate::scan::classify::stream_project_phase_unordered(
+            InputSource::Pinned(&pin),
+            crate::scan::classify::StreamFilter::ALL,
+            crate::read::project_ids::IdScratch::default,
+            |buffer, scratch| {
+                scratch.lend(|scratch| {
+                    let (crate::read::project_ids::KindIds { .. }, accepted) = buffer
+                        .project_ids_and_refs(|_, _| {
+                            crate::read::project_ids::KindIds::new(all_kinds, &mut *scratch)
+                        })?;
+                    let mut batch = IdBatch {
+                        node_ids: Vec::new(),
+                        way_ids: Vec::new(),
+                        relation_ids: Vec::new(),
+                    };
+                    scratch.each(&accepted, |kind, id| {
+                        match kind {
+                            ElementKind::Node => batch.node_ids.push(id),
+                            ElementKind::Way => batch.way_ids.push(id),
+                            ElementKind::Relation => batch.relation_ids.push(id),
+                        }
+                        Ok(())
                     })?;
-                let mut batch = IdBatch {
-                    node_ids: Vec::new(),
-                    way_ids: Vec::new(),
-                    relation_ids: Vec::new(),
-                };
-                scratch.each(&accepted, |kind, id| {
-                    match kind {
-                        ElementKind::Node => batch.node_ids.push(id),
-                        ElementKind::Way => batch.way_ids.push(id),
-                        ElementKind::Relation => batch.relation_ids.push(id),
-                    }
-                    Ok(())
-                })?;
-                Ok(batch)
-            })
-        },
-        |batch| {
-            super::insert_all(&mut set.node_ids, batch.node_ids);
-            super::insert_all(&mut set.way_ids, batch.way_ids);
-            super::insert_all(&mut set.relation_ids, batch.relation_ids);
-        },
-        host,
-    )?;
+                    Ok(batch)
+                })
+            },
+            |batch| {
+                super::insert_all(&mut set.node_ids, batch.node_ids);
+                super::insert_all(&mut set.way_ids, batch.way_ids);
+                super::insert_all(&mut set.relation_ids, batch.relation_ids);
+            },
+            host,
+        )?;
 
-    Ok(set)
+        Ok(set)
+    })
 }
 
 #[cfg(test)]
@@ -335,6 +337,15 @@ mod tests {
 
     fn specs(texts: &[&str]) -> Vec<String> {
         texts.iter().map(ToString::to_string).collect()
+    }
+
+    /// The cancellation is noticed before the input is opened.
+    #[test]
+    fn a_tripped_token_comes_before_the_input() {
+        let host = crate::host::Host::for_tests();
+        host.invocation.cancel();
+        let error = ElementIds::from_pbf(Path::new("no-such-file.osm.pbf"), &host).unwrap_err();
+        assert!(error.is_cancelled(), "{error:?}");
     }
 
     #[test]

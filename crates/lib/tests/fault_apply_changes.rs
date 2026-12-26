@@ -22,9 +22,9 @@
 #[test]
 fn compact_rewrite_refuses_an_out_of_range_surviving_role() {
     use crate::common;
-    use pbfhogg::block_builder::{DEFAULT_ELEMENT_CAP, HeaderBuilder};
+    use pbfhogg::Compression;
     use pbfhogg::changes::ApplyChangesOptions;
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::write::{DEFAULT_ELEMENT_CAP, HeaderBuilder, PbfWriter};
     use protohoggr::{encode_bytes_field, encode_bytes_field_always, encode_int64_field_always};
 
     let dir = common::test_scratch();
@@ -92,9 +92,9 @@ fn compact_rewrite_refuses_an_out_of_range_surviving_role() {
 #[test]
 fn dense_rewrite_checks_surviving_users_after_a_delete() {
     use crate::common;
-    use pbfhogg::block_builder::HeaderBuilder;
+    use pbfhogg::Compression;
     use pbfhogg::changes::ApplyChangesOptions;
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::write::{HeaderBuilder, PbfWriter};
     use protohoggr::{encode_bytes_field, encode_bytes_field_always};
 
     let dir = common::test_scratch();
@@ -168,9 +168,9 @@ mod apply_changes {
     use std::path::Path;
 
     use flate2::write::GzEncoder;
-    use pbfhogg::block_builder::{self, BlockBuilder};
+    use pbfhogg::Compression;
     use pbfhogg::changes::ApplyChangesOptions;
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::write::{BlockBuilder, PbfWriter};
 
     use crate::common::{self, TestNode, generate_nodes, write_multi_block_test_pbf};
 
@@ -186,7 +186,7 @@ mod apply_changes {
     fn write_multi_block_locations_pbf(path: &Path, nodes: &[TestNode], block_size: usize) {
         let file = File::create(path).expect("create base");
         let mut writer = PbfWriter::new(file, Compression::default());
-        let header = block_builder::HeaderBuilder::new()
+        let header = pbfhogg::write::HeaderBuilder::new()
             .sorted()
             .optional_feature("LocationsOnWays")
             .build()
@@ -323,7 +323,7 @@ mod apply_changes {
     ) {
         let file = File::create(path).expect("create base");
         let mut writer = PbfWriter::new(file, Compression::default());
-        let header = block_builder::HeaderBuilder::new()
+        let header = pbfhogg::write::HeaderBuilder::new()
             .sorted()
             .optional_feature("LocationsOnWays")
             .build()
@@ -348,7 +348,7 @@ mod apply_changes {
             flush(&mut bb, &mut writer);
         }
         for &(id, way) in relations {
-            let members = [block_builder::MemberData {
+            let members = [pbfhogg::write::MemberData {
                 id: pbfhogg::MemberId::Way(way),
                 role: "outer",
             }];
@@ -1089,7 +1089,7 @@ mod apply_changes {
                 File::create(&base).expect("create base"),
                 Compression::default(),
             );
-            let header = block_builder::HeaderBuilder::new()
+            let header = pbfhogg::write::HeaderBuilder::new()
                 .sorted()
                 .optional_feature("LocationsOnWays")
                 .build()
@@ -1634,7 +1634,7 @@ mod apply_changes {
     fn write_blobs(path: &Path, blobs: &[Blob]) {
         let file = File::create(path).expect("create base");
         let mut writer = PbfWriter::new(file, Compression::default());
-        let header = block_builder::HeaderBuilder::new()
+        let header = pbfhogg::write::HeaderBuilder::new()
             .sorted()
             .optional_feature("LocationsOnWays")
             .build()
@@ -1654,7 +1654,7 @@ mod apply_changes {
                     bb.add_way_with_locations(*id, [("highway", "road")], refs, &locations, None);
                 }
                 Blob::Relation(id, way) => {
-                    let members = [block_builder::MemberData {
+                    let members = [pbfhogg::write::MemberData {
                         id: pbfhogg::MemberId::Way(*way),
                         role: "outer",
                     }];
@@ -2081,12 +2081,12 @@ mod apply_changes {
         for &direct in pinned_cell::modes() {
             write_base();
             let opts = ApplyChangesOptions {
-                backend: Some(pbfhogg::write::OutputBackend::Parallel),
+                backend: Some(pbfhogg::OutputBackend::Parallel),
                 direct_reads: direct,
                 parallelism: pbfhogg::Parallelism::from_jobs(2),
                 ..ApplyChangesOptions::default()
             };
-            let run = |base: pbfhogg::read::input::InputSource<'_>, host: &pbfhogg::host::Host| {
+            let run = |base: pbfhogg::InputSource<'_>, host: &pbfhogg::host::Host| {
                 pbfhogg::changes::apply_changes(base, &osc, common::out(&output), &opts, host)
             };
             let cell = Cell::new(
@@ -2139,8 +2139,8 @@ mod apply_changes {
     #[cfg(feature = "linux-direct-io")]
     #[test]
     fn direct_reads_reach_every_base_open() {
+        use pbfhogg::OutputBackend;
         use pbfhogg::test_hooks::Transport;
-        use pbfhogg::write::OutputBackend;
 
         let dir = crate::common::test_scratch();
         let base = dir.path().join("base.osm.pbf");

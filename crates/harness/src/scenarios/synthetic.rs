@@ -12,7 +12,7 @@ use crate::runner::{CallRecord, Done, Observation};
 use crate::synthetic::{Reader, Writer};
 use crate::workload::{CallPlan, Command, HostPlan, InputRole, Returned, Workload};
 use pbfhogg::host::PageCachePolicy;
-use pbfhogg::writer::{Compression, ZlibLevel, ZstdLevel};
+use pbfhogg::{Compression, ZlibLevel, ZstdLevel};
 
 /// The decode arms: id, label, reader.
 const DECODE: &[(&str, &str, Reader)] = &[

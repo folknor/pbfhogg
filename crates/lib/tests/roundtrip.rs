@@ -5,10 +5,8 @@
     clippy::too_many_lines
 )]
 
-use pbfhogg::MemberId;
-use pbfhogg::block_builder::{self, BlockBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element};
+use pbfhogg::write::{BlockBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, MemberId};
 use std::io::Cursor;
 
 /// Write a PBF with known nodes (all with metadata), read back, verify every field.
@@ -20,7 +18,7 @@ fn roundtrip_dense_nodes_with_metadata() {
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
 
-        let header_bytes = block_builder::HeaderBuilder::new()
+        let header_bytes = pbfhogg::write::HeaderBuilder::new()
             .bbox(9.0, 54.0, 13.0, 58.0)
             .replication_timestamp(1_700_000_000)
             .replication_sequence_number(42)
@@ -184,7 +182,7 @@ fn roundtrip_dense_nodes_no_metadata() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         let mut bb = BlockBuilder::new();
@@ -241,7 +239,7 @@ fn roundtrip_ways() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         let mut bb = BlockBuilder::new();
@@ -318,7 +316,7 @@ fn roundtrip_relations() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::None);
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         let mut bb = BlockBuilder::new();
@@ -425,7 +423,7 @@ fn roundtrip_multi_block() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         // Block 1: nodes
@@ -481,7 +479,7 @@ fn roundtrip_way_with_locations() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
-        let header = block_builder::HeaderBuilder::new()
+        let header = pbfhogg::write::HeaderBuilder::new()
             .optional_feature("LocationsOnWays")
             .build()
             .unwrap();
@@ -556,7 +554,7 @@ fn roundtrip_uncompressed() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::None);
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         let mut bb = BlockBuilder::new();
@@ -591,13 +589,11 @@ fn roundtrip_uncompressed() {
 #[cfg(feature = "linux-direct-io")]
 #[test]
 fn roundtrip_direct_io() {
-    use pbfhogg::write::direct_writer::DirectWriter;
-
     let dir = crate::common::test_scratch();
     let path = dir.path().join("direct_io.osm.pbf");
 
     // Write with O_DIRECT (pipelined)
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .bbox(9.0, 54.0, 13.0, 58.0)
         .build()
         .unwrap();
@@ -649,8 +645,8 @@ fn roundtrip_direct_io() {
     assert_eq!(std::fs::read(&path).unwrap(), expected);
 
     let sync_path = dir.path().join("sync_direct_io.osm.pbf");
-    let direct = DirectWriter::create(&sync_path).unwrap();
-    let mut sync = PbfWriter::new(direct, Compression::default());
+    let mut sync = PbfWriter::to_path_direct_sync(&sync_path, Compression::default()).unwrap();
+    crate::common::assert_direct_opened(sync.invocation(), "write", "to_path_direct_sync");
     sync.write_header(&header).unwrap();
     for block in [nodes.as_slice(), ways] {
         sync.write_primitive_block(block).unwrap();
@@ -658,6 +654,27 @@ fn roundtrip_direct_io() {
     sync.flush().unwrap();
     assert_eq!(std::fs::read(&sync_path).unwrap(), expected);
     sync.flush().unwrap();
+    assert_eq!(std::fs::read(&sync_path).unwrap(), expected);
+    // The file has been cut to size, so it takes nothing more, and the error
+    // names it.
+    let refused = sync.write_primitive_block(&nodes).unwrap_err();
+    assert!(
+        refused.report().contains("write after flush"),
+        "{refused:?}"
+    );
+    assert!(refused.report().contains("sync_direct_io"), "{refused:?}");
+    let invocation = sync.invocation().clone();
+    assert!(matches!(
+        invocation.seal(),
+        pbfhogg::host::SealOutcome::Outstanding(census) if census.writer == 1
+    ));
+    // The file alone belongs to no invocation.
+    let file = sync.into_inner().unwrap();
+    assert!(matches!(
+        invocation.seal(),
+        pbfhogg::host::SealOutcome::Sealed(_)
+    ));
+    drop(file);
     assert_eq!(std::fs::read(&sync_path).unwrap(), expected);
 
     // Read back with standard reader
@@ -715,7 +732,7 @@ fn roundtrip_pipelined_direct_io() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("pipelined_direct_io.osm.pbf");
 
-    let header = block_builder::HeaderBuilder::new().build().unwrap();
+    let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
 
     let write_result = PbfWriter::to_path_direct(
         &path,
@@ -811,7 +828,7 @@ fn uncompressed_slab_blocks() -> Vec<Vec<u8>> {
 #[test]
 fn uncompressed_segments_match_sync_frames_on_every_backend() {
     let dir = crate::common::test_scratch();
-    let header = block_builder::HeaderBuilder::new().build().unwrap();
+    let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
     let blocks = uncompressed_slab_blocks();
 
     let mut expected = Vec::new();
@@ -902,7 +919,7 @@ fn roundtrip_uring_tiny_output() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("uring_tiny.osm.pbf");
 
-    let header = block_builder::HeaderBuilder::new().build().unwrap();
+    let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
     let mut writer = match PbfWriter::to_path_uring(
         &path,
         Compression::default(),
@@ -1012,7 +1029,7 @@ fn is_not_a_file(err: &pbfhogg::Error) -> bool {
 #[test]
 fn direct_writer_refuses_non_regular_targets() {
     let dir = crate::common::test_scratch();
-    let header = block_builder::HeaderBuilder::new().build().unwrap();
+    let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
     for target in non_regular_targets(dir.path()) {
         let result = PbfWriter::to_path_direct(
             &target,
@@ -1042,7 +1059,7 @@ fn direct_writer_refuses_non_regular_targets() {
 #[test]
 fn uring_writer_refuses_non_regular_targets() {
     let dir = crate::common::test_scratch();
-    let header = block_builder::HeaderBuilder::new().build().unwrap();
+    let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
     for target in non_regular_targets(dir.path()) {
         let result = PbfWriter::to_path_uring(
             &target,
@@ -1076,7 +1093,7 @@ fn roundtrip_zstd() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::zstd(3).expect("valid zstd level"));
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         let mut bb = BlockBuilder::new();
@@ -1156,7 +1173,7 @@ fn roundtrip_mixed_metadata() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         let mut bb = BlockBuilder::new();
@@ -1259,7 +1276,7 @@ fn roundtrip_backfill_metadata() {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         let mut bb = BlockBuilder::new();

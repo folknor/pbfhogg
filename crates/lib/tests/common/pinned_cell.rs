@@ -41,8 +41,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use pbfhogg::PinnedInput;
 use pbfhogg::host::Host;
-use pbfhogg::read::input::PinnedInput;
 use pbfhogg::test_hooks::{InputReplacement, Transport};
 
 use crate::reopen_cell::Scenario;
@@ -566,12 +566,12 @@ mod tests {
     use std::path::Path;
 
     fn toy<'a>(
-        source: impl Into<pbfhogg::read::input::InputSource<'a>> + Copy,
+        source: impl Into<pbfhogg::InputSource<'a>> + Copy,
         n: u64,
     ) -> pbfhogg::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         for _ in 0..n {
-            let file = pbfhogg::read::input::InputFile::open(source)?;
+            let file = pbfhogg::InputFile::open(source)?;
             // A test file of a few bytes: its size fits usize on any target.
             #[allow(clippy::cast_possible_truncation)]
             let size = file.size()? as usize;
@@ -602,7 +602,7 @@ mod tests {
         check(
             &cell,
             |host| {
-                let pin = pbfhogg::read::input::PinnedInput::pin(&input, host)?;
+                let pin = pbfhogg::PinnedInput::pin(&input, host)?;
                 toy(&pin, reference_opens)
             },
             |bytes| bytes,
@@ -661,10 +661,8 @@ mod tests {
     fn a_run_that_ignores_the_steps_pin_fails() {
         fails("the replacement must fire", |dir| {
             toy_cell(dir, 2, 2, |(), step| {
-                let fresh = pbfhogg::read::input::PinnedInput::pin(
-                    step.pin.path(),
-                    &crate::common::test_host(),
-                )?;
+                let fresh =
+                    pbfhogg::PinnedInput::pin(step.pin.path(), &crate::common::test_host())?;
                 toy(&fresh, 2)
             });
         });
@@ -679,7 +677,7 @@ mod tests {
     fn a_run_that_pins_the_path_afresh_fails() {
         fails("replaced before the call", |dir| {
             toy_cell(dir, 1, 1, |(), step| {
-                let fresh = pbfhogg::read::input::PinnedInput::pin(step.pin.path(), step.host)?;
+                let fresh = pbfhogg::PinnedInput::pin(step.pin.path(), step.host)?;
                 toy(&fresh, 1)
             });
         });

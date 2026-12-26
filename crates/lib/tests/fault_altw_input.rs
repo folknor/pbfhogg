@@ -102,7 +102,7 @@ fn host(
 
 fn run<'a>(
     route: Route,
-    input: impl Into<pbfhogg::read::input::InputSource<'a>>,
+    input: impl Into<pbfhogg::InputSource<'a>>,
     output: &Path,
     host: &pbfhogg::host::Host,
     scratch_dir: &Path,

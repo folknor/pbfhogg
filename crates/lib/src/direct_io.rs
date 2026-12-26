@@ -24,7 +24,7 @@
 //! cannot follow a file whose eligibility changes as it grows, and querying
 //! per transfer would put a syscall on the measured write path. Host-bound
 //! opens latch explicit zero reports in the invocation; the caller reports
-//! them once through `Host::report_io_degradations` after workers join. An
+//! them once through `Host::report_degradations` after workers join. An
 //! unavailable query is not an explicit zero report.
 //!
 //! A reported requirement this design cannot keep - not a power of two, or
@@ -58,7 +58,7 @@ crate::counters::counter_set! {
     /// (a filesystem may fall back to buffered I/O, see the module docs).
     /// One add per open, never per transfer; the extent counters add once
     /// per leased direct source, when its walk ends. Emitted at the end of
-    /// the invocation by `crate::read::emit_read_counters`.
+    /// the invocation by `Invocation::emit_counters`.
     pub(crate) struct DirectIoMetrics {
         pub(crate) read_opens => "direct_io_read_opens",
         pub(crate) write_opens => "direct_io_write_opens",
@@ -80,7 +80,7 @@ crate::counters::counter_set! {
 }
 
 /// Emit an invocation's direct-open totals. Only
-/// `crate::read::emit_read_counters` calls this.
+/// `Invocation::emit_counters` calls this.
 pub(crate) fn emit_direct_io_counters(
     metrics: &DirectIoMetrics,
     invocation: &crate::host::Recorder,
@@ -514,14 +514,14 @@ mod tests {
             assert_eq!(super::imp::observed(None, Some(&call)), None);
             super::imp::observed(reported(512, 512), Some(&call));
         }
-        host.report_io_degradations();
+        host.report_degradations();
         assert!(sink.0.lock().unwrap().is_empty());
         for report in [reported(0, 0), reported(0, 512), reported(512, 0)] {
             let call = host.invocation.call().unwrap();
             assert_eq!(super::imp::observed(report, Some(&call)), report);
         }
-        host.clone().report_io_degradations();
-        host.report_io_degradations();
+        host.clone().report_degradations();
+        host.report_degradations();
         assert_eq!(
             *sink.0.lock().unwrap(),
             vec![(EventKind::Note, "direct_io.zero_alignment")]
@@ -532,7 +532,7 @@ mod tests {
             let call = host.invocation.call().unwrap();
             super::imp::observed(reported(0, 0), Some(&call));
         }
-        host.report_io_degradations();
+        host.report_degradations();
         assert_eq!(sink.0.lock().unwrap().len(), 2);
     }
 

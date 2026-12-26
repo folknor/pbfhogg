@@ -2,6 +2,7 @@
 //! carries its own in-memory fixtures.
 
 pub mod any_error;
+pub mod cancel_sweeps;
 pub mod command_modules;
 pub mod counters;
 pub mod detached_threads;
@@ -15,6 +16,7 @@ pub mod io_sizes;
 pub mod library_text;
 pub mod lifecycle;
 pub mod loop_waits;
+pub mod public_surface;
 pub mod statics;
 pub mod test_imports;
 pub mod test_modules;

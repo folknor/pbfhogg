@@ -7,9 +7,9 @@
 mod geocode_pass3 {
     use std::sync::atomic::Ordering;
 
-    use pbfhogg::block_builder::{self, BlockBuilder};
+    use pbfhogg::Compression;
     use pbfhogg::geocode_index::builder::{BuildConfig, build_geocode_index, index_output};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::write::{BlockBuilder, PbfWriter};
 
     use crate::common::snapshot_dir;
 
@@ -94,7 +94,7 @@ mod geocode_pass3 {
     /// them as streets and Pass 3 Stage A processes them.
     fn build_multi_street_input(path: &std::path::Path) {
         let file = std::fs::File::create(path).expect("create");
-        let header = block_builder::HeaderBuilder::new()
+        let header = pbfhogg::write::HeaderBuilder::new()
             .bbox(12.0, 55.0, 13.0, 56.0)
             .sorted()
             .build()

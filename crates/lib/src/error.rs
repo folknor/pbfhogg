@@ -857,7 +857,7 @@ pub enum ErrorKind {
     /// start (the path was renamed over or replaced). The run stops rather
     /// than read some of its passes from each file. The error's location
     /// names the input. Where the pinned file is reopened directly (Linux
-    /// with `/proc`, see `pbfhogg::read::input::PinnedInput`) a replacement
+    /// with `/proc`, see `pbfhogg::PinnedInput`) a replacement
     /// does not affect the run, and this is raised only if a reopen yields
     /// some other file regardless.
     InputReplaced,
@@ -920,7 +920,7 @@ pub enum ErrorKind {
         source: Option<Arc<dyn StdError + Send + Sync>>,
     },
     /// An output could not be prepared or published; see
-    /// [`crate::output`].
+    /// [`Output`](crate::Output#the-contract).
     Output(OutputError),
     /// The invocation's [`Invocation`](crate::host::Invocation) token was tripped and
     /// the run stopped at a checkpoint. Not a failure of the run: it stopped

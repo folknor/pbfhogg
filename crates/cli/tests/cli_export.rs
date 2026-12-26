@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::invoker::CliInvoker;
 use crate::invoker::EXIT_FAILED;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, Metadata, PbfWriter};
 
 fn write_block<W: std::io::Write>(writer: &mut PbfWriter<W>, builder: &mut BlockBuilder) {
     if let Some(bytes) = builder.take().unwrap() {

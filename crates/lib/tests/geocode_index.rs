@@ -17,7 +17,7 @@ use pbfhogg::MemberId;
 /// `overwrite` is set: the output is checked and staged first, exactly as
 /// the CLI does, then handed to the builder, which publishes it.
 pub(crate) fn build_index<'a>(
-    input: impl Into<pbfhogg::read::input::InputSource<'a>>,
+    input: impl Into<pbfhogg::InputSource<'a>>,
     config: &pbfhogg::geocode_index::builder::BuildConfig,
     output_dir: &Path,
     overwrite: bool,
@@ -25,7 +25,11 @@ pub(crate) fn build_index<'a>(
 ) -> pbfhogg::Result<pbfhogg::geocode_index::builder::BuildStats> {
     let output = pbfhogg::geocode_index::builder::index_output(
         output_dir,
-        pbfhogg::Overwrite::from_flag(overwrite),
+        if overwrite {
+            pbfhogg::Overwrite::Replace
+        } else {
+            pbfhogg::Overwrite::Refuse
+        },
         &host.diagnostics,
     )?;
     pbfhogg::geocode_index::builder::build_geocode_index(
@@ -1434,15 +1438,15 @@ type LocatedTestWay<'a> = (i64, &'a [(&'a str, &'a str)], &'a [i64], &'a [(i32, 
 /// One node of [`write_located_input`]: ID, latitude, longitude, tags.
 type LocatedTestNode<'a> = (i64, i32, i32, &'a [(&'a str, &'a str)]);
 
-type LocatedWriter = pbfhogg::writer::PbfWriter<std::io::BufWriter<std::fs::File>>;
+type LocatedWriter = pbfhogg::write::PbfWriter<std::io::BufWriter<std::fs::File>>;
 
 /// A writer of a sorted input, its header written, declaring
 /// `LocationsOnWays` when `declare` is set.
 fn located_writer(path: &Path, declare: bool) -> LocatedWriter {
-    use pbfhogg::block_builder::HeaderBuilder;
-    let mut writer = pbfhogg::writer::PbfWriter::new(
+    use pbfhogg::write::HeaderBuilder;
+    let mut writer = pbfhogg::write::PbfWriter::new(
         std::io::BufWriter::new(std::fs::File::create(path).expect("create input")),
-        pbfhogg::writer::Compression::None,
+        pbfhogg::Compression::None,
     );
     let mut header = HeaderBuilder::new().sorted();
     if declare {
@@ -1456,7 +1460,7 @@ fn located_writer(path: &Path, declare: bool) -> LocatedWriter {
 
 /// Write the ways (ID, tags, refs, inline coordinates) as one indexed block.
 fn write_way_block(writer: &mut LocatedWriter, ways: &[LocatedTestWay<'_>]) {
-    let mut block = pbfhogg::block_builder::BlockBuilder::new();
+    let mut block = pbfhogg::write::BlockBuilder::new();
     for &(id, tags, refs, locations) in ways {
         if locations.is_empty() {
             block.add_way(id, tags.iter().copied(), refs, None);
@@ -1476,7 +1480,7 @@ fn write_boundary_block(
     ways: &[i64],
     indexed: bool,
 ) {
-    use pbfhogg::block_builder::{BlockBuilder, MemberData};
+    use pbfhogg::write::{BlockBuilder, MemberData};
     let members: Vec<MemberData> = ways
         .iter()
         .map(|&way| MemberData {
@@ -1517,7 +1521,7 @@ fn write_located_input(
     ways: &[LocatedTestWay<'_>],
     boundaries: &[(i64, &str, &[i64])],
 ) {
-    use pbfhogg::block_builder::{BlockBuilder, MemberData};
+    use pbfhogg::write::{BlockBuilder, MemberData};
 
     let mut writer = located_writer(path, true);
     let mut block = BlockBuilder::new();
@@ -1860,7 +1864,7 @@ fn inline_arrays_are_read_only_under_the_header_declaration() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("undeclared.osm.pbf");
     let mut writer = located_writer(&path, false);
-    let mut nodes = pbfhogg::block_builder::BlockBuilder::new();
+    let mut nodes = pbfhogg::write::BlockBuilder::new();
     for (id, &(lat, lon)) in (1..).zip(&STREET_COORDS) {
         nodes.add_node(id, lat, lon, [], None);
     }
@@ -1959,7 +1963,7 @@ fn an_inline_value_near_zero_does_not_witness_an_exact_zero() {
             false,
         ))
         .expect("write framed ways");
-    let mut street = pbfhogg::block_builder::BlockBuilder::new();
+    let mut street = pbfhogg::write::BlockBuilder::new();
     street.add_way_with_locations(
         10,
         MAIN_STREET.iter().copied(),
@@ -4578,9 +4582,9 @@ fn reader_refuses_symlinked_index_files() {
 
 #[test]
 fn repeated_multiblob_geocode_builds_have_identical_files() {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
+    use pbfhogg::Compression;
     use pbfhogg::geocode_index::builder;
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("input.osm.pbf");

@@ -17,8 +17,8 @@ const RAW_LIMIT: usize = 32 << 20;
 /// A sorted zlib file of one data blob: node 1 tagged `v=a...`, its payload
 /// exactly [`RAW_LIMIT`] bytes.
 fn write_input_at_the_limit(path: &Path) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
     let encode = |len: usize| {
         let mut bb = BlockBuilder::new();
         let v = "a".repeat(len);
@@ -54,7 +54,7 @@ fn tags_filter_refuses_an_uncuttable_block_at_its_input_blob() {
     write_input_at_the_limit(&input);
     let options = FilterByTagsOptions {
         references: References::Omit,
-        compression: pbfhogg::writer::Compression::None,
+        compression: pbfhogg::Compression::None,
         ..FilterByTagsOptions::default()
     };
     let host = crate::common::test_host();

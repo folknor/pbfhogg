@@ -407,7 +407,7 @@ pub struct MeasureNodeCoordinatesOptions {
     /// How many threads decode and measure. `Auto` derives it from
     /// [`Host::resources`](crate::host::Host::resources). The statistics do not
     /// depend on it.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
     /// Decode every blob, instead of trusting what its indexdata says it
     /// holds.
     ///
@@ -428,7 +428,7 @@ pub struct MeasureNodeCoordinatesOptions {
 impl Default for MeasureNodeCoordinatesOptions {
     fn default() -> Self {
         Self {
-            parallelism: crate::host::Parallelism::Auto,
+            parallelism: crate::Parallelism::Auto,
             distrust_blob_indexes: false,
             allow_unindexed: false,
             direct_reads: false,
@@ -454,7 +454,7 @@ impl Default for MeasureNodeCoordinatesOptions {
 /// # Input
 ///
 /// The input must be a regular file, in any order. The input is pinned for the
-/// run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// run: see [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// Every node counts, also each version in a file with history, and deleted ones.
 /// Their coordinates are taken as they are decoded, and need not be a place in

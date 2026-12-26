@@ -282,7 +282,7 @@ fn an_outstanding_buffer_released_then_sealed() {
 
 /// A caller's `Write` wrapping an issued writer.
 struct Adapter {
-    _inner: pbfhogg::writer::PbfWriter<Vec<u8>>,
+    _inner: pbfhogg::write::PbfWriter<Vec<u8>>,
 }
 
 impl Write for Adapter {
@@ -300,10 +300,10 @@ impl Write for Adapter {
 #[test]
 fn a_writer_nested_in_a_callers_writer_is_counted_once_each() {
     let invocation = Invocation::new();
-    let compression = pbfhogg::writer::Compression::None;
+    let compression = pbfhogg::Compression::None;
     let inner =
-        pbfhogg::writer::PbfWriter::new_in(Vec::new(), compression, invocation.clone()).unwrap();
-    let outer = pbfhogg::writer::PbfWriter::new_in(
+        pbfhogg::write::PbfWriter::new_in(Vec::new(), compression, invocation.clone()).unwrap();
+    let outer = pbfhogg::write::PbfWriter::new_in(
         Adapter { _inner: inner },
         compression,
         invocation.clone(),

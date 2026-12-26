@@ -178,7 +178,7 @@ there is no per-command relaxation. The contract sites are:
   full-scan commands (`Frames::next_raw` over a `FileReader`), the
   leasing walk of direct `check --index` (`Frames::next_leased` over
   `read::direct_extents::DirectExtents`, judged through the same
-  payload completion as `next_raw`), and the input-front probes (`has_indexdata`, `InputFront`), which read
+  payload completion as `next_raw`), and the input-front probes (`probe_blob_indexes`, `InputFront`), which read
   headers and skip payloads over a `FileReader`. A probe stops early,
   at the first data frame, but only after skipping that frame's payload
   too: the frame it answers from is a complete one, so a first data

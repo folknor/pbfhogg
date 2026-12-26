@@ -6,92 +6,131 @@ use crate::file_reader::FileReader;
 use crate::frame::{Frames, HeaderFields};
 use std::path::Path;
 
-/// Check if the first OsmData blob in a PBF has indexdata.
-///
-/// Decodes the leading OsmHeader first, so a file no pbfhogg reader admits
-/// (an undecodable header, or a required feature pbfhogg does not implement,
-/// [`crate::ErrorKind::UnsupportedRequiredFeature`]) is that error located at blob 0,
-/// byte 0, not an answer. Then reads blob headers until the first OsmData
-/// blob, skipping every payload, and returns whether it carries indexdata.
-/// A file with a header and
-/// no data blobs is vacuously indexed (no blob lacks indexdata), so it
-/// returns true. A file with no leading OsmHeader blob, a zero-byte file
-/// included, is the missing-header error naming it. Trusts the first blob
-/// to be representative; a
-/// partially-indexed PBF is not detected up front, and each consuming site
-/// decides what a later unindexed blob means (some decode it on a fallback
-/// path, some stop with an error mid-run).
-///
-/// One open of `input`: a path is opened as it is, a pin through the pin
-/// (it does not pin a path itself, so a caller that opens the input again
-/// pins it first and passes the pin).
-pub fn has_indexdata<'a>(
-    input: impl Into<crate::read::input::InputSource<'a>>,
-    direct_io: bool,
-    diagnostics: &crate::host::Diagnostics,
-) -> Result<bool> {
-    // A library probe with no run to observe: it is never cancelled.
-    let cancel = crate::host::Call::detached();
-    Ok(probe_first_data_blob(
-        input,
-        direct_io,
-        HeaderAdmission::Decode,
-        diagnostics,
-        &cancel,
-    )?
-    .0)
+/// How [`probe_blob_indexes`] looks at a file.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeBlobIndexesOptions {
+    /// Read with `O_DIRECT`. A build without it, or a system that refuses the
+    /// open, fails the call.
+    pub direct_reads: bool,
 }
 
-/// [`has_indexdata`] for a run under `host`: the same probe, reporting to the
-/// host's diagnostics and stopping at the next frame once its cancellation
-/// token is tripped. The probe walks every frame between the header and the
-/// first OsmData blob, however many extension frames that is.
-pub fn has_indexdata_in<'a>(
+/// What the first data blob of a file says about its content, as
+/// [`probe_blob_indexes`] found it.
+///
+/// Both are about records that pbfhogg adds to the header of a blob. That a
+/// record is there and can be read does not mean that it is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BlobIndexProbe {
+    /// The blob has indexdata: the kind of its elements, their number and the
+    /// range of their IDs.
+    pub indexdata: bool,
+    /// The blob has a list of the tag keys in it.
+    pub tag_keys: bool,
+}
+
+/// Look whether a PBF has indexdata and lists of tag keys, by its first data
+/// blob.
+///
+/// Some operations need indexdata, or refuse a file without it unless they are
+/// told to go the slow way. This tells beforehand, from the first few hundred
+/// bytes of an ordinary file. The answer is `None` for a file without a data
+/// blob, which no operation refuses for want of indexdata.
+///
+/// Only the first data blob is looked at. In a file put together from several
+/// others a later one can differ, and an operation that meets such a blob then
+/// decides for itself. To look at all of them use `pbfhogg::inspect`, which
+/// needs the `inspect` feature. `pbfhogg::transform::reindex` adds the records
+/// to a file.
+///
+/// # Errors
+///
+/// By [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`MissingHeader`](crate::ErrorKind::MissingHeader): the input is empty, or
+///   does not begin with a header.
+/// - [`UnsupportedRequiredFeature`](crate::ErrorKind::UnsupportedRequiredFeature)
+///   and the kinds of a header that cannot be decoded: no other reader takes the
+///   file either.
+/// - [`Io`](crate::ErrorKind::Io): the input cannot be read, or ends inside the
+///   blob that is looked at.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument) or
+///   [`PlatformUnsupported`](crate::ErrorKind::PlatformUnsupported): direct reads
+///   were asked for, and the build or the system has none.
+/// - [`Cancelled`](crate::ErrorKind::Cancelled) and
+///   [`Sealed`](crate::ErrorKind::Sealed): the invocation of the host was.
+///
+/// # Example
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use pbfhogg::host::{Diagnostics, Executor, Host, Invocation, MachineProbe,
+/// #     NoProcessActions, PageCachePolicy};
+/// # let host = Host {
+/// #     diagnostics: Diagnostics::discard(),
+/// #     process: Arc::new(NoProcessActions),
+/// #     resources: Arc::new(MachineProbe),
+/// #     page_cache: PageCachePolicy::Keep,
+/// #     executor: Executor::Ambient,
+/// #     invocation: Invocation::new(),
+/// # };
+/// use std::path::Path;
+///
+/// let input = Path::new("tests/test.osm.pbf");
+/// let probe = pbfhogg::probe_blob_indexes(input, &Default::default(), &host)?;
+/// if probe.is_some_and(|blob| !blob.indexdata) {
+///     println!("{} needs a reindex first", input.display());
+/// }
+/// # Ok::<(), pbfhogg::Error>(())
+/// ```
+pub fn probe_blob_indexes<'a>(
     input: impl Into<crate::read::input::InputSource<'a>>,
-    direct_io: bool,
+    options: &ProbeBlobIndexesOptions,
     host: &crate::host::Host,
-) -> Result<bool> {
+) -> Result<Option<BlobIndexProbe>> {
     let host = &host.enter()?;
-    Ok(probe_first_data_blob(
-        input,
-        direct_io,
-        HeaderAdmission::Decode,
-        &host.diagnostics,
-        &host.invocation,
-    )?
-    .0)
+    host.invocation.decided(|| {
+        let first = probe_first_data_blob(
+            input,
+            options.direct_reads,
+            HeaderAdmission::Decode,
+            &host.diagnostics,
+            &host.invocation,
+        )?;
+        Ok(first.map(|blob| BlobIndexProbe {
+            indexdata: blob.indexed(),
+            tag_keys: blob
+                .tagdata
+                .is_some_and(|data| crate::blob_meta::TagIndex::deserialize(&data).is_some()),
+        }))
+    })
 }
 
-/// Check if the first OsmData blob in a PBF has tagdata (`BlobHeader`
-/// field 4, the per-blob tag key index).
-///
-/// O(1) header-only probe, the tagdata sibling of [`has_indexdata`]: reads
-/// blob headers until the first OsmData blob and returns whether it carries
-/// tagdata. Returns false if the file has no data blobs, and the
-/// missing-header error for a file without a leading OsmHeader blob. Decodes
-/// the leading header first and refuses what it refuses, as
-/// [`has_indexdata`] does. Trusts the first blob to be representative.
-pub fn has_tagdata(
-    path: &Path,
-    direct_io: bool,
-    diagnostics: &crate::host::Diagnostics,
-) -> Result<bool> {
-    let cancel = crate::host::Call::detached();
-    Ok(probe_first_data_blob(
-        path,
-        direct_io,
-        HeaderAdmission::Decode,
-        diagnostics,
-        &cancel,
-    )?
-    .1)
+/// The index records in the header of a file's first data blob.
+pub(crate) struct FirstDataBlob {
+    indexdata: Option<[u8; crate::blob_meta::INDEX_SIZE]>,
+    tagdata: Option<Box<[u8]>>,
+}
+
+impl FirstDataBlob {
+    /// Whether the blob has indexdata that can be read.
+    fn indexed(&self) -> bool {
+        self.indexdata
+            .is_some_and(|data| crate::blob_meta::BlobIndex::deserialize(&data).is_some())
+    }
+}
+
+/// Whether a file counts as indexed by its first data blob, for the commands'
+/// preconditions. Without a data blob nothing lacks indexdata, so it does.
+pub(crate) fn counts_as_indexed(first: Option<&FirstDataBlob>) -> bool {
+    first.is_none_or(FirstDataBlob::indexed)
 }
 
 /// What the first-data-blob probe does with the leading OsmHeader payload.
 #[derive(Clone, Copy)]
 pub(crate) enum HeaderAdmission {
-    /// Read and decode it, refusing what every reader refuses: the public
-    /// probes, which answer about a whole file.
+    /// Read and decode it, refusing what every reader refuses: a question
+    /// about the file for its own sake.
     Decode,
     /// Skip it: a command precondition whose command decodes the header
     /// itself, after the indexdata question.
@@ -109,7 +148,7 @@ pub(crate) fn probe_first_data_blob<'a>(
     admission: HeaderAdmission,
     diagnostics: &crate::host::Diagnostics,
     cancel: &crate::host::Invocation,
-) -> Result<(bool, bool)> {
+) -> Result<Option<FirstDataBlob>> {
     let source = input.into();
     let path = source.path();
     let mut frames = front_frames(
@@ -140,8 +179,7 @@ pub(crate) fn probe_first_data_blob<'a>(
 }
 
 /// A frame walk over the front of `path` for the precondition probes,
-/// observing `cancel` (the run's token, or a fresh one for a library probe
-/// that has no run).
+/// observing `cancel`, the run's token.
 pub(crate) fn front_frames(
     reader: FileReader,
     path: &Path,
@@ -169,28 +207,26 @@ pub(crate) fn leading_header_frame(frames: &mut Frames<FileReader>, path: &Path)
 }
 
 /// Continue a front-of-file read from the frame after the header to the
-/// first OsmData frame's header, returning its `(indexdata, tagdata)`
-/// presence. Every frame up to and including that data frame is skipped, not
+/// first OsmData frame's header, returning its index records, or `None` for
+/// a file without a data blob. Every frame up to and including that data frame is skipped, not
 /// read: the deciding frame's payload is skipped too, before it answers, so a
 /// first data frame cut short is the located shape-4 truncation
 /// (`reference/truncation-handling.md`) rather than a verdict drawn from a
 /// header whose payload is not there. A truncated unindexed first frame is
 /// therefore the truncation, never the missing-indexdata refusal.
-pub(crate) fn probe_to_first_data_blob(frames: &mut Frames<FileReader>) -> Result<(bool, bool)> {
+pub(crate) fn probe_to_first_data_blob(
+    frames: &mut Frames<FileReader>,
+) -> Result<Option<FirstDataBlob>> {
     while let Some(header) = frames.next_header()? {
         frames.skip_payload()?;
         if matches!(header.header.blob_type, BlobKind::OsmData) {
-            let indexed = header
-                .header
-                .indexdata
-                .is_some_and(|data| crate::blob_meta::BlobIndex::deserialize(&data).is_some());
-            return Ok((indexed, header.header.tagdata.is_some()));
+            return Ok(Some(FirstDataBlob {
+                indexdata: header.header.indexdata,
+                tagdata: header.header.tagdata,
+            }));
         }
     }
-    // No data blob: nothing lacks indexdata, so the file counts as indexed.
-    // It carries no tagdata, which is a statement about presence, not a
-    // gate.
-    Ok((true, false))
+    Ok(None)
 }
 
 /// Check for indexdata and return an error if missing (unless `force` is set).
@@ -229,13 +265,14 @@ pub(crate) fn require_indexdata<'a>(
     // Hint only: the caller decodes its own header afterwards, so the
     // indexdata question comes first and header admission when the caller
     // reads the header, the order a caller holding the hint already keeps.
-    let (present, _) = probe_first_data_blob(
+    let first = probe_first_data_blob(
         source,
         direct_io,
         HeaderAdmission::Skip,
         &host.diagnostics,
         &host.invocation,
     )?;
+    let present = counts_as_indexed(first.as_ref());
     indexdata_policy(present, source.path(), force, reason, host)
 }
 
@@ -276,4 +313,74 @@ pub(crate) fn indexdata_policy(
         );
     }
     Ok(present)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::{BlobIndexProbe, probe_blob_indexes};
+
+    /// One frame whose blob header holds `records` beside its kind and size.
+    fn frame(kind: &str, records: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut header = vec![0x0A, u8::try_from(kind.len()).unwrap()];
+        header.extend_from_slice(kind.as_bytes());
+        // An empty raw payload.
+        header.extend_from_slice(&[0x18, 2]);
+        for (field, data) in records {
+            header.extend_from_slice(&[field << 3 | 2, u8::try_from(data.len()).unwrap()]);
+            header.extend_from_slice(data);
+        }
+        let mut out = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&[0x0A, 0]);
+        out
+    }
+
+    fn probe(frames: &[Vec<u8>]) -> Option<BlobIndexProbe> {
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.path().join("probe.osm.pbf");
+        std::fs::write(&path, frames.concat()).unwrap();
+        probe_blob_indexes(&path, &Default::default(), &crate::host::Host::for_tests()).unwrap()
+    }
+
+    /// A record counts only if a reader could use it, and a file without a
+    /// data blob is told apart from one whose first data blob has no list of
+    /// tag keys.
+    #[test]
+    fn a_record_counts_only_if_it_can_be_read() {
+        let header = frame("OSMHeader", &[]);
+        let foreign = frame("Extension", &[]);
+        assert_eq!(probe(std::slice::from_ref(&header)), None);
+        assert_eq!(probe(&[header.clone(), foreign.clone()]), None);
+
+        let keys =
+            crate::blob_meta::encode_tag_index([b"name".as_slice()].iter().copied()).unwrap();
+        for (records, indexdata, tag_keys) in [
+            (vec![], false, false),
+            (vec![(4, keys.as_slice())], false, true),
+            // A version nobody wrote, and a list cut short.
+            (vec![(2, [0xFF; 25].as_slice())], false, false),
+            (vec![(4, &keys[..keys.len() - 1])], false, false),
+        ] {
+            let found = probe(&[header.clone(), foreign.clone(), frame("OSMData", &records)]);
+            assert_eq!(
+                found,
+                Some(BlobIndexProbe {
+                    indexdata,
+                    tag_keys
+                }),
+                "{records:?}"
+            );
+        }
+    }
+
+    /// The cancellation is noticed before the input is opened.
+    #[test]
+    fn a_tripped_token_comes_before_the_input() {
+        let host = crate::host::Host::for_tests();
+        host.invocation.cancel();
+        let missing = std::path::Path::new("no-such-file.osm.pbf");
+        let error = probe_blob_indexes(missing, &Default::default(), &host).unwrap_err();
+        assert!(error.is_cancelled(), "{error:?}");
+    }
 }

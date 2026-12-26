@@ -1,17 +1,6 @@
 //! The publication log of one invocation: every publication it decided, in
 //! order, with each member's effect on its destination (ADR-0017, ADR-0019).
 //!
-//! An output bound to an invocation ([`Output::bind`](crate::Output::bind)
-//! and its siblings) is enlisted here as pending: the invocation has accepted
-//! responsibility for deciding it. Every unit is decided exactly once, by
-//! one transition from pending to a row: by its publication
-//! ([`authorized`](Decision::Authorized), or refused), by
-//! [`Invocation::cancel`](crate::host::Invocation::cancel)
-//! ([`refused_cancelled`](Decision::RefusedCancelled)), or by its owner
-//! dropping it undecided. Rows are numbered from 1 without gaps, in decision
-//! order, which for authorized rows is also execution order: publications of
-//! one invocation run one after the other through completion.
-//!
 //! The log is one mutex of plain data. Nothing runs under it but its own
 //! bookkeeping (no hook, sink, filesystem operation or destructor of a
 //! caller's value), and every transition reserves what it allocates before
@@ -72,7 +61,20 @@ impl PublishedMember {
     }
 }
 
-/// One decided publication.
+/// One decided publication: a row of what
+/// [`Invocation::for_each_publication`](crate::host::Invocation::for_each_publication)
+/// visits.
+///
+/// An output bound to an invocation ([`Output::bind`](crate::Output::bind)
+/// and its siblings) is enlisted here as pending: the invocation has accepted
+/// responsibility for deciding it. Every unit is decided exactly once, by
+/// one transition from pending to a row: by its publication
+/// ([`authorized`](Decision::Authorized), or refused), by
+/// [`Invocation::cancel`](crate::host::Invocation::cancel)
+/// ([`refused_cancelled`](Decision::RefusedCancelled)), or by its owner
+/// dropping it undecided. Rows are numbered from 1 without gaps, in decision
+/// order, which for authorized rows is also execution order: publications of
+/// one invocation run one after the other through completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publication {
     ordinal: u64,

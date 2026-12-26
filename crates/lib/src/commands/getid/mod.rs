@@ -288,7 +288,7 @@ impl<'a> From<&'a RemoveByIdOptions> for ScanOptions<'a> {
 ///
 /// The input can be in any order, and the output keeps it. The input is read
 /// more than once, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// With indexdata, only blobs whose range of IDs can hold one that is wanted
 /// are read. The exception is a relation that is named when references are
@@ -466,7 +466,7 @@ pub(crate) fn select_by_id_to<'a>(
 ///
 /// The input can be in any order, and the output keeps it. The input is
 /// opened twice, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// With indexdata, a blob whose range of IDs can hold none of those to remove
 /// is copied as it is, without decoding it. Indexdata is trusted: where it is
@@ -2006,12 +2006,7 @@ mod tests {
             Compression::default(),
         );
         writer
-            .write_header(
-                &crate::block_builder::HeaderBuilder::new()
-                    .sorted()
-                    .build()
-                    .unwrap(),
-            )
+            .write_header(&crate::write::HeaderBuilder::new().sorted().build().unwrap())
             .unwrap();
         let mut block = BlockBuilder::new();
         for ids in blobs {
@@ -2123,12 +2118,7 @@ mod tests {
             Compression::default(),
         );
         writer
-            .write_header(
-                &crate::block_builder::HeaderBuilder::new()
-                    .sorted()
-                    .build()
-                    .unwrap(),
-            )
+            .write_header(&crate::write::HeaderBuilder::new().sorted().build().unwrap())
             .unwrap();
         let mut block = BlockBuilder::new();
         for id in [-4, -6, 4, 6] {
@@ -2201,12 +2191,7 @@ mod tests {
             Compression::default(),
         );
         writer
-            .write_header(
-                &crate::block_builder::HeaderBuilder::new()
-                    .sorted()
-                    .build()
-                    .unwrap(),
-            )
+            .write_header(&crate::write::HeaderBuilder::new().sorted().build().unwrap())
             .unwrap();
         let mut block = BlockBuilder::new();
         for &id in node_ids {
@@ -2291,8 +2276,8 @@ mod tests {
     /// blob repeats a way of the first.
     #[test]
     fn prepared_ways_write_what_a_second_read_writes() {
-        use crate::block_builder::HeaderBuilder;
         use crate::read::wire_fixtures::{Group, block, dense, relation, way};
+        use crate::write::HeaderBuilder;
 
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
@@ -3009,8 +2994,8 @@ mod tests {
 
     #[test]
     fn getid_dependency_scans_leave_stripped_tags_for_the_write_pass() {
-        use crate::block_builder::HeaderBuilder;
         use crate::read::wire_fixtures::{Group, block, dense, field_bytes, relation, way};
+        use crate::write::HeaderBuilder;
 
         let dir = crate::path_guard::tests::scratch();
         let ids = parse_ids(&["r40".to_owned()]).unwrap();

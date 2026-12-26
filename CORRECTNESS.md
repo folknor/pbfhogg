@@ -687,7 +687,7 @@ re-create must not erase it.
 
 Every OSC producer (`merge-changes`, `tags-filter --input-kind osc`,
 `diff --format osc`) frames its output by name through
-`pbfhogg::osc::output_is_gzip`: `.osc` is plain, `.osc.gz` is gzip, anything
+`output_is_gzip` in `crates/lib/src/osc/write.rs`: `.osc` is plain, `.osc.gz` is gzip, anything
 else is refused before any work. Changing that rule changes the output
 transport contract.
 A re-emitter that keeps a change stream (default `merge-changes`,

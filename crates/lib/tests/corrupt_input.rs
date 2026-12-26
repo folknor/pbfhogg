@@ -11,16 +11,15 @@
 
 use std::io::Cursor;
 
-use pbfhogg::block_builder::{self, BlockBuilder};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobError, BlobReader, BlobType, ErrorKind, MAX_BLOB_DATASIZE};
+use pbfhogg::write::{BlockBuilder, PbfWriter};
+use pbfhogg::{BlobError, BlobReader, BlobType, Compression, ErrorKind, MAX_BLOB_DATASIZE};
 
 /// Write a minimal valid PBF (header blob only, no data blocks) into a Vec.
 fn write_header_only_pbf() -> Vec<u8> {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
         writer.flush().unwrap();
     }
@@ -32,7 +31,7 @@ fn write_one_block_pbf() -> Vec<u8> {
     let mut buf = Vec::new();
     {
         let mut writer = PbfWriter::new(&mut buf, Compression::default());
-        let header = block_builder::HeaderBuilder::new().build().unwrap();
+        let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
         writer.write_header(&header).unwrap();
 
         let mut bb = BlockBuilder::new();
@@ -519,16 +518,16 @@ fn truncated_blob_data() {
 // cap, an adversarial 4-byte file (length prefix of `u32::MAX`) triggers a
 // multi-GB header allocation - an OOM / process-abort DoS vector on every
 // command that routes through these primitives (cat passthrough, getid raw
-// passthrough, has_indexdata, check_sorted_and_indexed, apply-changes /
+// passthrough, probe_blob_indexes, check_sorted_and_indexed, apply-changes /
 // altw / extract strategies / geocode classify via HeaderWalker). They now
 // share one frame walk; these tests keep each route covered end to end.
 // ---------------------------------------------------------------------------
 
-/// The front probe (via `has_indexdata`) rejects an oversized
+/// The front probe (via `probe_blob_indexes`) rejects an oversized
 /// length prefix with HeaderTooBig rather than attempting a huge
 /// allocation.
 #[test]
-fn has_indexdata_rejects_oversized_header_length() {
+fn the_index_probe_rejects_oversized_header_length() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("adversarial.osm.pbf");
     // 4-byte length prefix only, value = MAX_BLOB_HEADER_SIZE (64 KiB).
@@ -539,8 +538,8 @@ fn has_indexdata_rejects_oversized_header_length() {
     // depend on allocator behaviour for very large sizes.
     std::fs::write(&path, 65536u32.to_be_bytes()).unwrap();
 
-    let err =
-        pbfhogg::has_indexdata(&path, false, &pbfhogg::host::Diagnostics::discard()).unwrap_err();
+    let err = pbfhogg::probe_blob_indexes(&path, &Default::default(), &crate::common::test_host())
+        .unwrap_err();
     let msg = format!("{err}");
     assert!(
         msg.contains("header") && (msg.contains("too big") || msg.contains("65536")),
@@ -911,7 +910,7 @@ fn inspect_rejects_oversized_header_length_via_walker() {
 // Blob payload following - after a valid header-only PBF, and assert each read
 // path hard-errors before the allocation.
 //
-// Command entry points (`cat`, `inspect`, `has_indexdata`) return
+// Command entry points (`cat`, `inspect`, `probe_blob_indexes`) return
 // `pbfhogg::Error`, so these check the typed
 // `ErrorKind::Blob(BlobError::DataSizeTooBig)` rather than matching display text.
 // ---------------------------------------------------------------------------
@@ -1001,23 +1000,23 @@ fn cat_rejects_oversized_datasize() {
     assert_datasize_too_big(&err, MAX_BLOB_DATASIZE);
 }
 
-/// The front probe (via `has_indexdata`) rejects an oversized declared
+/// The front probe (via `probe_blob_indexes`) rejects an oversized declared
 /// datasize with the typed `DataSizeTooBig` before any body allocation. This is
 /// the one route not exercised by the cat / inspect / BlobReader
-/// tests: `has_indexdata` walks blob headers, skipping payloads, until
+/// tests: `probe_blob_indexes` walks blob headers, skipping payloads, until
 /// the first OSMData blob. The fixture is a valid header-only PBF (whose
 /// OsmHeader blob is walked past) followed by an adversarial OSMData frame, so
 /// the guard trips on that second header.
 #[test]
-fn has_indexdata_rejects_oversized_datasize() {
+fn the_index_probe_rejects_oversized_datasize() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("adversarial.osm.pbf");
     let mut data = write_header_only_pbf();
     append_oversized_datasize_frame(&mut data, MAX_BLOB_DATASIZE);
     std::fs::write(&path, &data).unwrap();
 
-    let err =
-        pbfhogg::has_indexdata(&path, false, &pbfhogg::host::Diagnostics::discard()).unwrap_err();
+    let err = pbfhogg::probe_blob_indexes(&path, &Default::default(), &crate::common::test_host())
+        .unwrap_err();
     assert_datasize_too_big(&err, MAX_BLOB_DATASIZE);
 }
 

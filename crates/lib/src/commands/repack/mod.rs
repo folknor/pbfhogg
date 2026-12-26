@@ -36,8 +36,8 @@ const PHASE_MARKERS: [(&str, &str); 3] = [
 #[derive(Clone, Debug)]
 pub struct RepackOptions {
     /// The most elements a blob may hold. The default is
-    /// [`DEFAULT_ELEMENT_CAP`](crate::block_builder::DEFAULT_ELEMENT_CAP), the
-    /// one [`BlockBuilder`](crate::block_builder::BlockBuilder) starts with.
+    /// [`DEFAULT_ELEMENT_CAP`](crate::write::DEFAULT_ELEMENT_CAP), the
+    /// one [`BlockBuilder`](crate::write::BlockBuilder) starts with.
     ///
     /// Fewer elements in a blob let a reader skip more of a file, and more of
     /// them make fewer blobs to look at and often a smaller file. A blob has a
@@ -63,7 +63,7 @@ pub struct RepackOptions {
 impl Default for RepackOptions {
     fn default() -> Self {
         Self {
-            elements_per_blob: crate::block_builder::DEFAULT_ELEMENT_CAP,
+            elements_per_blob: crate::write::DEFAULT_ELEMENT_CAP,
             compression: Compression::default(),
             backend: None,
             direct_reads: false,
@@ -124,7 +124,7 @@ impl RepackStats {
 /// # Input
 ///
 /// The input is read more than once, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin). Every blob is
+/// [`InputSource::pin`](crate::InputSource::pin). Every blob is
 /// decoded. If a blob holds another kind of element than its indexdata claims,
 /// the call fails.
 ///
@@ -619,7 +619,7 @@ mod byte_tests {
 
     use super::*;
     use crate::blob_meta::BlobIndex;
-    use crate::block_builder::{BlockBuilder, HeaderBuilder, OwnedBlock};
+    use crate::block_builder::{BlockBuilder, OwnedBlock};
     use crate::commands::pbf_output::flush_local;
     use crate::host::Host;
     use crate::output::{Output, Overwrite};
@@ -630,7 +630,9 @@ mod byte_tests {
     use crate::read::wire_fixtures::{
         Group, block, deltas, dense, field_bytes, field_varint, packed, plain_node, relation, way,
     };
-    use crate::writer::{Compression, PbfWriter, ZlibLevel};
+    use crate::write::HeaderBuilder;
+    use crate::writer::PbfWriter;
+    use crate::{Compression, ZlibLevel};
     use crate::{Element, PrimitiveBlock, Way};
 
     const SHAPES: [[usize; 3]; 8] = [

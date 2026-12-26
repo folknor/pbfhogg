@@ -11,8 +11,8 @@
 //!
 //! Usage: `oversize_ways OUTPUT BLOBS WAYS_PER_BLOB REFS TAG_LEN`
 
-use pbfhogg::block_builder::{self, BlockBuilder};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, PbfWriter};
 use std::path::PathBuf;
 
 fn arg<T: std::str::FromStr>(args: &[String], i: usize, name: &str) -> Result<T, String> {
@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tag_len: usize = arg(&args, 5, "TAG_LEN")?;
 
     let mut writer = PbfWriter::to_path_sync(&path, Compression::default())?;
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .bbox(-170.0, -80.0, 170.0, 80.0)
         .sorted()
         .build()?;

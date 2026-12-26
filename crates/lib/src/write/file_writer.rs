@@ -24,10 +24,10 @@ use super::metrics::WriterMetrics;
 /// `PbfWriter` that owns it opens one, under the writer's own invocation,
 /// so the file's counters and the writer's are always one invocation's. A
 /// `FileWriter` a caller could build and hand to
-/// [`PbfWriter::new_in`](crate::writer::PbfWriter::new_in) would hold a
+/// [`PbfWriter::new_in`](crate::write::PbfWriter::new_in) would hold a
 /// token of its own and split the run's writer totals across two
 /// invocations without any error. A synchronous writer over a file is
-/// [`PbfWriter::to_path_sync`](crate::writer::PbfWriter::to_path_sync).
+/// [`PbfWriter::to_path_sync`](crate::write::PbfWriter::to_path_sync).
 pub struct FileWriter {
     inner: Inner,
     invocation: crate::host::Permit,
@@ -73,7 +73,7 @@ impl FileWriter {
         invocation: &crate::host::Recorder,
     ) -> crate::Result<Self> {
         Ok(Self {
-            inner: Inner::Direct(DirectWriter::create_in(path, Some(invocation))?),
+            inner: Inner::Direct(DirectWriter::create_in(path, invocation)?),
             invocation: invocation.permit(),
         })
     }

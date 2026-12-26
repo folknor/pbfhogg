@@ -91,9 +91,8 @@ fn read_raw_way_meta(path: &std::path::Path) -> Vec<RawWayMeta> {
 
 #[test]
 fn pbf_id_list_refuses_a_late_partial_index_after_workers_start() {
-    use pbfhogg::block_builder::BlockBuilder;
-    use pbfhogg::writer::{Compression, PbfWriter};
-    use pbfhogg::{ByteOffset, ErrorKind};
+    use pbfhogg::write::{BlockBuilder, PbfWriter};
+    use pbfhogg::{ByteOffset, Compression, ErrorKind};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 

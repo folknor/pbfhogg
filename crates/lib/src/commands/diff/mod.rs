@@ -62,7 +62,7 @@ pub struct CompareOptions {
     pub locations: bool,
     /// Worker threads. `Auto` uses one per core of the host. The answer does
     /// not depend on it.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
     /// Read both files with `O_DIRECT`. Refused in a build without the
     /// `linux-direct-io` feature.
     pub direct_reads: bool,
@@ -73,7 +73,7 @@ impl Default for CompareOptions {
         Self {
             type_filter: TypeFilter::all(),
             locations: false,
-            parallelism: crate::host::Parallelism::default(),
+            parallelism: crate::Parallelism::default(),
             direct_reads: false,
         }
     }
@@ -132,7 +132,7 @@ impl DiffOptions {
 /// The worker count of a diff or derive (`--format osc`) run: the fixed
 /// count, else one per core the host reports (one when it reports none).
 pub(crate) fn resolve_workers(
-    parallelism: crate::host::Parallelism,
+    parallelism: crate::Parallelism,
     host: &crate::host::Entered<'_>,
 ) -> usize {
     parallelism.resolve(|| {
@@ -1747,7 +1747,7 @@ mod text_unit_sink_tests {
             suppress_common: false,
             verbose: false,
             compare: CompareOptions {
-                parallelism: crate::host::Parallelism::from_jobs(1),
+                parallelism: crate::Parallelism::from_jobs(1),
                 ..CompareOptions::default()
             },
         }

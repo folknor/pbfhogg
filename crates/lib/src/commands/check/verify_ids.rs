@@ -1588,9 +1588,9 @@ pub(super) fn check_type_order<K: Ord + Copy>(
 mod tests {
     use super::{CheckIdsOptions, IdViolation, check_ids_inner, check_type_order, schedule_span};
     use crate::ElementKind;
-    use crate::block_builder::HeaderBuilder;
     use crate::read::wire_fixtures::{Group, block, dense, field_bytes, plain_node, relation, way};
     use crate::scan::classify::ScheduledBlob;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
 
     #[test]

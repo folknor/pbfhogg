@@ -14,7 +14,7 @@
 //! read as a tree (nested braces, grouped roots, `self`, globs, renames, raw
 //! identifiers, comments between tokens) and its leaves are checked; outside
 //! `use` statements every path rooted at `pbfhogg` is checked. A module path
-//! (`writer`, `writer::*`, `writer::{self}`) never passes; an item on the
+//! (`write`, `write::*`, `write::{self}`) never passes; an item on the
 //! surface passes with any further segments (variants, associated items). A
 //! rename of the crate and `extern crate pbfhogg` are refused. Outside its
 //! promise: re-exports through `crate::`, the helpers in
@@ -36,12 +36,12 @@ const SENTINELS: [&str; 3] = [
 /// The one inventory of what a CLI test may name without a marker.
 pub const SURFACE: &[&str] = &[
     // Building inputs.
-    "block_builder::BlockBuilder",
-    "block_builder::HeaderBuilder",
-    "block_builder::MemberData",
-    "block_builder::Metadata",
-    "writer::PbfWriter",
-    "writer::Compression",
+    "write::BlockBuilder",
+    "write::HeaderBuilder",
+    "write::MemberData",
+    "write::Metadata",
+    "write::PbfWriter",
+    "Compression",
     // Reading outputs.
     "Blob",
     "BlobDecode",
@@ -285,18 +285,18 @@ mod tests {
     #[test]
     fn the_surface_and_marked_paths_pass() {
         for src in [
-            "use pbfhogg::writer::{Compression, PbfWriter};",
+            "use pbfhogg::{Compression, write::PbfWriter};",
             "use pbfhogg::{BlobDecode, BlobReader, Element, MemberId};",
-            "use pbfhogg::writer::PbfWriter as Writer;",
+            "use pbfhogg::write::PbfWriter as Writer;",
             "use pbfhogg::test_hooks::PublishFault::{self, *};",
-            "let w = pbfhogg::writer::PbfWriter::new(f, pbfhogg::writer::Compression::None);",
+            "let w = pbfhogg::write::PbfWriter::new(f, pbfhogg::Compression::None);",
             "let t = ::pbfhogg::TEST_CHILD_TIMEOUT;",
             "use std::path::Path;\nuse crate::invoker::CliInvoker;",
             "let x = pbfhogg_cli::cli_command();",
             "// pbfhogg::cat::run in a comment\nlet x = 1;",
             "let s = \"pbfhogg::cat::run\";",
             "let x = pbfhogg::cat::run(); // library-deliberate: a reason",
-            "use pbfhogg::{\n    writer::PbfWriter,\n    cat::run, // library-deliberate: a reason\n};",
+            "use pbfhogg::{\n    write::PbfWriter,\n    cat::run, // library-deliberate: a reason\n};",
             "use pbfhogg::{ // library-deliberate: a reason\n    cat::run,\n};",
             "let n = self.pbfhogg::<u8>;",
             "    // library-deliberate: a reason\n    let x = pbfhogg::cat::run();",
@@ -314,7 +314,7 @@ mod tests {
                 &["pbfhogg::inspect::count_tags"],
             ),
             (
-                "use pbfhogg::{\n    writer::PbfWriter,\n    subset::parse_cutoff,\n};",
+                "use pbfhogg::{\n    write::PbfWriter,\n    subset::parse_cutoff,\n};",
                 &["pbfhogg::subset::parse_cutoff"],
             ),
             (
@@ -322,7 +322,7 @@ mod tests {
                 &["pbfhogg::subset::parse_cutoff"],
             ),
             (
-                "use { pbfhogg::{ writer::PbfWriter, cat::run } };",
+                "use { pbfhogg::{ write::PbfWriter, cat::run } };",
                 &["pbfhogg::cat::run"],
             ),
             (
@@ -334,16 +334,13 @@ mod tests {
                 "let p = pbfhogg::Parallelism::from_jobs(1);",
                 &["pbfhogg::Parallelism::from_jobs"],
             ),
+            ("use pbfhogg::write as writer;", &["pbfhogg::write as ..."]),
+            ("use pbfhogg::write::*;", &["pbfhogg::write::*"]),
             (
-                "use pbfhogg::writer as writer;",
-                &["pbfhogg::writer as ..."],
+                "use pbfhogg::write::{self, PbfWriter};",
+                &["pbfhogg::write"],
             ),
-            ("use pbfhogg::writer::*;", &["pbfhogg::writer::*"]),
-            (
-                "use pbfhogg::writer::{self, PbfWriter};",
-                &["pbfhogg::writer"],
-            ),
-            ("use pbfhogg::block_builder;", &["pbfhogg::block_builder"]),
+            ("use pbfhogg::write;", &["pbfhogg::write"]),
             ("use pbfhogg as p;", &["pbfhogg as ..."]),
             ("use pbfhogg::*;", &["pbfhogg::*"]),
             ("extern crate pbfhogg;", &["extern crate pbfhogg"]),
@@ -360,8 +357,8 @@ mod tests {
                 &["pbfhogg::cat"],
             ),
             (
-                "let r = pbfhogg::writer::Other::new();",
-                &["pbfhogg::writer::Other::new"],
+                "let r = pbfhogg::write::Other::new();",
+                &["pbfhogg::write::Other::new"],
             ),
             (
                 "let r = pbfhogg::BlobReaderish::new();",
@@ -384,13 +381,10 @@ mod tests {
     #[test]
     fn unknown_use_syntax_fails_closed() {
         for (src, needle) in [
+            ("use pbfhogg::{write::PbfWriter", "line 1: unterminated use"),
+            ("use pbfhogg::write::PbfWriter as;", "line 1: use rename"),
             (
-                "use pbfhogg::{writer::PbfWriter",
-                "line 1: unterminated use",
-            ),
-            ("use pbfhogg::writer::PbfWriter as;", "line 1: use rename"),
-            (
-                "use pbfhogg::self::writer;",
+                "use pbfhogg::self::write;",
                 "line 1: use path continuing after self",
             ),
             ("use pbfhogg::{a b};", "line 1: use group token \"b\""),

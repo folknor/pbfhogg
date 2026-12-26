@@ -326,7 +326,7 @@ impl<'a> Way<'a> {
     ///
     /// This reads the way payload and never consults the file header, so a
     /// way can carry locations its file does not declare. Use
-    /// [`HeaderBlock::has_locations_on_ways`](crate::block::HeaderBlock::has_locations_on_ways)
+    /// [`HeaderBlock::has_locations_on_ways`](crate::HeaderBlock::has_locations_on_ways)
     /// for whether the header declares `LocationsOnWays`. An item says
     /// nothing about the referenced node itself: not that it exists, nor that
     /// its own coordinates agree, nor that the value is geographically valid.
@@ -451,7 +451,7 @@ impl<'a> Relation<'a> {
     }
 
     /// Resolve every member of this relation into `buf`, in member order,
-    /// ready for [`BlockBuilder::add_relation`](crate::block_builder::BlockBuilder::add_relation).
+    /// ready for [`BlockBuilder::add_relation`](crate::write::BlockBuilder::add_relation).
     /// `buf` is cleared first, so one buffer can be reused across the
     /// relations of a block.
     ///

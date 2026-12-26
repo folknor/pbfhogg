@@ -52,7 +52,7 @@
 //!   reached again.
 //! - [`Output`](crate::ErrorKind::Output): the output could not be put in its
 //!   place. An error after it replaced a file can leave the new one there:
-//!   see [`publication`](crate::publication).
+//!   see [`Output`](crate::Output#the-contract).
 //! - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output was
 //!   bound to another invocation than the host's, or direct reads were asked
 //!   for in a build without the `linux-direct-io` feature.

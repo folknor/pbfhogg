@@ -22,7 +22,7 @@ was called first. Separate constructors for files
 clearing a bool; filesystem work only runs on the error path.
 
 **Outputs are not scratch.** A path the caller named is a
-`pbfhogg::output` value - checked, staged, and published only on
+`pbfhogg::Output` - checked, staged, and published only on
 success by the library entry point that owns it - and never a
 `PathGuard`, which deletes whatever is at its path. ADR-0017 owns that
 rule; this record originally put the output guard at the CLI front end,
@@ -36,7 +36,7 @@ user-facing summary counters must match output.
 
 **Checklist for new commands:**
 
-- Every output goes through `pbfhogg::output` per ADR-0017: the entry
+- Every output goes through a `pbfhogg::Output` per ADR-0017: the entry
   point takes an `Output` (or `OutputDir`, `OutputSet`) and publishes it
   last.
 - Scratch goes in the run's `RunScratch` directory per ADR-0018, never

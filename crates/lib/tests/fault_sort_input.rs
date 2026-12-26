@@ -20,9 +20,9 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::block_builder::{self, BlockBuilder, MemberData};
+use pbfhogg::Compression;
 use pbfhogg::transform::SortOptions;
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, MemberData, PbfWriter};
 
 use crate::common::{generate_nodes, generate_ways, write_multi_block_test_pbf};
 
@@ -62,7 +62,7 @@ impl Route {
 fn write_unsorted(path: &Path, overlaps: Overlaps, indexed: bool) {
     let file = std::fs::File::create(path).expect("create input");
     let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::default());
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .build()
         .expect("build header");
     writer.write_header(&header).expect("write header");
@@ -137,7 +137,7 @@ fn write_replacement(path: &Path) {
 fn run<'a>(
     route: Route,
     direct: bool,
-    input: impl Into<pbfhogg::read::input::InputSource<'a>>,
+    input: impl Into<pbfhogg::InputSource<'a>>,
     output: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {

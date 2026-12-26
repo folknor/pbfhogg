@@ -347,7 +347,7 @@ impl std::fmt::Display for ResolvedBackend {
 /// # Input
 ///
 /// The input is read more than once, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// Whether it is sorted is not checked with [`LocationIndex::Sparse`], and
 /// which kind of element a blob holds, which IDs and how many, only for the
@@ -884,10 +884,11 @@ mod tests {
     use super::{
         AddLocationsToWaysOptions, AddLocationsToWaysStats, LocationIndex, add_locations_to_ways,
     };
-    use crate::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
+    use crate::block_builder::{BlockBuilder, MemberData};
     use crate::commands::way_locations::store_estimate_bytes;
     use crate::commands::way_locations::test_host::sparse_test_host;
     use crate::host::Host;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
     use std::path::Path;
     use std::sync::atomic::Ordering::Relaxed;

@@ -41,9 +41,8 @@ use crate::common::{
 use crate::invoker::{CliInvoker, CliOutput};
 use crate::invoker::{EXIT_FAILED, EXIT_USAGE};
 use flate2::write::GzEncoder;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element, MemberId};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, MemberId};
 
 // ---------------------------------------------------------------------------
 // Helpers

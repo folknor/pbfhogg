@@ -1,9 +1,9 @@
 //! Sealed lifecycle shapes: the CLI dispatch and the scratch probe lock.
 //!
 //! - The CLI dispatch is owned by `finish_invocation`, whose complete body
-//!   runs the dispatch and then both counter hooks; `run` calls it directly,
+//!   runs the dispatch and then emits the counter totals; `run` calls it directly,
 //!   once as a statement outside every delimiter, and no other code in the
-//!   CLI file names a counter hook. Library textlint rules restrict callers
+//!   CLI file names that method. Library textlint rules restrict callers
 //!   in other files.
 //! - The complete `open_probe_lock` constructor is sealed to a noncreating,
 //!   nontruncating read-write option chain, and `probe_lock` opens through it
@@ -36,8 +36,7 @@ pub const PROBE_OPEN: &str = "
 ";
 pub const FINALIZE: &str = "
     let result = work();
-    pbfhogg::write::emit_writer_counters(invocation);
-    pbfhogg::read::emit_read_counters(invocation);
+    invocation.emit_counters();
     result
 ";
 
@@ -80,26 +79,26 @@ pub fn shape_errors(cli: &Source, scratch: &Source) -> Vec<&'static str> {
         found.push("probe_lock must open its descriptor through open_probe_lock only");
     }
     if !sealed(cli, "finish_invocation", FINALIZE) {
-        found.push("CLI finalization must run work and then both counter hooks unconditionally");
+        found.push(
+            "CLI finalization must run work and then emit the counter totals unconditionally",
+        );
     }
     match function_body(cli, "run") {
         None => found.push("CLI run function missing"),
         Some(body) => found.extend(run_errors(&cli.compact(&body))),
     }
-    // The CLI file is excluded wholesale from the exit-hook textlint rules,
-    // so this is what keeps a hook out of every other function there: each
-    // hook name is one identifier in the file's code, the one inside the
-    // sealed finish_invocation. Counting names, not calls, also refuses a
-    // use-alias or a function-pointer pass.
-    for hook in ["emit_writer_counters", "emit_read_counters"] {
-        let named = cli
-            .code()
-            .iter()
-            .filter(|tok| cli.name(tok) == Some(hook))
-            .count();
-        if named != 1 {
-            found.push("CLI counter hooks are named only inside finish_invocation");
-        }
+    // The CLI file is excluded wholesale from the exit-hook textlint rule, so
+    // this is what keeps the call out of every other function there: the name
+    // is one identifier in the file's code, the one inside the sealed
+    // finish_invocation. Counting names, not calls, also refuses a
+    // function-pointer pass.
+    let named = cli
+        .code()
+        .iter()
+        .filter(|tok| cli.name(tok) == Some("emit_counters"))
+        .count();
+    if named != 1 {
+        found.push("CLI counter totals are emitted only inside finish_invocation");
     }
     found
 }
@@ -123,8 +122,8 @@ fn run_errors(code: &str) -> Vec<&'static str> {
     if code.matches("finish_invocation(").count() != 1 {
         found.push("CLI run must finalize exactly one dispatch");
     }
-    if code.contains("emit_writer_counters(") || code.contains("emit_read_counters(") {
-        found.push("CLI run counter hooks belong in finish_invocation");
+    if code.contains("emit_counters(") {
+        found.push("CLI run counter totals belong in finish_invocation");
     }
     found
 }
@@ -242,15 +241,14 @@ fn probe_lock(dir: &Path) -> Probe {{
     #[test]
     fn a_hook_named_outside_finish_invocation_fails() {
         for extra in [
-            "fn other() { pbfhogg::write::emit_writer_counters(i); }",
-            "fn other() { pbfhogg::read::emit_read_counters(i); }",
-            "use pbfhogg::write::emit_writer_counters as flush;",
-            "fn other() { call(pbfhogg::read::emit_read_counters); }",
+            "fn other() { i.emit_counters(); }",
+            "fn other() { Invocation::emit_counters(i); }",
+            "fn other() { call(Invocation::emit_counters); }",
         ] {
             let changed = format!("{}{extra}", cli());
             assert!(!errors(&changed, &scratch()).is_empty(), "{extra}");
         }
-        let quoted = format!("{}const S: &str = \"emit_writer_counters(i)\";", cli());
+        let quoted = format!("{}const S: &str = \"i.emit_counters()\";", cli());
         assert_eq!(errors(&quoted, &scratch()), Vec::<&str>::new());
     }
 

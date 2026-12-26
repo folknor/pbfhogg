@@ -31,7 +31,7 @@
 //! requirement, not to mirror this file.
 //!
 //! Tests reach small configurations through the seams that already exist:
-//! `host::Resources` (`host::Fixed`) and `host::Parallelism` for worker counts
+//! `host::Resources` (`host::Fixed`) and `Parallelism` for worker counts
 //! (each command keeps its own minimum, and the parallel writer always runs
 //! its fixed pool), the engines' own parameters (`ordered_pool::PoolConfig`,
 //! the private `par_fold_blobs` budget and batch sizes), and crate-private

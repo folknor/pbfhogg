@@ -24,7 +24,7 @@ impl Scenario {
         self,
         input: &std::path::Path,
         host: &pbfhogg::host::Host,
-        run: impl FnOnce(&pbfhogg::read::input::PinnedInput, Self),
+        run: impl FnOnce(&pbfhogg::PinnedInput, Self),
     ) {
         #[cfg(unix)]
         {
@@ -37,7 +37,7 @@ impl Scenario {
                 }
                 Self::Path => None,
             };
-            let pin = pbfhogg::read::input::PinnedInput::pin_with_reopen_path(input, reopen, host)
+            let pin = pbfhogg::PinnedInput::pin_with_reopen_path(input, reopen, host)
                 .expect("pin input with injected reopen name");
             run(&pin, self);
         }
@@ -54,7 +54,7 @@ impl Scenario {
 #[cfg(unix)]
 #[test]
 fn injected_reopen_scenarios_verify_replacement_without_procfs() {
-    use pbfhogg::read::input::InputFile;
+    use pbfhogg::InputFile;
     for scenario in [Scenario::Pinned, Scenario::Path] {
         let scratch = crate::common::test_scratch();
         let input = scratch.child("input");
@@ -101,7 +101,7 @@ fn injected_reopen_name_must_identify_the_pinned_file() {
     let other = scratch.child("other");
     std::fs::write(&input, b"same bytes").expect("write input");
     std::fs::write(&other, b"same bytes").expect("write another inode");
-    let err = pbfhogg::read::input::PinnedInput::pin_with_reopen_path(
+    let err = pbfhogg::PinnedInput::pin_with_reopen_path(
         &input,
         Some(&other),
         &crate::common::test_host(),

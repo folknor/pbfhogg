@@ -56,7 +56,7 @@ fn write_osc(path: &Path, create: &[(i64, Option<&str>)], modify: &[(i64, Option
 /// build would be most of the run).
 fn merge(base: &Path, osc: &Path, output: &Path) -> pbfhogg::changes::ApplyChangesStats {
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        compression: pbfhogg::writer::Compression::None,
+        compression: pbfhogg::Compression::None,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     pbfhogg::changes::apply_changes(
@@ -261,8 +261,8 @@ fn a_large_value_shared_by_many_creates_fans_out() {
 /// alone it is a fraction of one.
 #[test]
 fn a_grown_survivor_beside_a_deleted_large_value_applies() {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
     const NODES: i64 = 20_000;
     let dir = crate::common::test_scratch();
@@ -316,7 +316,7 @@ fn a_grown_survivor_beside_a_deleted_large_value_applies() {
     std::fs::write(&osc, xml).unwrap();
 
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        compression: pbfhogg::writer::Compression::None,
+        compression: pbfhogg::Compression::None,
         locations_on_ways: Some(pbfhogg::changes::LocationsOnWays::default()),
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
@@ -396,7 +396,7 @@ fn write_bare_osc(path: &Path, action: &str, id: i64, len: usize) {
 /// The merge's oversize refusal: its part and size.
 fn refusal(base: &Path, osc: &Path, output: &Path) -> (pbfhogg::OversizePart, u64) {
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        compression: pbfhogg::writer::Compression::None,
+        compression: pbfhogg::Compression::None,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     let Err(err) = pbfhogg::changes::apply_changes(

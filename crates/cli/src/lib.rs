@@ -38,8 +38,6 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use pbfhogg::CleanAttrs;
-use pbfhogg::ElementKind;
 use pbfhogg::geocode_index::builder::BuildConfig as GeocodeBuildConfig;
 use pbfhogg::geojson::{ExportFormat, ExportKinds, ExportOptions, LocateAndExportWaysOptions};
 use pbfhogg::inspect::{CountTagsOptions, TagCountOrder};
@@ -51,9 +49,8 @@ use pbfhogg::transform::{
     AddLocationsToWaysOptions, ConcatenateOptions, DegradeFlags, DegradeOptions, DropSpec,
     LocationIndex, MergeOptions, ReindexOptions, RenumberOptions, RepackOptions, SortOptions,
 };
-use pbfhogg::write::OutputBackend;
-use pbfhogg::writer::Compression;
-use pbfhogg::{ElementId, HeaderOverrides, TagExpression, TypeFilter};
+use pbfhogg::{CleanAttrs, ElementKind};
+use pbfhogg::{Compression, ElementId, HeaderOverrides, OutputBackend, TagExpression, TypeFilter};
 
 /// The failure exit statuses `pbfhogg` guarantees to callers. `0` and `1`
 /// are a completed command's answer and travel as [`Outcome`], never through
@@ -256,6 +253,15 @@ struct TmpDirArg {
     tmp_dir: Option<PathBuf>,
 }
 
+/// What `-O`/`--overwrite` asks of an output.
+const fn overwrite_policy(replace: bool) -> pbfhogg::Overwrite {
+    if replace {
+        pbfhogg::Overwrite::Replace
+    } else {
+        pbfhogg::Overwrite::Refuse
+    }
+}
+
 #[derive(Args)]
 struct OverwriteArg {
     /// Replace an output that already exists. Without it an existing output
@@ -266,7 +272,7 @@ struct OverwriteArg {
 
 impl OverwriteArg {
     const fn intent(&self) -> pbfhogg::Overwrite {
-        pbfhogg::Overwrite::from_flag(self.overwrite)
+        overwrite_policy(self.overwrite)
     }
 }
 
@@ -292,7 +298,7 @@ struct OverwriteOutputArg {
 
 impl OverwriteOutputArg {
     const fn intent(&self) -> pbfhogg::Overwrite {
-        pbfhogg::Overwrite::from_flag(self.overwrite)
+        overwrite_policy(self.overwrite)
     }
 
     /// The optional output, checked and staged before any work is done.
@@ -729,7 +735,7 @@ fn validate_osc_output(
     path: &[&str],
     output: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    pbfhogg::osc::output_is_gzip(output)
+    pbfhogg::changes::output_is_gzip(output)
         .map(|_| ())
         .map_err(|e| usage(path, e))
 }
@@ -1596,7 +1602,7 @@ enum Command {
         /// packed input (~228 k/blob) produces a Geofabrik-style packing.
         #[arg(
             long = "elements-per-blob",
-            default_value_t = pbfhogg::block_builder::DEFAULT_ELEMENT_CAP,
+            default_value_t = pbfhogg::write::DEFAULT_ELEMENT_CAP,
             value_parser = parse_element_cap
         )]
         elements_per_blob: std::num::NonZeroUsize,
@@ -1713,7 +1719,7 @@ enum Command {
         // The default is not an explicit value and does not trip `requires`.
         #[arg(
             long = "elements-per-blob",
-            default_value_t = pbfhogg::block_builder::DEFAULT_ELEMENT_CAP,
+            default_value_t = pbfhogg::write::DEFAULT_ELEMENT_CAP,
             value_parser = parse_element_cap,
             requires = "degrade_decode"
         )]
@@ -2636,11 +2642,11 @@ fn sniff_input_kind(
         // The pin's anchor itself is a read open there.
         return Err(std::io::Error::other("no anchored reopen"));
     }
-    let pin = pbfhogg::read::input::PinnedInput::pin(path, host).map_err(std::io::Error::other)?;
+    let pin = pbfhogg::PinnedInput::pin(path, host).map_err(std::io::Error::other)?;
     if !pin.reopens_through_procfs() {
         return Err(std::io::Error::other("no anchored reopen"));
     }
-    let open = pbfhogg::read::input::InputFile::open(&pin).map_err(std::io::Error::other)?;
+    let open = pbfhogg::InputFile::open(&pin).map_err(std::io::Error::other)?;
     let mut buf = [0u8; 4];
     // A file shorter than four bytes fails the read like any other error,
     // and every error leaves the kind to the extension rule. The read is
@@ -2677,7 +2683,7 @@ fn combine_expressions(
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut all = cli_args.to_vec();
     if let Some(path) = file {
-        let from_file = pbfhogg::tag_expr::read_expressions_file(path)?;
+        let from_file = pbfhogg::read_expressions_file(path)?;
         all.extend(from_file);
     }
     Ok(all)
@@ -3300,7 +3306,7 @@ pub fn run() -> process::ExitCode {
                     // FIFO or missing input is refused before a full -I pass. The
                     // same path given as the input and as -I is two inputs, each
                     // read from one file throughout.
-                    let input = pbfhogg::read::input::PinnedInput::pin(&file, &host)?;
+                    let input = pbfhogg::PinnedInput::pin(&file, &host)?;
                     if invert {
                         let options = RemoveByIdOptions {
                             compression: compression.compression,
@@ -3359,7 +3365,7 @@ pub fn run() -> process::ExitCode {
                     // before a full -I pass. The same path given as the input
                     // and as -I is two inputs, each read from one file
                     // throughout.
-                    let input = pbfhogg::read::input::PinnedInput::pin(&file, &host)?;
+                    let input = pbfhogg::PinnedInput::pin(&file, &host)?;
                     run_getparents(&input, output, sources, &options, &host)
                 }
                 Command::Extract {
@@ -3383,7 +3389,7 @@ pub fn run() -> process::ExitCode {
                     let strategy = extract_strategy(simple, smart);
                     let clean = clean_attrs(&clean);
                     let header = header.overrides();
-                    let overwrite = pbfhogg::Overwrite::from_flag(overwrite);
+                    let overwrite = overwrite_policy(overwrite);
                     if let Some(config_path) = config.as_deref() {
                         // The regions share one run with a writer of its
                         // own; `--direct-io` reaches its reads.
@@ -3726,8 +3732,7 @@ pub fn run() -> process::ExitCode {
         },
     );
 
-    pbfhogg::write::report_writer_degradations(&host);
-    host.report_io_degradations();
+    host.report_degradations();
     #[cfg(pbfhogg_test_hooks)]
     signals::test_hooks::write_count(&host.invocation);
     #[cfg(pbfhogg_test_hooks)]
@@ -3808,11 +3813,10 @@ pub fn run() -> process::ExitCode {
 // The closure owns dispatch's early returns. Both counter sets are emitted
 // after it returns, including refusals and cancellation, before reporting the
 // result or dropping the hotpath guard. This adds no probe, allocation or
-// branch to dispatch; it moves the existing two calls into one lifecycle.
+// branch to dispatch.
 fn finish_invocation<T>(invocation: &pbfhogg::host::Invocation, work: impl FnOnce() -> T) -> T {
     let result = work();
-    pbfhogg::write::emit_writer_counters(invocation);
-    pbfhogg::read::emit_read_counters(invocation);
+    invocation.emit_counters();
     result
 }
 
@@ -3831,7 +3835,7 @@ fn run_build_geocode_index(
     // permissions. Refusals happen here, before any work.
     let output = pbfhogg::geocode_index::builder::index_output_with_staging(
         output_dir,
-        pbfhogg::Overwrite::from_flag(overwrite),
+        overwrite_policy(overwrite),
         pbfhogg::Staging::dir(paths.staging_dir()),
         &host.diagnostics,
     )?;
@@ -3920,11 +3924,11 @@ fn run_check(
         .count()
         > 1
     {
-        Some(pbfhogg::read::input::PinnedInput::pin(path, host)?)
+        Some(pbfhogg::PinnedInput::pin(path, host)?)
     } else {
         None
     };
-    let input: pbfhogg::read::input::InputSource<'_> = pin.as_ref().map_or(path.into(), Into::into);
+    let input: pbfhogg::InputSource<'_> = pin.as_ref().map_or(path.into(), Into::into);
 
     // Run checks and collect results. The location check runs first: it
     // sizes its store from the memory the host reports available before it
@@ -4525,7 +4529,7 @@ fn run_locate_and_export_ways(
 fn export_to_file<T>(
     output: pbfhogg::Output,
     host: &pbfhogg::host::Host,
-    export: impl FnOnce(&mut pbfhogg::output::OutputWriter) -> pbfhogg::Result<T>,
+    export: impl FnOnce(&mut pbfhogg::OutputWriter) -> pbfhogg::Result<T>,
     summary: impl FnOnce(&T) -> std::io::Result<()>,
 ) -> pbfhogg::Result<()> {
     let output = output.bind(&host.invocation)?;
@@ -4594,7 +4598,7 @@ impl IdSources {
         let id_osm_pin = self
             .id_osm_file
             .as_deref()
-            .map(|path| pbfhogg::read::input::PinnedInput::pin(path, host))
+            .map(|path| pbfhogg::PinnedInput::pin(path, host))
             .transpose()?;
         let mut id_set = self.positional;
         if let Some(path) = self.id_file.as_deref() {
@@ -4746,11 +4750,12 @@ mod derive_clock_tests {
     #[allow(clippy::expect_used)]
     #[allow(clippy::disallowed_methods)] // test fixture files in scratch, not operator inputs or outputs
     fn fixed_instant_reaches_published_osc() {
-        use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
+        use pbfhogg::Compression;
         use pbfhogg::host::{
             Diagnostics, Executor, Fixed, Host, Invocation, NoProcessActions, PageCachePolicy,
         };
-        use pbfhogg::writer::{Compression, PbfWriter};
+        use pbfhogg::write::PbfWriter;
+        use pbfhogg::write::{BlockBuilder, HeaderBuilder, Metadata};
         use std::io::Read;
 
         let dir = pbfhogg_test_scratch::scratch();
@@ -4801,9 +4806,8 @@ mod derive_clock_tests {
                 invocation: Invocation::new(),
             };
             let osc = dir.path().join(format!("changes-{jobs}.osc.gz"));
-            let output =
-                pbfhogg::Output::new(&osc, pbfhogg::output::Overwrite::Refuse, &host.diagnostics)
-                    .expect("output");
+            let output = pbfhogg::Output::new(&osc, pbfhogg::Overwrite::Refuse, &host.diagnostics)
+                .expect("output");
             let scratch = pbfhogg::scratch::RunScratch::create(dir.path(), &host).expect("scratch");
             let mut clock_calls = 0;
             let outcome = super::run_derive_changes(
@@ -4895,7 +4899,7 @@ fn run_derive_changes(
 }
 
 fn run_getid(
-    input: &pbfhogg::read::input::PinnedInput,
+    input: &pbfhogg::PinnedInput,
     output: pbfhogg::Output,
     sources: IdSources,
     options: &SelectByIdOptions,
@@ -4914,7 +4918,7 @@ fn run_getid(
 }
 
 fn run_getparents(
-    input: &pbfhogg::read::input::PinnedInput,
+    input: &pbfhogg::PinnedInput,
     output: pbfhogg::Output,
     sources: IdSources,
     options: &SelectParentsOptions,
@@ -4927,7 +4931,7 @@ fn run_getparents(
 }
 
 fn run_removeid(
-    input: &pbfhogg::read::input::PinnedInput,
+    input: &pbfhogg::PinnedInput,
     output: pbfhogg::Output,
     sources: IdSources,
     options: &RemoveByIdOptions,
@@ -5245,7 +5249,12 @@ fn run_inspect(
             // token before each; decided before and after like every
             // read-only command.
             host.invocation.check()?;
-            let has_index = pbfhogg::has_indexdata_in(path, direct_io, host)?;
+            let options = pbfhogg::ProbeBlobIndexesOptions {
+                direct_reads: direct_io,
+            };
+            // A file without a data blob has none that lacks indexdata.
+            let has_index = pbfhogg::probe_blob_indexes(path, &options, host)?
+                .is_none_or(|blob| blob.indexdata);
             host.invocation.check()?;
             let mut out = output::buffered();
             let printed = if quiet {
@@ -5334,11 +5343,11 @@ fn run_inspect(
         return Ok(Outcome::Positive);
     }
     let pin = if nodes {
-        Some(pbfhogg::read::input::PinnedInput::pin(path, host)?)
+        Some(pbfhogg::PinnedInput::pin(path, host)?)
     } else {
         None
     };
-    let input: pbfhogg::read::input::InputSource<'_> = pin.as_ref().map_or(path.into(), Into::into);
+    let input: pbfhogg::InputSource<'_> = pin.as_ref().map_or(path.into(), Into::into);
     let report = pbfhogg::inspect::inspect_report(input, &request, host)?;
 
     // --nodes combined with other flags: run node stats, printed below.

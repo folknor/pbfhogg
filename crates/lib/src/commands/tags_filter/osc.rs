@@ -199,7 +199,7 @@ pub struct FilterChangesOptions {
     /// of it. `Auto` leaves that to
     /// [`Host::executor`](crate::host::Host::executor), which the work runs
     /// on. The output does not depend on it.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
 }
 
 /// Write the changes of a change file whose elements have matching tags.
@@ -303,11 +303,11 @@ pub(crate) fn filter_changes_to(
     input: &Path,
     output: &crate::output::BoundOutput,
     expressions: &[TagExpression],
-    parallelism: crate::host::Parallelism,
+    parallelism: crate::Parallelism,
     batching: stream::Batching,
     host: &crate::host::Entered<'_>,
 ) -> Result<FilterChangesStats> {
-    let is_gz = crate::osc::output_is_gzip(output.destination())?;
+    let is_gz = crate::osc::write::output_is_gzip(output.destination())?;
     if expressions.is_empty() {
         return Err(crate::Error::invalid_argument(
             "at least one tag expression is required",
@@ -535,9 +535,9 @@ fn finalize_current(
 #[cfg(test)]
 fn write_filtered_osc(output: &crate::output::BoundOutput, filtered: &FilteredOsc) -> Result<()> {
     // Framing follows the output name, the rule every OSC producer shares
-    // (`crate::osc::output_is_gzip`); the name was vetted before any work.
+    // (`crate::osc::write::output_is_gzip`); the name was vetted before any work.
     let out = output.writer()?;
-    let sink = if crate::osc::output_is_gzip(output.destination())? {
+    let sink = if crate::osc::write::output_is_gzip(output.destination())? {
         OscByteSink::Gz(Box::new(std::io::BufWriter::new(GzEncoder::new(
             out,
             flate2::Compression::fast(),
@@ -686,11 +686,11 @@ mod tests {
     ) -> Result<FilterChangesStats> {
         let mut host = crate::host::Host::for_tests();
         let parallelism = match schedule {
-            Schedule::Fixed(n) => crate::host::Parallelism::from_jobs(n),
+            Schedule::Fixed(n) => crate::Parallelism::from_jobs(n),
             Schedule::AutoAmbient => {
                 // Auto on the CLI's executor, rayon's ambient pool.
                 host.executor = crate::host::Executor::Ambient; // ambient-deliberate: the CLI's executor
-                crate::host::Parallelism::Auto
+                crate::Parallelism::Auto
             }
             Schedule::AutoCallerPool => {
                 let pool = rayon::ThreadPoolBuilder::new()
@@ -698,7 +698,7 @@ mod tests {
                     .build()
                     .map_err(|e| crate::Error::internal(e.to_string()))?;
                 host.executor = crate::host::Executor::Pool(std::sync::Arc::new(pool));
-                crate::host::Parallelism::Auto
+                crate::Parallelism::Auto
             }
         };
         // `filter_changes` at small batches, so a few hundred elements

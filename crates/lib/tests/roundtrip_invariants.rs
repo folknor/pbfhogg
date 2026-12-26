@@ -12,9 +12,8 @@ use crate::common::{
     TestMember, TestNode, TestRelation, TestWay, assert_elements_equivalent, generate_nodes,
     generate_relations, generate_ways, write_multi_block_test_pbf, write_test_pbf_sorted,
 };
-use pbfhogg::MemberId;
 use pbfhogg::transform::SortOptions;
-use pbfhogg::writer::Compression;
+use pbfhogg::{Compression, MemberId};
 use std::path::Path;
 
 /// Default backend with `force` set, at the given compression.
@@ -1033,7 +1032,7 @@ fn unindexed_diff_and_derive_report_later_faults_at_the_cursor() {
             let expected_site = (
                 Some(bad.as_path()),
                 Some(u64::try_from(*reported_blob).expect("fixture ordinal fits u64")),
-                Some(pbfhogg::blob::ByteOffset(
+                Some(pbfhogg::ByteOffset(
                     u64::try_from(frames[*reported_blob].frame_start)
                         .expect("fixture offset fits u64"),
                 )),

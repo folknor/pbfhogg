@@ -502,8 +502,8 @@ fn write_pbf_with_relation_blob_sizes(
     relations: &[TestRelation],
     rel_blob_sizes: &[usize],
 ) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
 
     let total: usize = rel_blob_sizes.iter().sum();
     assert_eq!(
@@ -662,8 +662,8 @@ fn write_low_pbf(path: &Path, nodes: &[TestNode], ways: &[LowWay]) {
 /// coordinates present in the wire data but the feature flag absent from the
 /// header must not cause repack to preserve (or otherwise expose) them.
 fn write_way_coords_pbf(path: &Path, nodes: &[TestNode], ways: &[LowWay], declare_low: bool) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
     let file = std::fs::File::create(path).expect("create file");
     let buf = std::io::BufWriter::with_capacity(256 * 1024, file);

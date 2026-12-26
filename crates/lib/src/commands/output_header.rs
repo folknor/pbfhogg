@@ -29,8 +29,8 @@
 //! field they name; an empty `--output-header` value omits that field.
 
 use crate::HeaderBlock;
-use crate::block_builder::HeaderBuilder;
-use crate::read::block::Feature;
+use crate::read::block::HeaderFeature;
+use crate::write::HeaderBuilder;
 
 use super::Result;
 use crate::commands::header_overrides::HeaderOverrides;
@@ -344,13 +344,13 @@ pub(crate) fn build(
         hb = hb.sorted();
     }
     if declared.locations_on_ways {
-        hb = hb.optional_feature(Feature::LOCATIONS_ON_WAYS);
+        hb = hb.optional_feature(HeaderFeature::LOCATIONS_ON_WAYS);
     }
     if declared.way_members {
-        hb = hb.optional_feature(Feature::WAY_MEMBERS_V1);
+        hb = hb.optional_feature(HeaderFeature::WAY_MEMBERS_V1);
     }
     if declared.shared_node_pins {
-        hb = hb.optional_feature(Feature::SHARED_NODE_PINS_V1);
+        hb = hb.optional_feature(HeaderFeature::SHARED_NODE_PINS_V1);
     }
 
     let bytes = overrides.apply(hb).build()?;
@@ -558,9 +558,9 @@ mod tests {
         header(
             HeaderBuilder::new()
                 .sorted()
-                .optional_feature(Feature::LOCATIONS_ON_WAYS)
-                .optional_feature(Feature::WAY_MEMBERS_V1)
-                .optional_feature(Feature::SHARED_NODE_PINS_V1),
+                .optional_feature(HeaderFeature::LOCATIONS_ON_WAYS)
+                .optional_feature(HeaderFeature::WAY_MEMBERS_V1)
+                .optional_feature(HeaderFeature::SHARED_NODE_PINS_V1),
         )
     }
 
@@ -850,7 +850,7 @@ mod tests {
             .replication_timestamp(1000)
             .replication_sequence_number(7)
             .optional_feature("x-custom")
-            .optional_feature(Feature::WAY_MEMBERS_V1)
+            .optional_feature(HeaderFeature::WAY_MEMBERS_V1)
             .build()
             .unwrap();
         let overrides = HeaderOverrides {

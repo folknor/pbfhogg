@@ -27,9 +27,8 @@ use crate::common::adversarial::{
 use crate::common::{TestMember, TestNode, TestRelation, TestWay, write_test_pbf};
 use crate::invoker::CliInvoker;
 use crate::invoker::EXIT_FAILED;
-use pbfhogg::MemberId;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
+use pbfhogg::{Compression, MemberId};
 
 const LAT: i32 = 550_000_000;
 const LON: i32 = 120_000_000;

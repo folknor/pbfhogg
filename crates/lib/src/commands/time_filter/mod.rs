@@ -136,7 +136,7 @@ pub fn parse_cutoff(text: &str) -> Result<i64> {
 /// element must have ascending numbers. An input whose header does not say
 /// that it has history must have each element once. Every element needs a
 /// timestamp, also those that are not written. The input is pinned for the
-/// run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// run: see [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// All blobs are decoded. Indexdata is not used, and input without any is
 /// accepted.
@@ -1499,7 +1499,7 @@ mod tests {
             std::io::BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
             Compression::default(),
         );
-        let mut header = crate::block_builder::HeaderBuilder::new().sorted();
+        let mut header = crate::write::HeaderBuilder::new().sorted();
         if history {
             header = header.historical();
         }
@@ -1913,9 +1913,7 @@ mod tests {
             std::io::BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
             Compression::None,
         );
-        let header = crate::block_builder::HeaderBuilder::new()
-            .sorted()
-            .historical();
+        let header = crate::write::HeaderBuilder::new().sorted().historical();
         writer.write_header(&header.build().unwrap()).unwrap();
         let mut bb = BlockBuilder::new();
         let ids = [100i64, 101, 102, 103];

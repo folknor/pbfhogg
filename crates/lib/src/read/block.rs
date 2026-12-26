@@ -11,18 +11,18 @@ use crate::error::{
     Result, new_stringtable_index_out_of_bounds, new_stringtable_utf8, new_wire_error,
 };
 use bytes::Bytes;
-use std;
 
-/// A feature name declared in an `OSMHeader`.
+/// The name of a feature that the header of a PBF declares.
 ///
-/// The associated constants own the spellings used by this crate. Converting
-/// from `&str` remains available for callers that preserve extension features
-/// unknown to pbfhogg. Any literal check must be scoped to feature declarations:
-/// wire fixtures and element diagnostics also contain some of these words.
+/// The constants are the names pbfhogg knows. A name it does not know, as
+/// another program's extension can have, is made from a `&str`.
+// The constants own the spellings used by this crate. A check for the literals
+// has to be scoped to feature declarations: wire fixtures and element
+// diagnostics also contain some of these words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Feature<'a>(&'a str);
+pub struct HeaderFeature<'a>(&'a str);
 
-impl<'a> Feature<'a> {
+impl<'a> HeaderFeature<'a> {
     /// Required feature identifying the OSM PBF schema version.
     pub const OSM_SCHEMA_V06: Self = Self("OsmSchema-V0.6");
 
@@ -50,7 +50,7 @@ impl<'a> Feature<'a> {
     }
 }
 
-impl<'a, 'b> From<&'b str> for Feature<'a>
+impl<'a, 'b> From<&'b str> for HeaderFeature<'a>
 where
     'b: 'a,
 {
@@ -116,9 +116,9 @@ impl WireHeaderBBox {
 /// is refused at parse: its blocks may mean something pbfhogg cannot read,
 /// and a rewrite would rebuild the header without the requirement.
 pub(crate) const SUPPORTED_REQUIRED_FEATURES: [&str; 3] = [
-    Feature::OSM_SCHEMA_V06.as_str(),
-    Feature::DENSE_NODES.as_str(),
-    Feature::HISTORICAL_INFORMATION.as_str(),
+    HeaderFeature::OSM_SCHEMA_V06.as_str(),
+    HeaderFeature::DENSE_NODES.as_str(),
+    HeaderFeature::HISTORICAL_INFORMATION.as_str(),
 ];
 
 /// Parsed HeaderBlock from protobuf wire format.
@@ -320,7 +320,7 @@ impl HeaderBlock {
     }
 
     /// PBF optional feature string indicating entities are sorted by type then ID.
-    pub const SORT_TYPE_THEN_ID: &str = Feature::SORT_TYPE_THEN_ID.as_str();
+    pub const SORT_TYPE_THEN_ID: &str = HeaderFeature::SORT_TYPE_THEN_ID.as_str();
 
     /// Returns `true` if the header declares `Sort.Type_then_ID`.
     pub fn is_sorted(&self) -> bool {
@@ -331,23 +331,23 @@ impl HeaderBlock {
     }
 
     /// PBF optional feature string indicating ways contain inline node coordinates.
-    pub const LOCATIONS_ON_WAYS: &str = Feature::LOCATIONS_ON_WAYS.as_str();
+    pub const LOCATIONS_ON_WAYS: &str = HeaderFeature::LOCATIONS_ON_WAYS.as_str();
 
     /// Optional feature declaring BlobHeader field-5 way-member bitmaps.
-    pub const WAY_MEMBERS_V1: &str = Feature::WAY_MEMBERS_V1.as_str();
+    pub const WAY_MEMBERS_V1: &str = HeaderFeature::WAY_MEMBERS_V1.as_str();
 
     /// Optional feature declaring Way field-20 shared-node pin bitmaps.
-    pub const SHARED_NODE_PINS_V1: &str = Feature::SHARED_NODE_PINS_V1.as_str();
+    pub const SHARED_NODE_PINS_V1: &str = HeaderFeature::SHARED_NODE_PINS_V1.as_str();
 
     /// PBF required feature identifying the OSM schema version.
-    pub const OSM_SCHEMA_V06: &str = Feature::OSM_SCHEMA_V06.as_str();
+    pub const OSM_SCHEMA_V06: &str = HeaderFeature::OSM_SCHEMA_V06.as_str();
 
     /// PBF required feature declaring dense node encoding.
-    pub const DENSE_NODES: &str = Feature::DENSE_NODES.as_str();
+    pub const DENSE_NODES: &str = HeaderFeature::DENSE_NODES.as_str();
 
     /// PBF required feature string indicating history metadata (`visible`) may
     /// be present on elements.
-    pub const HISTORICAL_INFORMATION: &str = Feature::HISTORICAL_INFORMATION.as_str();
+    pub const HISTORICAL_INFORMATION: &str = HeaderFeature::HISTORICAL_INFORMATION.as_str();
 
     /// Returns `true` if the header declares `LocationsOnWays`.
     pub fn has_locations_on_ways(&self) -> bool {
@@ -652,7 +652,7 @@ impl PrimitiveBlock {
     /// for a buffer longer than 256 MiB, the largest payload the block's
     /// `u32` offset tables can address. That is the decoder's limit, not the
     /// PBF format's: a decoded blob is capped at
-    /// [`MAX_BLOB_MESSAGE_SIZE`](crate::blob::MAX_BLOB_MESSAGE_SIZE) before
+    /// [`MAX_BLOB_MESSAGE_SIZE`](crate::MAX_BLOB_MESSAGE_SIZE) before
     /// it gets here.
     ///
     /// This eliminates the cross-thread `Box<[(u32, u32)]>` retention that caused
@@ -2749,7 +2749,7 @@ impl GroupProjection for ObservingLaterKinds {
 
 /// A per-way hook that runs inside block construction, for
 /// [`PrimitiveBlock::from_vec_projecting`] and
-/// [`Blob::to_primitiveblock_projecting`](crate::blob::Blob::to_primitiveblock_projecting).
+/// [`Blob::to_primitiveblock_projecting`](crate::Blob::to_primitiveblock_projecting).
 ///
 /// Construction validates each way's arrays and then calls [`way`](Self::way)
 /// with a [`ValidatedWay`] view, so a consumer can count, judge or decode a
@@ -2803,7 +2803,7 @@ impl<'a> ValidatedWay<'a> {
         self.ref_count
     }
 
-    /// The node references, as [`Way::refs`](crate::elements::Way::refs).
+    /// The node references, as [`Way::refs`](crate::Way::refs).
     pub fn refs(&self) -> super::elements::WayRefIter<'a> {
         super::elements::WayRefIter::delta_decoded(self.refs_data)
     }
@@ -2816,7 +2816,7 @@ impl<'a> ValidatedWay<'a> {
     }
 
     /// The inline node locations, as
-    /// [`Way::node_locations`](crate::elements::Way::node_locations).
+    /// [`Way::node_locations`](crate::Way::node_locations).
     pub fn node_locations(&self) -> super::elements::WayNodeLocationsIter<'a> {
         super::elements::WayNodeLocationsIter::framed(
             self.lat_data,
@@ -2828,7 +2828,7 @@ impl<'a> ValidatedWay<'a> {
     }
 
     /// The raw field-20 shared-node pin bitmap, as
-    /// [`Way::shared_node_pins`](crate::elements::Way::shared_node_pins).
+    /// [`Way::shared_node_pins`](crate::Way::shared_node_pins).
     /// Construction does not check it: whether the bytes mean anything, and
     /// whether their length is `ref_count().div_ceil(8)`, is for a reader of
     /// a file whose header declares `pbfhogg.SharedNodePins-v1` to judge.

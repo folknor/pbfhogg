@@ -192,7 +192,7 @@ pub(crate) enum MergeMode {
 /// are then read one at a time, each only once the one before it is written,
 /// so nothing is produced ahead of the head. `Auto` may, whatever it resolves
 /// to on this host.
-const fn stream_writes_scratch(input_count: usize, parallelism: crate::host::Parallelism) -> bool {
+const fn stream_writes_scratch(input_count: usize, parallelism: crate::Parallelism) -> bool {
     input_count > 1 && !matches!(parallelism.fixed(), Some(1))
 }
 
@@ -204,7 +204,7 @@ pub struct MergeChangesOptions {
     /// the host's cores and leaves the encoding to
     /// [`Host::executor`](crate::host::Host::executor). The output does not
     /// depend on it.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
 }
 
 impl MergeChangesOptions {
@@ -230,7 +230,7 @@ pub struct SimplifyChangesOptions {
     /// How much runs at once, as in [`MergeChangesOptions::parallelism`].
     /// The changes and their order do not depend on it, but where the output
     /// is split into sections does.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
 }
 
 /// Put several change files together into one, keeping every change.
@@ -381,7 +381,7 @@ fn merge_and_publish(
     inputs: &[&Path],
     output: impl crate::output::BindOutput,
     mode: MergeMode,
-    parallelism: crate::host::Parallelism,
+    parallelism: crate::Parallelism,
     host: &crate::host::Host,
 ) -> Result<MergeChangesStats> {
     let host = &host.enter()?;
@@ -407,13 +407,13 @@ pub(crate) fn merge_changes_to(
     inputs: &[&Path],
     output: &crate::output::BoundOutput,
     mode: &MergeMode,
-    parallelism: crate::host::Parallelism,
+    parallelism: crate::Parallelism,
     batching: stream::Batching,
     host: &crate::host::Entered<'_>,
 ) -> Result<MergeChangesStats> {
     // Gzip or plain XML is decided by the name the caller chose (never the
     // staging name), and a name that is neither is refused before any work.
-    let is_gz = crate::osc::output_is_gzip(output.destination())?;
+    let is_gz = crate::osc::write::output_is_gzip(output.destination())?;
     if inputs.is_empty() {
         return Err(crate::Error::invalid_argument(
             "at least one input OSC file is required",
@@ -1149,7 +1149,7 @@ mod tests {
         inputs: &[&Path],
         dest: &Path,
         mode: MergeMode,
-        parallelism: crate::host::Parallelism,
+        parallelism: crate::Parallelism,
         batching: stream::Batching,
         host: &crate::host::Entered<'_>,
     ) -> crate::Result<MergeChangesStats> {
@@ -1222,7 +1222,7 @@ mod tests {
             {
                 let name = if is_gz { "out.osc.gz" } else { "out.osc" };
                 let output = scratch.path().join(name);
-                let parallelism = crate::host::Parallelism::from_jobs(jobs);
+                let parallelism = crate::Parallelism::from_jobs(jobs);
                 // One worker reads the inputs one after another, so it is
                 // given no scratch: a spill there would be an error.
                 let run_dir = stream_writes_scratch(inputs.len(), parallelism)
@@ -1299,7 +1299,7 @@ mod tests {
                 &crate::host::Diagnostics::discard(),
             )?,
             MergeMode::Stream { scratch: None },
-            crate::host::Parallelism::from_jobs(2),
+            crate::Parallelism::from_jobs(2),
             &host.entered(),
         )?;
         assert_eq!(stats.changes_out, u64::try_from(count).unwrap_or(u64::MAX));
@@ -1374,7 +1374,7 @@ mod tests {
             &inputs,
             &reference,
             MergeMode::Stream { scratch: None },
-            crate::host::Parallelism::from_jobs(1),
+            crate::Parallelism::from_jobs(1),
             batching,
             &crate::host::Host::for_tests().entered(),
         )?;
@@ -1406,7 +1406,7 @@ mod tests {
                 &inputs,
                 &output,
                 &mode,
-                crate::host::Parallelism::from_jobs(2),
+                crate::Parallelism::from_jobs(2),
                 batching,
                 &host,
             )?;
@@ -1456,7 +1456,7 @@ mod tests {
     /// one worker and simplify need none.
     #[test]
     fn scratch_is_required_exactly_where_a_stream_merge_may_spill() {
-        use crate::host::Parallelism;
+        use crate::Parallelism;
         let scratch = crate::path_guard::tests::scratch();
         let missing = scratch.path().join("no-such-input.osc");
         let run = |inputs: &[&Path], mode: MergeMode, parallelism: Parallelism| {
@@ -1538,7 +1538,7 @@ mod tests {
                 )
                 .unwrap(),
                 mode,
-                crate::host::Parallelism::from_jobs(1),
+                crate::Parallelism::from_jobs(1),
                 &crate::host::Host::for_tests().entered(),
             )
             .unwrap();
@@ -1572,7 +1572,7 @@ mod tests {
             )?,
             &host.invocation,
         )?;
-        let is_gz = crate::osc::output_is_gzip(output)?;
+        let is_gz = crate::osc::write::output_is_gzip(output)?;
         let stream = build_simplify_stream(inputs, &host.invocation)?;
         write_simplified(
             &out,
@@ -1598,7 +1598,7 @@ mod tests {
             MergeMode::Simplify {
                 allow_version_regression,
             },
-            crate::host::Parallelism::from_jobs(jobs),
+            crate::Parallelism::from_jobs(jobs),
             small(8 << 10),
             &crate::host::Host::for_tests().entered(),
         )?;
@@ -1751,7 +1751,7 @@ mod tests {
             )
             .unwrap(),
             MergeMode::Stream { scratch: None },
-            crate::host::Parallelism::from_jobs(1),
+            crate::Parallelism::from_jobs(1),
             &crate::host::Host::for_tests().entered(),
         )
         .expect_err("a truncated input must be refused");
@@ -1790,7 +1790,7 @@ mod tests {
             )
             .unwrap(),
             MergeMode::Stream { scratch: None },
-            crate::host::Parallelism::from_jobs(1),
+            crate::Parallelism::from_jobs(1),
             &crate::host::Host::for_tests().entered(),
         )
         .expect_err("a truncated input must be refused");
@@ -1835,7 +1835,7 @@ mod tests {
             )
             .unwrap(),
             MergeMode::Stream { scratch: None },
-            crate::host::Parallelism::from_jobs(1),
+            crate::Parallelism::from_jobs(1),
             &crate::host::Host::for_tests().entered(),
         )
         .unwrap();

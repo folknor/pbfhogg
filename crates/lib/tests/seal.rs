@@ -73,8 +73,7 @@ fn run_cat(invocation: &Invocation) -> pbfhogg::Result<()> {
         &host,
     )
     .map(drop);
-    pbfhogg::write::emit_writer_counters(invocation);
-    pbfhogg::read::emit_read_counters(invocation);
+    invocation.emit_counters();
     result
 }
 

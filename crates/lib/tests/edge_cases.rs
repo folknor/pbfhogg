@@ -12,9 +12,9 @@
 use crate::common::{
     TestMember, TestNode, TestRelation, TestWay, read_normalized, write_test_pbf_sorted,
 };
-use pbfhogg::block_builder;
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobReader, BlobType, ElementReader, MemberId};
+
+use pbfhogg::write::PbfWriter;
+use pbfhogg::{BlobReader, BlobType, Compression, ElementReader, MemberId};
 
 // ---------------------------------------------------------------------------
 // Empty PBF (header only, no data blobs)
@@ -24,7 +24,7 @@ fn write_empty_pbf(path: &std::path::Path) {
     let file = std::fs::File::create(path).expect("create file");
     let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
     let mut writer = PbfWriter::new(buf, Compression::default());
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .sorted()
         .build()
         .expect("build header");
@@ -588,7 +588,7 @@ fn normalized_output_requires_header_and_complete_framing() {
     // any-error-deliberate: catches the helper's deliberate assertion panic
     assert!(std::panic::catch_unwind(|| read_normalized(&path)).is_err());
 
-    let mut block = block_builder::BlockBuilder::new();
+    let mut block = pbfhogg::write::BlockBuilder::new();
     block.add_node(1, 0, 0, [], None);
     {
         let file = std::fs::File::create(&path).expect("create headerless output");
@@ -621,13 +621,13 @@ fn normalized_output_requires_header_and_complete_framing() {
 fn write_order_control(path: &std::path::Path, elements: &[(u8, i64)]) {
     let file = std::fs::File::create(path).expect("create ordering control");
     let mut writer = PbfWriter::new(file, Compression::default());
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .sorted()
         .build()
         .expect("header");
     writer.write_header(&header).expect("write header");
     for &(kind, id) in elements {
-        let mut block = block_builder::BlockBuilder::new();
+        let mut block = pbfhogg::write::BlockBuilder::new();
         // Untagged on purpose: an id-0 element with no other content must
         // still be written and read back.
         let tags: [(&str, &str); 0] = [];

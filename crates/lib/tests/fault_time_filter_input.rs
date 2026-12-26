@@ -24,10 +24,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-use pbfhogg::read::input::InputSource;
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{Element, ElementReader, MemberId};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{Compression, Element, ElementReader, InputSource, MemberId};
 
 use crate::common::{out, out_replace};
 

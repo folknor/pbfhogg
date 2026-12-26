@@ -548,9 +548,10 @@ mod tests {
     use super::{
         LocateAndExportWaysOptions, LocateAndExportWaysStats, locate_and_export_ways, locate_capped,
     };
-    use crate::block_builder::{BlockBuilder, HeaderBuilder};
+    use crate::block_builder::BlockBuilder;
     use crate::commands::way_locations::test_host::sparse_test_host;
     use crate::tunables::AUTO_ANON_HEADROOM_BYTES;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
     use std::path::Path;
     use std::sync::atomic::Ordering::Relaxed;

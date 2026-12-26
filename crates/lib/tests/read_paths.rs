@@ -14,8 +14,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use pbfhogg::block_builder::{self, BlockBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, MemberData, Metadata, PbfWriter};
 use pbfhogg::{
     BlobFilter, BlobReader, BlobType, ByteOffset, Element, ElementReader, Info, MemberId,
 };
@@ -34,7 +34,7 @@ fn write_test_pbf_with_compression(path: &Path, compression: Compression) {
     let file = std::fs::File::create(path).unwrap();
     let mut writer = PbfWriter::new(file, compression);
 
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .bbox(9.0, 54.0, 13.0, 58.0)
         .build()
         .unwrap();
@@ -89,7 +89,7 @@ fn write_materialization_pbf(path: &Path, compression: Compression) {
     let file = std::fs::File::create(path).unwrap();
     let mut writer = PbfWriter::new(file, compression);
 
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .bbox(9.0, 54.0, 13.0, 58.0)
         .build()
         .unwrap();
@@ -1416,7 +1416,7 @@ fn write_sorted_pbf(path: &Path) {
     let file = std::fs::File::create(path).unwrap();
     let mut writer = PbfWriter::new(file, Compression::default());
 
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .bbox(9.0, 54.0, 13.0, 58.0)
         .sorted()
         .build()
@@ -1547,7 +1547,7 @@ fn sorted_flag_but_unsorted_nodes_is_delivered_in_file_order() {
     let file = std::fs::File::create(&path).unwrap();
     let mut writer = PbfWriter::new(file, Compression::default());
 
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .sorted()
         .build()
         .unwrap();

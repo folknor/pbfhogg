@@ -30,11 +30,9 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::read::input::InputSource;
 use pbfhogg::transform::{DegradeFlags, DegradeOptions, DropSpec, Reencode, Unsort};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, InputSource};
 
 use crate::common::{out, out_replace};
 
@@ -460,7 +458,7 @@ fn check_passthrough_route(route: Route) {
         pinned_cell::check(
             &cell,
             |host| {
-                let pin = pbfhogg::read::input::PinnedInput::pin(&input, host)?;
+                let pin = pbfhogg::PinnedInput::pin(&input, host)?;
                 run(route, &pin, out(&output), host)
             },
             |()| {

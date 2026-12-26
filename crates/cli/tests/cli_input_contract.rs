@@ -53,10 +53,11 @@ const OSC: &[u8] = b"<osmChange version=\"0.6\"><create>\
 
 /// A valid PBF holding only a header that declares a history file.
 fn write_history_header_only(path: &Path) {
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::PbfWriter;
     let file = std::fs::File::create(path).unwrap();
     let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::default());
-    let header = pbfhogg::block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .sorted()
         .historical()
         .build()
@@ -2337,7 +2338,7 @@ mod check_composition {
                 // subject (the pin's own unit tests in read/input.rs cover
                 // it), and the forced-path cells expect independently.
                 // library-deliberate: probes the host's reopen route
-                let procfs = pbfhogg::read::input::PinnedInput::pin(&input, &host)
+                let procfs = pbfhogg::PinnedInput::pin(&input, &host)
                     .expect("probe pin")
                     .reopens_through_procfs();
                 let (out, [fired, attempts, verified, refused, after_fired]) =

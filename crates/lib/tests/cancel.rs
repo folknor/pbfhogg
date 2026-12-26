@@ -8,17 +8,18 @@
 //! authoritative. Tokens are per invocation: tripping one stops only the runs
 //! that observe it.
 //!
-//! A registry gives every command module of the library fixture scenarios
-//! (and states the modes it leaves out). The source-policy rule
-//! `command_modules` holds the list of them to the module declarations; each
-//! module gets its own sweep tests. The mid-run sweep
+//! The `sweeps!` call at the end of the scenarios gives every operation of the
+//! library, a public function that takes a `&Host`, its scenarios, and says
+//! what they leave out. Each operation gets its own sweep tests. The
+//! source-policy rule `cancel_sweeps` holds the list to the public functions
+//! of the library, and each scenario to the operation it stands under; it
+//! wants the scenario functions plain, and says how. The mid-run sweep
 //! trips the token from the checkpoint hook at sampled checkpoint ordinals
 //! of each scenario, in process, so "mid-run" needs no signal and no timing.
-//! Module completeness is not entry or mode completeness: the registry
-//! names what each module's scenarios leave out.
+//! That every operation is swept does not mean that all its modes are.
 //!
-//! The same registry carries the thread-startup contract: a scoped thread
-//! spawn the OS refuses, at sampled spawn ordinals of each scenario, ends the
+//! The same scenarios carry the thread-startup contract: a scoped thread
+//! spawn the OS refuses, at sampled spawn ordinals of each, ends the
 //! run (no born thread left parked on a peer that never existed) with that
 //! refusal as a typed I/O error, publishing nothing.
 
@@ -125,8 +126,8 @@ const HISTORY_CUTOFF: i64 = 250;
 /// IDs repeat across seams, so neither kind's ID ranges are disjoint (and
 /// multi-extract's simple route classifies and writes them in two passes).
 fn write_history_pbf(path: &Path) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, Metadata, PbfWriter};
 
     const PER_BLOB: usize = 77;
     let file = std::fs::File::create(path).unwrap();
@@ -211,19 +212,84 @@ fn sort(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg
     .map(drop)
 }
 
-fn cat(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    let base = i.path("base.osm.pbf");
+fn concatenate(
+    i: &Inputs,
+    inputs: &[&str],
+    out: &Path,
+    host: &pbfhogg::host::Host,
+    options: &pbfhogg::transform::ConcatenateOptions,
+) -> pbfhogg::Result<()> {
+    let inputs: Vec<_> = inputs.iter().map(|name| i.path(name)).collect();
+    let inputs: Vec<_> = inputs.iter().collect();
     pbfhogg::transform::concatenate(
-        &[&base],
+        &inputs,
         crate::common::out(out.join("out.osm.pbf")),
-        &pbfhogg::transform::ConcatenateOptions {
-            type_filter: pbfhogg::TypeFilter {
-                nodes: true,
-                ways: true,
-                relations: false,
-            },
+        options,
+        host,
+    )
+    .map(drop)
+}
+
+fn concatenate_copies(
+    i: &Inputs,
+    out: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    let options = Default::default();
+    concatenate(i, &["base.osm.pbf", "meta.osm.pbf"], out, host, &options)
+}
+
+fn concatenate_two_kinds(
+    i: &Inputs,
+    out: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    let options = pbfhogg::transform::ConcatenateOptions {
+        type_filter: pbfhogg::TypeFilter {
+            nodes: true,
+            ways: true,
+            relations: false,
+        },
+        ..Default::default()
+    };
+    concatenate(i, &["base.osm.pbf"], out, host, &options)
+}
+
+fn concatenate_cleaned(
+    i: &Inputs,
+    out: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    let options = pbfhogg::transform::ConcatenateOptions {
+        clean: pbfhogg::CleanAttrs {
+            version: true,
             ..Default::default()
         },
+        ..Default::default()
+    };
+    concatenate(i, &["meta.osm.pbf"], out, host, &options)
+}
+
+/// The base and its changed version share most IDs, so that blobs are decoded
+/// and merged, not only copied.
+fn merge(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+    pbfhogg::transform::merge(
+        &[&i.path("base.osm.pbf"), &i.path("changed.osm.pbf")],
+        crate::common::out(out.join("out.osm.pbf")),
+        &Default::default(),
+        host,
+    )
+    .map(drop)
+}
+
+fn reindex(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+    pbfhogg::transform::reindex(
+        &i.path("raw.osm.pbf"),
+        crate::common::out(out.join("out.osm.pbf")),
+        &Default::default(),
         host,
     )
     .map(drop)
@@ -391,6 +457,19 @@ fn diff_of_kinds(
                 ..pbfhogg::changes::CompareOptions::default()
             },
             ..pbfhogg::changes::DiffOptions::default()
+        },
+        host,
+    )
+    .map(drop)
+}
+
+fn diff_stats(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+    pbfhogg::changes::diff_stats(
+        &i.path("base.osm.pbf"),
+        &i.path("changed.osm.pbf"),
+        &pbfhogg::changes::CompareOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(2),
+            ..Default::default()
         },
         host,
     )
@@ -773,6 +852,15 @@ fn removeid(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbf
     .map(drop)
 }
 
+fn read_ids_from_pbf(
+    i: &Inputs,
+    _: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    pbfhogg::subset::read_ids_from_pbf(&i.path("base.osm.pbf"), false, host).map(drop)
+}
+
 fn getparents(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
     pbfhogg::subset::select_parents(
         &i.path("base.osm.pbf"),
@@ -877,6 +965,15 @@ fn find_element(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> p
         host,
     )
     .map(drop)
+}
+
+fn probe_blob_indexes(
+    i: &Inputs,
+    _: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    pbfhogg::probe_blob_indexes(&i.path("base.osm.pbf"), &Default::default(), host).map(drop)
 }
 
 fn renumber(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
@@ -1006,13 +1103,12 @@ fn time_filter_history(
     .map(drop)
 }
 
-/// Coverage is by library command module, not CLI spelling.
-/// Library tests cannot depend on pbfhogg-cli (which depends on this library).
-/// Modes are declared here rather than inferred from scenario display names.
-struct CommandCoverage {
-    module: &'static str,
+/// An operation of the library, by its public path, and the scenarios that run
+/// it.
+struct Swept {
+    operation: &'static str,
     scenarios: Vec<Scenario>,
-    excluded_modes: &'static str,
+    left_out: &'static str,
 }
 
 struct Scenario {
@@ -1030,246 +1126,25 @@ fn light(mode: &'static str, run: Command) -> Scenario {
     }
 }
 
-fn tested(
-    module: &'static str,
-    scenarios: Vec<Scenario>,
-    excluded_modes: &'static str,
-) -> CommandCoverage {
-    CommandCoverage {
-        module,
-        scenarios,
-        excluded_modes,
+fn heavy(mode: &'static str, run: Command) -> Scenario {
+    Scenario {
+        mode,
+        run,
+        heavy: true,
     }
 }
 
-fn check_scenarios() -> Vec<Scenario> {
-    vec![
-        light("refs, relation members", check_refs),
-        light("index against payloads", check_index),
-        light("IDs, full duplicate sets", check_ids),
-        light("locations, LocationsOnWays input", check_locations),
-        light("default pair, indexed shared phases", check_pair_indexed),
-        light("default pair, unindexed single pass", check_pair_unindexed),
-    ]
-}
-
-fn export_scenarios() -> Vec<Scenario> {
-    vec![
-        light("GeoJSON sequence, all types, LocationsOnWays input", export),
-        light(
-            "GeoJSON sequence, ways located by the join",
-            locate_and_export_ways,
-        ),
-    ]
-}
-
-fn extract_scenarios() -> Vec<Scenario> {
-    vec![
-        light("single bbox, simple strategy", extract_simple),
-        light("single bbox, smart strategy", extract_smart),
-        light("multi-extract, simple, fused per kind", multi_simple),
-        light(
-            "multi-extract, cleaned simple, fused per kind",
-            multi_simple_cleaned,
-        ),
-        light(
-            "multi-extract, simple, classify and write passes (IDs repeat across seams)",
-            multi_simple_two_phase,
-        ),
-        light("multi-extract, complete-ways", multi_complete),
-        light("multi-extract, smart", multi_smart),
-    ]
-}
-
-fn command_registry() -> Vec<CommandCoverage> {
-    let mut registry = registry_head();
-    registry.extend(registry_tail());
-    registry
-}
-
-fn registry_head() -> Vec<CommandCoverage> {
-    vec![
-        tested(
-            "altw",
-            vec![
-                light("sparse, keep untagged, no prepass", altw_sparse),
-                Scenario {
-                    mode: "external, keep untagged, no prepass",
-                    run: altw_external,
-                    heavy: true,
-                },
-            ],
-            "Auto routing, inject prepass, missing-node tolerance and dropping untagged nodes are not exercised.",
-        ),
-        tested(
-            "apply_changes",
-            vec![light("default PBF base plus XML OSC", apply_changes)],
-            "LocationsOnWays and nondefault merge/write options are not exercised.",
-        ),
-        tested(
-            "cat",
-            vec![light(
-                "single input, explicit all-type filter, default write",
-                cat,
-            )],
-            "Multiple inputs, dedupe, cleaning and individual type filters are not exercised.",
-        ),
-        tested(
-            "check",
-            check_scenarios(),
-            "Shown missing-reference IDs, violation caps, location agreement, store budgets, and the unindexed pair's relations and duplicate rescan are not exercised.",
-        ),
-        tested(
-            "degrade",
-            vec![light("strip indexdata, header-only passthrough", degrade)],
-            "Reencoding (unsort, strip locations, drop IDs) and the tagdata edits are not exercised.",
-        ),
-        tested(
-            "diff",
-            vec![
-                light(
-                    "text diff, two jobs, include common, no type filter",
-                    diff_parallel,
-                ),
-                light("text diff, two jobs, relations only", diff_relations),
-                light(
-                    "derive XML gzip changes, two jobs, default flags",
-                    derive_changes,
-                ),
-            ],
-            "Serial execution, suppressed common, verbose and other derive options are not exercised.",
-        ),
-        tested(
-            "digest",
-            vec![light("full form, default flags", digest)],
-            "Other forms and nondefault flags are not exercised.",
-        ),
-    ]
-}
-
-fn registry_tail() -> Vec<CommandCoverage> {
-    vec![
-        tested(
-            "export",
-            export_scenarios(),
-            "Plain GeoJSON, type, expression, property and bbox selections, metadata, distrusted indexdata and missing-node tolerance are not exercised.",
-        ),
-        tested(
-            "extract",
-            extract_scenarios(),
-            "Polygons, complete-ways single extracts, cleaned single extracts and multi-extract on unsorted input are not exercised.",
-        ),
-        tested(
-            "getid",
-            vec![
-                light("getid, exact IDs, no reference completion", getid),
-                light("removeid, exact IDs", removeid),
-            ],
-            "Reference completion, found-ID reporting and ID lists read from a PBF are not exercised.",
-        ),
-        tested(
-            "getparents",
-            vec![light("node and way IDs, add self", getparents)],
-            "Parents without the queried objects are not exercised.",
-        ),
-        tested(
-            "inspect",
-            vec![
-                light("indexdata scan, blocks and ID ranges", inspect_indexed),
-                light("extended full decode", inspect_extended),
-                light("one value from the claims", inspect_get),
-                light("summary by decoding", summarize),
-                light("summary of the claims", summarize_blob_indexes),
-                light("header only", inspect_header),
-                light("node statistics, two jobs", measure_node_coordinates),
-                light("find one way", find_element),
-            ],
-            "Location diagnostics, distrusted metadata, direct reads and the get-key lookups are not exercised.",
-        ),
-        tested(
-            "merge_changes",
-            vec![
-                light(
-                    "stream, two jobs, two XML inputs, forced spill with test-hooks",
-                    merge_changes,
-                ),
-                light("simplify, two jobs, two XML inputs", simplify_changes),
-            ],
-            "Other job counts and compression/input variants are not exercised.",
-        ),
-        tested(
-            "renumber",
-            vec![light("external, IDs from one", renumber)],
-            "Other start IDs and nondefault write options are not exercised.",
-        ),
-        tested(
-            "repack",
-            vec![light("50 elements per blob", repack)],
-            "Nondefault write options are not exercised.",
-        ),
-        tested(
-            "sort",
-            vec![light("default options on sorted fixture", sort)],
-            "Forced sorting, external runs and nondefault sort/write options are not exercised.",
-        ),
-        tested(
-            "tags_count",
-            vec![light("every key, two jobs", tags_count)],
-            "Expressions, type filters, count bounds, sort orders and forced decode are not exercised.",
-        ),
-        tested(
-            "tags_filter",
-            vec![
-                light("PBF, direct matches only", tags_filter_direct),
-                light("PBF, add referenced, two jobs", tags_filter_referenced),
-                light("XML OSC input, two jobs", tags_filter_osc),
-            ],
-            "Inversion, tag removal and distrusted metadata are not exercised.",
-        ),
-        tested(
-            "time_filter",
-            vec![
-                light("snapshot path, cutoff after every timestamp", time_filter),
-                light(
-                    "history path, cutoff dropping versions across blob seams",
-                    time_filter_history,
-                ),
-            ],
-            "Snapshot cutoffs that drop elements and nondefault write options are not exercised.",
-        ),
-    ]
-}
-
-/// The swept modules are the registered ones, each with scenarios and a word on
-/// the modes they leave out. That no command module is missing from the
-/// `sweeps!` call is for the source-policy rule `command_modules`, which reads
-/// the declarations.
 #[test]
-fn every_swept_command_module_has_scenarios_and_names_what_they_leave_out() {
-    use std::collections::BTreeSet;
-
-    let registry = command_registry();
-    assert!(!registry.is_empty(), "no command module is swept");
-    let registered: BTreeSet<_> = registry.iter().map(|entry| entry.module).collect();
-    assert_eq!(registered.len(), registry.len(), "duplicate command module");
-    let swept: BTreeSet<_> = SWEPT
-        .iter()
-        .copied()
-        .filter(|module| *module != "geocode_builder")
-        .collect();
-    assert_eq!(swept.len() + 1, SWEPT.len(), "duplicate swept module");
-    assert_eq!(
-        swept, registered,
-        "a registered module without its sweep tests"
-    );
-    for entry in registry {
-        assert!(!entry.scenarios.is_empty(), "{}: no scenario", entry.module);
+fn every_scenario_has_a_mode_of_its_own_and_every_operation_says_what_is_left_out() {
+    let swept = swept();
+    assert!(!swept.is_empty(), "no operation is swept");
+    for entry in swept {
         assert!(
-            !entry.excluded_modes.trim().is_empty(),
-            "{}: declare exclusions",
-            entry.module
+            !entry.left_out.trim().is_empty(),
+            "{}: say what its scenarios leave out",
+            entry.operation
         );
-        let modes: BTreeSet<_> = entry
+        let modes: std::collections::BTreeSet<_> = entry
             .scenarios
             .iter()
             .map(|scenario| scenario.mode)
@@ -1278,97 +1153,230 @@ fn every_swept_command_module_has_scenarios_and_names_what_they_leave_out() {
             modes.len(),
             entry.scenarios.len(),
             "{}: duplicate mode",
-            entry.module
+            entry.operation
         );
         assert!(modes.iter().all(|mode| !mode.trim().is_empty()));
     }
 }
 
-/// The scenarios of one swept module. Geocode's builder lives outside
-/// commands/, so it is swept as `geocode_builder`, not a command-module
-/// inventory member. Its single indexed-fixture build permits unindexed
-/// input and excludes unindexed fixtures and nondefault build policies.
-fn scenarios(module: &str) -> Vec<Scenario> {
-    if module == "geocode_builder" {
-        return vec![light(
-            "indexed fixture, allow unindexed, default policies",
-            geocode,
-        )];
-    }
-    command_registry()
-        .into_iter()
-        .find(|entry| entry.module == module)
-        .map(|entry| entry.scenarios)
-        .unwrap_or_else(|| panic!("{module} is not in the command registry"))
-}
-
-/// Each swept module gets its own sweep tests, so a test's time is
-/// one module's scenarios, not the whole registry's, under the fixed
-/// per-test watchdog. `SWEPT` is checked against the registry.
+/// Declares what is swept, `swept`, and gives each operation its own sweep
+/// tests, so a test's time is one operation's scenarios, not all of them,
+/// under the fixed per-test watchdog. A `heavy` scenario takes a descriptor
+/// ticket of its own.
 macro_rules! sweeps {
-    ($($module:ident),* $(,)?) => {
-        const SWEPT: &[&str] = &[$(stringify!($module)),*];
-        $(
-            mod $module {
+    ($(
+        $group:ident = $module:path {
+            $($operation:ident: $left_out:literal => [
+                $($weight:ident $mode:literal => $run:ident),* $(,)?
+            ];)*
+        }
+    )*) => {
+        fn swept() -> Vec<Swept> {
+            vec![$($(Swept {
+                operation: concat!(stringify!($module), "::", stringify!($operation)),
+                scenarios: vec![$($weight($mode, $run)),*],
+                left_out: $left_out,
+            }),*),*]
+        }
+
+        $(mod $group {
+            $(mod $operation {
+                const OPERATION: &str =
+                    concat!(stringify!($module), "::", stringify!($operation));
+
                 #[test]
                 fn a_tripped_token_stops_it_before_it_starts() {
-                    super::sweep_before_start(module_path!(), stringify!($module));
+                    super::super::sweep_before_start(module_path!(), OPERATION);
                 }
 
                 #[cfg(pbfhogg_test_hooks)]
                 #[test]
                 fn a_token_tripped_at_sampled_ordinals_cancels_or_follows_a_decision() {
-                    super::sweep_sampled_ordinals(module_path!(), stringify!($module));
+                    super::super::sweep_sampled_ordinals(module_path!(), OPERATION);
                 }
 
                 #[cfg(pbfhogg_test_hooks)]
                 #[test]
                 fn the_census_is_empty_at_observed_checkpoints() {
-                    super::sweep_census(module_path!(), stringify!($module));
+                    super::super::sweep_census(module_path!(), OPERATION);
                 }
 
                 #[cfg(pbfhogg_test_hooks)]
                 #[test]
                 fn a_refused_thread_spawn_ends_the_run_with_an_io_error() {
-                    super::sweep_spawn_refusals(module_path!(), stringify!($module));
+                    super::super::sweep_spawn_refusals(module_path!(), OPERATION);
                 }
-            }
-        )*
+            })*
+        })*
     };
 }
 
-sweeps!(
-    altw,
-    apply_changes,
-    cat,
-    check,
-    degrade,
-    diff,
-    digest,
-    export,
-    extract,
-    getid,
-    getparents,
-    inspect,
-    merge_changes,
-    renumber,
-    repack,
-    sort,
-    tags_count,
-    tags_filter,
-    time_filter,
-    geocode_builder,
-);
+sweeps! {
+    changes = pbfhogg::changes {
+        apply_changes: "LocationsOnWays and nondefault merge/write options." => [
+            light "default PBF base plus XML OSC" => apply_changes,
+        ];
+        merge_changes: "Other job counts, one input, and compression/input variants." => [
+            light "two jobs, two XML inputs, forced spill with test-hooks" => merge_changes,
+        ];
+        simplify_changes: "Other job counts and compression/input variants." => [
+            light "two jobs, two XML inputs" => simplify_changes,
+        ];
+        filter_changes: "Other job counts and compression/input variants." => [
+            light "XML OSC input, two jobs" => tags_filter_osc,
+        ];
+        diff: "Serial execution, suppressed common and verbose." => [
+            light "two jobs, include common, all types" => diff_parallel,
+            light "two jobs, relations only" => diff_relations,
+        ];
+        diff_stats: "Serial execution and a type filter." => [
+            light "two jobs, all types" => diff_stats,
+        ];
+        derive_changes: "Serial execution and nondefault options." => [
+            light "XML gzip changes, two jobs, default flags" => derive_changes,
+        ];
+    }
+    subset = pbfhogg::subset {
+        extract: "Polygons, complete ways and cleaning." => [
+            light "bbox, simple strategy" => extract_simple,
+            light "bbox, smart strategy" => extract_smart,
+        ];
+        extract_many: "Polygons and unsorted input." => [
+            light "simple, fused per kind" => multi_simple,
+            light "cleaned simple, fused per kind" => multi_simple_cleaned,
+            light "simple, classify and write passes (IDs repeat across seams)" => multi_simple_two_phase,
+            light "complete ways" => multi_complete,
+            light "smart" => multi_smart,
+        ];
+        select_by_id: "Reference completion and found-ID reporting." => [
+            light "exact IDs, no reference completion" => getid,
+        ];
+        remove_by_id: "Nondefault write options." => [
+            light "exact IDs" => removeid,
+        ];
+        read_ids_from_pbf: "Input without indexdata." => [
+            light "every kind" => read_ids_from_pbf,
+        ];
+        select_parents: "Parents without the queried objects." => [
+            light "node and way IDs, add self" => getparents,
+        ];
+        filter_by_tags: "Inversion, tag removal and distrusted indexes." => [
+            light "direct matches only" => tags_filter_direct,
+            light "add referenced, two jobs" => tags_filter_referenced,
+        ];
+        snapshot_at: "Snapshot cutoffs that drop elements and nondefault write options." => [
+            light "snapshot path, cutoff after every timestamp" => time_filter,
+            light "history path, cutoff dropping versions across blob seams" => time_filter_history,
+        ];
+    }
+    transform = pbfhogg::transform {
+        concatenate: "Repair and input without indexdata." => [
+            light "two inputs, blobs copied" => concatenate_copies,
+            light "nodes and ways only" => concatenate_two_kinds,
+            light "versions cleaned" => concatenate_cleaned,
+        ];
+        merge: "Inputs that do not overlap and input without indexdata." => [
+            light "two overlapping inputs" => merge,
+        ];
+        reindex: "Extension blobs and nondefault write options." => [
+            light "input without indexdata" => reindex,
+        ];
+        sort: "Forced sorting, external runs and nondefault sort/write options." => [
+            light "default options on sorted fixture" => sort,
+        ];
+        renumber: "Other start IDs and nondefault write options." => [
+            light "external, IDs from one" => renumber,
+        ];
+        repack: "Nondefault write options." => [
+            light "50 elements per blob" => repack,
+        ];
+        degrade: "Reencoding (unsort, strip locations, drop IDs) and the tagdata edits." => [
+            light "strip indexdata, header-only passthrough" => degrade,
+        ];
+        add_locations_to_ways: "Auto routing, inject prepass, missing-node tolerance and dropping untagged nodes." => [
+            light "sparse, keep untagged, no prepass" => altw_sparse,
+            heavy "external, keep untagged, no prepass" => altw_external,
+        ];
+    }
+    inspect = pbfhogg::inspect {
+        check_ids: "Violation caps, bitmap mode and distrusted indexes." => [
+            light "full duplicate sets" => check_ids,
+        ];
+        check_references: "Shown missing IDs and distrusted indexes." => [
+            light "relation members" => check_refs,
+        ];
+        check_ids_and_references: "The unindexed pair's relations and duplicate rescan." => [
+            light "indexed shared phases" => check_pair_indexed,
+            light "unindexed single pass" => check_pair_unindexed,
+        ];
+        check_blob_indexes: "Violation caps." => [
+            light "against payloads" => check_index,
+        ];
+        check_way_locations: "Violation caps, agreement of locations and store budgets." => [
+            light "LocationsOnWays input" => check_locations,
+        ];
+        digest: "Other forms and nondefault flags." => [
+            light "full form, default flags" => digest,
+        ];
+        count_tags: "Expressions, type filters, count bounds, sort orders and forced decode." => [
+            light "every key, two jobs" => tags_count,
+        ];
+        summarize: "Nondefault options." => [
+            light "by decoding" => summarize,
+        ];
+        summarize_blob_indexes: "A file without indexdata." => [
+            light "of the claims" => summarize_blob_indexes,
+        ];
+        find_element: "An element that is not there and distrusted indexes." => [
+            light "one way" => find_element,
+        ];
+        measure_node_coordinates: "Distrusted indexes." => [
+            light "two jobs" => measure_node_coordinates,
+        ];
+        inspect_report: "Location diagnostics, distrusted indexes and direct reads." => [
+            light "indexdata scan, blocks and ID ranges" => inspect_indexed,
+            light "extended full decode" => inspect_extended,
+        ];
+        inspect_get: "Keys that need a decode, and unindexed input." => [
+            light "one value from the claims" => inspect_get,
+        ];
+        inspect_header: "Direct reads." => [
+            light "header and size" => inspect_header,
+        ];
+    }
+    geojson = pbfhogg::geojson {
+        export: "Plain GeoJSON, type, expression, property and bbox selections, and metadata." => [
+            light "GeoJSON sequence, all types, LocationsOnWays input" => export,
+        ];
+        locate_and_export_ways: "Plain GeoJSON, selections, metadata and missing-node tolerance." => [
+            light "GeoJSON sequence" => locate_and_export_ways,
+        ];
+    }
+    builder = pbfhogg::geocode_index::builder {
+        build_geocode_index: "Unindexed fixtures and nondefault build policies." => [
+            light "indexed fixture, allow unindexed, default policies" => geocode,
+        ];
+    }
+    root = pbfhogg {
+        probe_blob_indexes: "Extension blobs before the first data blob, and direct reads." => [
+            light "indexed file" => probe_blob_indexes,
+        ];
+    }
+}
 
-/// Run `each` over the scenarios of `module`, named `module: mode`. Light
+/// Run `each` over the scenarios of `operation`, named `operation: mode`. Light
 /// scenarios share one set of inputs; a heavy one takes a ticket of its
 /// own and is skipped (environmentally) when not admitted. Collects every
 /// failure and fails the test once with all of them.
-fn sweep(test: &str, module: &str, mut each: impl FnMut(&str, Command, &Inputs) -> Vec<String>) {
+fn sweep(test: &str, operation: &str, mut each: impl FnMut(&str, Command, &Inputs) -> Vec<String>) {
     let light = Inputs::new();
     let mut failures = Vec::new();
-    for scenario in scenarios(module) {
-        let name = format!("{module}: {}", scenario.mode);
+    let entry = swept()
+        .into_iter()
+        .find(|entry| entry.operation == operation)
+        .expect("the operation of the test is swept");
+    for scenario in entry.scenarios {
+        let name = format!("{operation}: {}", scenario.mode);
         if scenario.heavy {
             // The heavy inputs end with the scenario, inside its ticket.
             let found = crate::common::with_heavy_ticket(1, test, |ticket| {
@@ -1447,9 +1455,9 @@ fn run_once(
     }
 }
 
-/// A token tripped before the call stops every scenario of `module`.
-fn sweep_before_start(test: &str, module: &str) {
-    sweep(test, module, |name, command, inputs| {
+/// A token tripped before the call stops every scenario of `operation`.
+fn sweep_before_start(test: &str, operation: &str) {
+    sweep(test, operation, |name, command, inputs| {
         let cancel = pbfhogg::host::Invocation::new();
         cancel.cancel();
         match run_once(name, command, inputs, cancel) {
@@ -1532,11 +1540,11 @@ fn checkpoint_sampling_has_a_strict_budget_and_includes_endpoints() {
     }
 }
 
-/// Sample fixture checkpoint ordinals for every scenario of `module`. Each
+/// Sample fixture checkpoint ordinals for every scenario of `operation`. Each
 /// reached target must cancel or report an already decided publication.
 #[cfg(pbfhogg_test_hooks)]
-fn sweep_sampled_ordinals(test: &str, module: &str) {
-    sweep(test, module, |name, command, inputs| {
+fn sweep_sampled_ordinals(test: &str, operation: &str) {
+    sweep(test, operation, |name, command, inputs| {
         let mut failures = Vec::new();
         let counter = pbfhogg::host::Invocation::new();
         counter.on_check(|_, _| {});
@@ -1572,13 +1580,13 @@ fn sweep_sampled_ordinals(test: &str, module: &str) {
     });
 }
 
-/// At observed checkpoints of every scenario of `module`, the census of
+/// At observed checkpoints of every scenario of `operation`, the census of
 /// issued outputs, writers, readers and buffers is empty. This cannot rule
 /// out a value issued and retired entirely between two observations.
 #[cfg(pbfhogg_test_hooks)]
-fn sweep_census(test: &str, module: &str) {
+fn sweep_census(test: &str, operation: &str) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    sweep(test, module, |name, command, inputs| {
+    sweep(test, operation, |name, command, inputs| {
         let mut failures = Vec::new();
         let token = pbfhogg::host::Invocation::new();
         let issued = std::sync::Arc::new(AtomicU64::new(0));
@@ -1605,7 +1613,7 @@ fn sweep_census(test: &str, module: &str) {
     });
 }
 
-/// Refuse sampled scoped thread spawns of every scenario of `module`, one
+/// Refuse sampled scoped thread spawns of every scenario of `operation`, one
 /// per run (`FaultPlan::scoped_spawn_refuse_at`), as the OS refusing the
 /// thread would. Each run that reaches its refusal must end - a run left
 /// with a born thread parked on a peer the refusal kept from existing hangs
@@ -1616,9 +1624,9 @@ fn sweep_census(test: &str, module: &str) {
 /// logical thread from run to run; a target the run did not reach is
 /// tolerated for that reason, but every scenario that spawns must refuse.
 #[cfg(pbfhogg_test_hooks)]
-fn sweep_spawn_refusals(test: &str, module: &str) {
+fn sweep_spawn_refusals(test: &str, operation: &str) {
     use std::sync::atomic::Ordering::SeqCst;
-    sweep(test, module, |name, command, inputs| {
+    sweep(test, operation, |name, command, inputs| {
         let counter = pbfhogg::host::Invocation::new();
         match run_once(name, command, inputs, counter.clone()) {
             Ok(false) => {}
@@ -1749,10 +1757,8 @@ fn a_decided_publication_completes() {
     let mut writer = output
         .pbf_writer(
             Default::default(),
-            &pbfhogg::block_builder::HeaderBuilder::new()
-                .build()
-                .unwrap(),
-            pbfhogg::write::OutputBackend::Buffered,
+            &pbfhogg::write::HeaderBuilder::new().build().unwrap(),
+            pbfhogg::OutputBackend::Buffered,
             &host,
         )
         .unwrap();
@@ -1796,8 +1802,7 @@ fn publication_refuses_once_the_token_is_tripped() {
 
 #[test]
 fn a_cancelled_pbf_writer_refuses_to_write_the_header() {
-    use pbfhogg::block_builder::HeaderBuilder;
-    use pbfhogg::writer::PbfWriter;
+    use pbfhogg::write::{HeaderBuilder, PbfWriter};
 
     let invocation = pbfhogg::host::Invocation::new();
     let mut writer =
@@ -1842,7 +1847,7 @@ fn a_publication_failure_after_the_decision_is_not_a_cancellation() {
     let output = crate::common::out(&dest).bind(&cancel).unwrap();
     cancel
         .faults()
-        .arm_publish_fault(pbfhogg::output::PublishFault::DirSync);
+        .arm_publish_fault(pbfhogg::test_hooks::PublishFault::DirSync);
     let mut writer = output.writer().unwrap();
     std::io::Write::write_all(&mut writer, b"data").unwrap();
     writer.finish().unwrap();

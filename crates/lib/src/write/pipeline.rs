@@ -61,7 +61,7 @@ pub(crate) enum OutputChunk {
     /// happened to keep its input alive, but nothing made them. An `Arc` costs
     /// one refcount per passthrough run and makes the guarantee structural.
     ///
-    /// The input travels with its path ([`InputFile`](crate::read::input::InputFile)),
+    /// The input travels with its path ([`InputFile`](crate::InputFile)),
     /// so a failed read or splice names the file and the byte range.
     CopyRange {
         in_file: crate::read::input::InputFile,

@@ -105,9 +105,9 @@ reader.for_each(|element| {
 ### Writing
 
 ```rust
-use pbfhogg::write::block_builder::{HeaderBuilder, BlockBuilder};
-use pbfhogg::write::writer::{PbfWriter, Compression};
+use pbfhogg::Compression;
 use pbfhogg::host::Executor;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 let header_bytes = HeaderBuilder::new()
     .bbox(9.0, 54.0, 13.0, 58.0)

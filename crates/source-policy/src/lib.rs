@@ -133,6 +133,8 @@ rules!(
     any_error,
     features,
     command_modules,
+    public_surface,
+    cancel_sweeps,
 );
 
 /// Every finding of every rule over the tree at `root`.

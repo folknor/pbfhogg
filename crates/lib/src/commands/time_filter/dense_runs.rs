@@ -6,12 +6,13 @@ use protohoggr::{encode_bytes_field, encode_varint, zigzag_decode_64, zigzag_enc
 
 use super::{OrderKey, SnapshotAtStats, select_snapshot_record};
 use crate::blob_meta::{BlobBbox, BlobIndex};
-use crate::block_builder::{BlockBuilder, DEFAULT_ELEMENT_CAP};
+use crate::block_builder::BlockBuilder;
 use crate::read::wire::{
     Cursor, PackedBoolIter, PackedInt32Iter, PackedSint64Iter, WIRE_LEN, WireDenseInfo,
     WireDenseNodes, WireGroup,
 };
 use crate::tunables::MAX_RETAINED_SCRATCH_CAPACITY;
+use crate::write::DEFAULT_ELEMENT_CAP;
 use crate::{DenseColumns, ElementKind, PrimitiveBlock, Result};
 
 #[derive(Default)]

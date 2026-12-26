@@ -60,7 +60,7 @@ mod reopen_cell;
 // that the sweep building one feature alone runs that feature's tests. A
 // module that compares commands of several groups needs them all; one that
 // tests the core beside a few commands is mounted always and gates those items
-// itself. `cancel` is the exception: it is the inventory of every command. The
+// itself. `cancel` is the exception: it is the inventory of every operation. The
 // `features` rule in `crates/source-policy` refuses any other gate on
 // `commands`; that a gate names no feature too many is for review.
 #[cfg(feature = "commands")]

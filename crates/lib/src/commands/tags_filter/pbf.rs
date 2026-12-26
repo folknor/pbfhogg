@@ -163,7 +163,7 @@ pub struct FilterByTagsOptions {
     /// [`Host::resources`](crate::host::Host::resources). The reading and
     /// writing beside them are not counted. The output does not depend on
     /// it.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
     /// Decode every blob, instead of trusting what its indexdata and its list
     /// of tag keys say it holds.
     ///
@@ -202,7 +202,7 @@ impl Default for FilterByTagsOptions {
         Self {
             references: References::Include,
             invert: false,
-            parallelism: crate::host::Parallelism::Auto,
+            parallelism: crate::Parallelism::Auto,
             distrust_blob_indexes: false,
             compression: Compression::default(),
             backend: None,
@@ -259,7 +259,7 @@ impl FilterByTagsOptions {
 ///
 /// The input can be in any order, and the output keeps it. The input is read
 /// in several passes, or in one with [`References::Omit`], and pinned for the
-/// run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// run: see [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// The filter can skip blobs that by their indexdata or their list of tag keys
 /// hold nothing it needs. Both are trusted unless
@@ -1551,7 +1551,7 @@ mod tests {
             Compression::default(),
         );
         writer
-            .write_header(&crate::block_builder::HeaderBuilder::new().build().unwrap())
+            .write_header(&crate::write::HeaderBuilder::new().build().unwrap())
             .unwrap();
         let mut block = BlockBuilder::new();
         block.add_node(1, 0, 0, [("amenity", "bench")], None);
@@ -1620,12 +1620,7 @@ mod tests {
             Compression::default(),
         );
         writer
-            .write_header(
-                &crate::block_builder::HeaderBuilder::new()
-                    .sorted()
-                    .build()
-                    .unwrap(),
-            )
+            .write_header(&crate::write::HeaderBuilder::new().sorted().build().unwrap())
             .unwrap();
         let meta = crate::block_builder::Metadata {
             version: 2,
@@ -1817,12 +1812,7 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::None);
         writer
-            .write_header(
-                &crate::block_builder::HeaderBuilder::new()
-                    .sorted()
-                    .build()
-                    .unwrap(),
-            )
+            .write_header(&crate::write::HeaderBuilder::new().sorted().build().unwrap())
             .unwrap();
         let mut nodes = BlockBuilder::new();
         nodes.add_node(1, 0, 0, [("amenity", "bench")], None);
@@ -1870,7 +1860,7 @@ mod tests {
             Compression::default(),
         );
         writer
-            .write_header(&crate::block_builder::HeaderBuilder::new().build().unwrap())
+            .write_header(&crate::write::HeaderBuilder::new().build().unwrap())
             .unwrap();
         let none = std::iter::empty::<(&str, &str)>;
         let mut block = BlockBuilder::new();
@@ -2017,7 +2007,7 @@ mod tests {
         let input = dir.path().join("member-way.pbf");
         let mut writer = PbfWriter::new(std::fs::File::create(&input).unwrap(), Compression::None);
         writer
-            .write_header(&crate::block_builder::HeaderBuilder::new().build().unwrap())
+            .write_header(&crate::write::HeaderBuilder::new().build().unwrap())
             .unwrap();
         let mut builder = BlockBuilder::new();
         builder.add_node(1, 0, 0, [], None);
@@ -2141,7 +2131,7 @@ mod tests {
         .unwrap();
         let options = FilterByTagsOptions {
             references: References::Omit,
-            parallelism: crate::host::Parallelism::from_jobs(1),
+            parallelism: crate::Parallelism::from_jobs(1),
             ..FilterByTagsOptions::default()
         };
         let stats =
@@ -2164,7 +2154,7 @@ mod tests {
             std::io::BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
             Compression::default(),
         );
-        let mut header = crate::block_builder::HeaderBuilder::new();
+        let mut header = crate::write::HeaderBuilder::new();
         if historical {
             header = header.historical();
         }

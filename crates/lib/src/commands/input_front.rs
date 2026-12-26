@@ -17,7 +17,7 @@
 //! that state, and the wrong advice on a pool does cost: altw external's
 //! run-reading stage 2 reads three times slower under the walker's
 //! `RANDOM` (`InputSource::open_random_access`). A command that pins its input opens this front, and every pass
-//! after it, from the [`PinnedInput`](crate::read::input::PinnedInput), so
+//! after it, from the [`PinnedInput`](crate::PinnedInput), so
 //! the separate descriptions are all of one file.
 
 use std::path::Path;
@@ -27,7 +27,8 @@ use crate::error::{Error, Result};
 use crate::file_reader::FileReader;
 use crate::frame::Frames;
 use crate::read::probe::{
-    front_frames, indexdata_policy, leading_header_frame, probe_to_first_data_blob,
+    counts_as_indexed, front_frames, indexdata_policy, leading_header_frame,
+    probe_to_first_data_blob,
 };
 
 /// Where a failure on the header frame sits: the input, blob 0, byte 0 (the
@@ -66,8 +67,8 @@ pub(crate) struct InputFront<'a> {
     /// The header frame's Blob payload, until [`Self::header`] decodes it.
     header_payload: Vec<u8>,
     header: Option<HeaderBlock>,
-    /// `(indexdata, tagdata)` of the first OsmData blob, once read.
-    hint: Option<(bool, bool)>,
+    /// Whether the first OsmData blob has indexdata, once read.
+    hint: Option<bool>,
 }
 
 impl<'a> InputFront<'a> {
@@ -128,19 +129,20 @@ impl<'a> InputFront<'a> {
     }
 
     /// Whether the first OsmData blob carries indexdata, the hint
-    /// [`has_indexdata`](crate::read::probe::has_indexdata) answers (a file with no data blob counts as
+    /// `probe_blob_indexes` answers (a file with no data blob counts as
     /// indexed). Read on the first call, which releases the descriptor.
     pub(crate) fn indexed(&mut self) -> Result<bool> {
-        if let Some((indexed, _)) = self.hint {
+        if let Some(indexed) = self.hint {
             return Ok(indexed);
         }
         let mut frames = self
             .frames
             .take()
             .ok_or_else(|| Error::internal("input front: reader released before the hint"))?;
-        let hint = probe_to_first_data_blob(&mut frames)?;
-        self.hint = Some(hint);
-        Ok(hint.0)
+        let first = probe_to_first_data_blob(&mut frames)?;
+        let indexed = counts_as_indexed(first.as_ref());
+        self.hint = Some(indexed);
+        Ok(indexed)
     }
 
     /// [`require_indexdata`](crate::read::probe::require_indexdata) on this front's hint: the same policy,
@@ -262,11 +264,11 @@ mod tests {
                 .unwrap_err();
             assert!(is_cut(&err), "force {force}: {err:?}");
         }
-        let err = crate::read::probe::has_indexdata(&path, false, &host.diagnostics).unwrap_err();
+        let err = crate::probe_blob_indexes(&path, &Default::default(), &host).unwrap_err();
         assert!(is_cut(&err), "{err:?}");
     }
 
-    /// A header-only file is indexed to the front, as to `has_indexdata`;
+    /// A header-only file is indexed to the front;
     /// a file opening with a data blob is the missing-header error.
     #[test]
     fn header_only_is_indexed_and_headerless_is_missing_header() {

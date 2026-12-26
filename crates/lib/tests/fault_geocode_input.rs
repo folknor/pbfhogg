@@ -24,10 +24,9 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::{Path, PathBuf};
 
-use pbfhogg::MemberId;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
 use pbfhogg::geocode_index::builder::{BuildConfig, BuildStats, build_geocode_index, index_output};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
+use pbfhogg::{Compression, MemberId};
 
 use crate::common::snapshot_dir;
 
@@ -147,7 +146,7 @@ struct Route {
 /// Build the index of `input` into `index_dir`, replacing what is there.
 fn run<'a>(
     route: Route,
-    input: impl Into<pbfhogg::read::input::InputSource<'a>>,
+    input: impl Into<pbfhogg::InputSource<'a>>,
     index_dir: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<BuildStats> {

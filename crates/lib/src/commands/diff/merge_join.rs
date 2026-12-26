@@ -1979,11 +1979,7 @@ mod tests {
         {
             let mut writer = PbfWriter::new(&mut pbf, Compression::None);
             writer
-                .write_header(
-                    &crate::block_builder::HeaderBuilder::new()
-                        .build()
-                        .expect("header"),
-                )
+                .write_header(&crate::write::HeaderBuilder::new().build().expect("header"))
                 .expect("write header");
             writer.flush().expect("flush");
         }

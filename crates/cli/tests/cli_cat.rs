@@ -388,8 +388,8 @@ fn write_pbf_with_header(
     bbox: (f64, f64, f64, f64),
     replication: (i64, i64, &str),
 ) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
     let (left, bottom, right, top) = bbox;
     let (timestamp, sequence, url) = replication;
@@ -1259,11 +1259,11 @@ fn write_sorted_pbf_with(
     path: &Path,
     node_id: i64,
     configure: impl FnOnce(
-        pbfhogg::block_builder::HeaderBuilder<'static>,
-    ) -> pbfhogg::block_builder::HeaderBuilder<'static>,
+        pbfhogg::write::HeaderBuilder<'static>,
+    ) -> pbfhogg::write::HeaderBuilder<'static>,
 ) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
     let header = configure(HeaderBuilder::new().sorted())
         .build()
@@ -1504,7 +1504,7 @@ fn cat_dedupe_counts_decoded_overlap_runs_as_observed() {
 /// range sits inside the node blob's and `--dedupe` decodes it in a node
 /// overlap run.
 fn write_dedupe_claim_fixture(dir: &Path, forge: bool) -> std::path::PathBuf {
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let honest = dir.join("honest.osm.pbf");
     let mut bb = BlockBuilder::new();
@@ -1580,7 +1580,7 @@ fn cat_dedupe_refuses_a_decoded_overlap_blob_its_claimed_range_misdescribes() {
 /// survives, whichever order the inputs come in.
 #[test]
 fn cat_dedupe_keeps_the_earliest_inputs_copy() {
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let write = |name: &str, lat: i32| {
@@ -1614,7 +1614,7 @@ fn cat_dedupe_keeps_the_earliest_inputs_copy() {
 /// of order.
 #[test]
 fn cat_dedupe_refuses_a_believed_blob_that_descends() {
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("in.osm.pbf");
@@ -1783,8 +1783,8 @@ fn passthrough_rejects_malformed_unindexed_payload() {
     let input = dir.path().join("malformed.pbf");
     let output = dir.path().join("output.pbf");
     let file = std::fs::File::create(&input).expect("create input");
-    let mut writer = pbfhogg::writer::PbfWriter::new(file, pbfhogg::writer::Compression::None);
-    let header = pbfhogg::block_builder::HeaderBuilder::new()
+    let mut writer = pbfhogg::write::PbfWriter::new(file, pbfhogg::Compression::None);
+    let header = pbfhogg::write::HeaderBuilder::new()
         .build()
         .expect("header");
     writer.write_header(&header).expect("write header");
@@ -2077,8 +2077,8 @@ fn block_layout(path: &Path) -> Vec<(&'static str, i64, i64, usize)> {
 /// Write a PBF whose header declares `features` (and `Sort.Type_then_ID`
 /// when `sorted`) and whose data blobs are `blocks`, each `(indexed, bytes)`.
 fn write_raw_block_pbf(path: &Path, sorted: bool, features: &[&str], blocks: &[(bool, Vec<u8>)]) {
-    use pbfhogg::block_builder::HeaderBuilder;
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{HeaderBuilder, PbfWriter};
 
     let mut hb = HeaderBuilder::new();
     if sorted {
@@ -2152,8 +2152,8 @@ fn data_blob_header_field(path: &Path, wanted: u64) -> Vec<bool> {
 #[test]
 fn passthrough_reencodes_unclassifiable_blocks_into_indexed_ones() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("unclassifiable.osm.pbf");
@@ -2383,7 +2383,7 @@ fn passthrough_reencode_keeps_unsorted_element_order() {
 #[test]
 fn merge_engine_places_blocks_no_single_index_describes() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("unclassifiable.osm.pbf");
@@ -2649,7 +2649,7 @@ fn merge_engine_reports_a_malformed_payload_as_itself() {
 #[test]
 fn sort_replaces_indexdata_it_found_false() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let honest = dir.path().join("honest.osm.pbf");
@@ -2702,7 +2702,7 @@ fn sort_replaces_indexdata_it_found_false() {
 #[test]
 fn sort_replaces_a_false_bbox_by_the_check_index_rule() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let honest = dir.path().join("honest.osm.pbf");
@@ -2805,7 +2805,7 @@ fn with_header_field(pbf: &[u8], frame: usize, field: u8, bytes: &[u8]) -> Vec<u
 #[test]
 fn sort_keeps_way_members_when_it_reframes_a_false_way_index() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let honest = dir.path().join("honest.osm.pbf");
@@ -2875,7 +2875,7 @@ fn passthrough_reencode_refuses_to_drop_a_declared_way_enrichment() {
     let mixed =
         |way: Vec<u8>| pb::block(&[vec![(2, pb::dense(&[(1, 1), (2, 1)], 8))], vec![(3, way)]]);
     let indexed_node = {
-        let mut bb = pbfhogg::block_builder::BlockBuilder::new();
+        let mut bb = pbfhogg::write::BlockBuilder::new();
         bb.add_node(100, 0, 0, [], None);
         bb.take().expect("take").expect("block").to_vec()
     };
@@ -2981,7 +2981,7 @@ fn run_reindex(input: &Path, output: &Path) -> crate::invoker::CliOutput {
 #[test]
 fn reindex_repairs_false_kind_claims_losslessly() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let honest = dir.path().join("honest.osm.pbf");
@@ -3048,7 +3048,7 @@ fn reindex_repairs_false_kind_claims_losslessly() {
 /// mode that tried to decode it would fail.
 #[test]
 fn only_reindex_keeps_a_frame_of_unknown_type() {
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let plain = dir.path().join("plain.osm.pbf");
@@ -3141,7 +3141,7 @@ fn only_reindex_keeps_a_frame_of_unknown_type() {
 #[test]
 fn reindex_counts_false_tagdata() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
-    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::write::BlockBuilder;
 
     let dir = crate::common::test_scratch();
     let honest = dir.path().join("honest.osm.pbf");
@@ -3538,8 +3538,8 @@ fn repair_refuses_what_the_merge_cannot_make_valid() {
 /// 0 is the in-range control at (0, 0). `plain` writes a plain Node message
 /// instead of a dense group.
 fn write_offset_node_pbf(path: &Path, plain: bool, lat_offset: u64) {
-    use pbfhogg::block_builder::HeaderBuilder;
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{HeaderBuilder, PbfWriter};
     fn varint(mut v: u64, out: &mut Vec<u8>) {
         while v >= 0x80 {
             out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);

@@ -13,7 +13,8 @@ use super::{
     read_osc_path,
 };
 use crate::Error;
-use crate::host::{Entered, ExecutorRef, Parallelism, Recorder};
+use crate::Parallelism;
+use crate::host::{Entered, ExecutorRef, Recorder};
 use crate::osc::interner::StringInterner;
 use crate::tunables::{
     APPLY_OSC_BATCH_BYTES, APPLY_OSC_INFLIGHT_BATCHES, APPLY_OSC_INFLIGHT_BYTES,

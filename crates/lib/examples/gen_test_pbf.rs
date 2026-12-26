@@ -1,15 +1,14 @@
 //! Generate the `crates/lib/tests/test.osm.pbf` fixture used by doc examples.
 
-use pbfhogg::MemberId;
-use pbfhogg::block_builder::{self, BlockBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{Compression, MemberId};
 use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test.osm.pbf"));
     let mut writer = PbfWriter::to_path_sync(path, Compression::default())?;
 
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .bbox(9.0, 54.0, 13.0, 58.0)
         .build()?;
     writer.write_header(&header)?;

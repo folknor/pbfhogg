@@ -118,6 +118,12 @@ impl Drop for AlignedBuffer {
 /// offset, and size to the file's direct I/O alignment. The final partial
 /// block is zero-padded and written, then `ftruncate` trims the file to the
 /// actual byte count.
+///
+/// Public only as the output type of
+/// [`PbfWriter::to_path_direct_sync`](super::PbfWriter::to_path_direct_sync);
+/// there is no public constructor. It belongs to no invocation: it holds
+/// nothing that keeps one from being sealed, and counts its writes nowhere.
+/// The first successful flush ends the file, and later writes are refused.
 pub struct DirectWriter {
     file: File,
     buf: AlignedBuffer,
@@ -148,21 +154,18 @@ enum State {
 }
 
 impl DirectWriter {
-    /// Open a file for writing with `O_DIRECT`.
+    /// Open a file for writing with `O_DIRECT`. The open is recorded into
+    /// `invocation`, which the writer does not keep.
     ///
     /// A filesystem that refuses `O_DIRECT` at open fails with
     /// `ErrorKind::PlatformUnsupported` (feature `direct-io`).
     /// A file whose reported alignment the buffers cannot keep is refused the
     /// same way.
-    pub fn create(path: &Path) -> crate::Result<Self> {
-        Self::create_in(path, None)
-    }
-
     pub(crate) fn create_in(
         path: &Path,
-        invocation: Option<&crate::host::Recorder>,
+        invocation: &crate::host::Recorder,
     ) -> crate::Result<Self> {
-        let (file, align) = crate::direct_io::create_for_write(path, invocation)?;
+        let (file, align) = crate::direct_io::create_for_write(path, Some(invocation))?;
         let buf = AlignedBuffer::new(IO_BUF_BYTES, align)?;
         Ok(Self {
             file,
@@ -408,7 +411,8 @@ mod tests {
     #[test]
     fn synchronous_pbf_writer_propagates_sticky_direct_flush_failure() {
         use crate::ErrorKind;
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let dir = crate::path_guard::tests::scratch();

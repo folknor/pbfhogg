@@ -206,7 +206,8 @@ pub(crate) fn direct_reads_supported(dir: &std::path::Path, portion: &str) -> bo
 /// discovered through the reader under test.
 #[allow(clippy::unwrap_used)]
 pub(crate) fn multi_blob_pbf(path: &std::path::Path) -> usize {
-    use crate::block_builder::{BlockBuilder, HeaderBuilder};
+    use crate::block_builder::BlockBuilder;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
     let mut bytes = Vec::new();
     let mut final_frame = 0;

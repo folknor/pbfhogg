@@ -70,6 +70,29 @@ if let Some(bbox) = reader.header().bbox() {
 
 `header().is_sorted()` returns `true` when the PBF declares `Sort.Type_then_ID`. The readers do not check the claim: elements are delivered in file order whatever the flag says.
 
+A reader of a file also has `file_metadata()`, with the size of the file. It asks the file that is open, so the answer belongs to the same file as the header, even if another one has taken its name since.
+
+### Looking for indexdata
+
+`probe_blob_indexes` tells from the first data blob whether a file has indexdata and lists of tag keys, before you start an operation that needs them:
+
+```rust
+use pbfhogg::ProbeBlobIndexesOptions;
+
+let probe = pbfhogg::probe_blob_indexes(
+    std::path::Path::new("input.osm.pbf"),
+    &ProbeBlobIndexesOptions::default(),
+    &host, // a pbfhogg::host::Host
+)?;
+match probe {
+    None => println!("no data blob"),
+    Some(blob) if blob.indexdata => println!("indexed"),
+    Some(_) => println!("needs a reindex"),
+}
+```
+
+That a blob has indexdata does not mean that it is true, and later blobs can differ. [Indexdata](./indexdata.md) says what it is for.
+
 ## Read modes
 
 | Method | Order | Use case |

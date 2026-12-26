@@ -27,9 +27,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element, MemberId};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, MemberId};
 
 use super::{
     FixtureFraming, TestMember, TestNode, TestRelation, TestWay, encode_fixture_blocks,

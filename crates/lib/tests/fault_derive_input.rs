@@ -28,7 +28,7 @@ use crate::reopen_cell;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use pbfhogg::read::input::{InputSource, PinnedInput};
+use pbfhogg::{InputSource, PinnedInput};
 
 use crate::common::{
     TestNode, generate_nodes, generate_nodes_with_negatives, generate_relations, generate_ways,

@@ -816,9 +816,8 @@ impl Ctx<'_> {
         let entry_us = self.fifo.now_us();
         let result = plan.command.execute(&env, &host);
         let return_us = self.fifo.now_us();
-        pbfhogg::write::emit_writer_counters(&invocation);
-        pbfhogg::read::emit_read_counters(&invocation);
-        pbfhogg::write::report_writer_degradations(&host);
+        invocation.emit_counters();
+        host.report_degradations();
         // The seal attempt, and its census kept as taken now, although the
         // call's values are dropped before the document is written.
         let seal = invocation.seal();

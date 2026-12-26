@@ -1,6 +1,6 @@
 //! Builder for the `OSMHeader` blob that starts every PBF file.
 
-use crate::read::block::Feature;
+use crate::read::block::HeaderFeature;
 use crate::read::wire_schema::{header_bbox, header_block};
 
 use crate::error::{Error, Result};
@@ -23,7 +23,7 @@ const DEFAULT_WRITING_PROGRAM: &str = concat!("pbfhogg/", env!("CARGO_PKG_VERSIO
 /// # Examples
 ///
 /// ```rust
-/// use pbfhogg::block_builder::HeaderBuilder;
+/// use pbfhogg::write::HeaderBuilder;
 ///
 /// // Minimal header (tests, quick scripts)
 /// let bytes = HeaderBuilder::new().build()?;
@@ -47,7 +47,7 @@ pub struct HeaderBuilder<'a> {
     replication_sequence_number: Option<i64>,
     replication_base_url: Option<&'a str>,
     source: Option<&'a str>,
-    optional_features: Vec<Feature<'a>>,
+    optional_features: Vec<HeaderFeature<'a>>,
     historical_information: bool,
     sorted: bool,
     writing_program: &'a str,
@@ -185,13 +185,13 @@ impl<'a> HeaderBuilder<'a> {
         self
     }
 
-    /// Add a known feature with its [`Feature`] constant, or an arbitrary
+    /// Add a known feature with its [`HeaderFeature`] constant, or an arbitrary
     /// extension feature string.
     ///
     /// For `Sort.Type_then_ID`, prefer the type-safe [`.sorted()`](Self::sorted)
     /// method instead.
     #[must_use]
-    pub fn optional_feature(mut self, feature: impl Into<Feature<'a>>) -> Self {
+    pub fn optional_feature(mut self, feature: impl Into<HeaderFeature<'a>>) -> Self {
         self.optional_features.push(feature.into());
         self
     }
@@ -213,7 +213,7 @@ impl<'a> HeaderBuilder<'a> {
     }
 
     /// Serialize the header into protobuf bytes suitable for
-    /// [`PbfWriter::write_header`](crate::writer::PbfWriter::write_header).
+    /// [`PbfWriter::write_header`](crate::write::PbfWriter::write_header).
     ///
     /// HeaderBlock fields: bbox (submessage, field 1),
     /// required_features (repeated string, field 4),

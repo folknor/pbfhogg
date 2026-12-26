@@ -78,9 +78,8 @@ use std::path::Path;
 
 use crate::cli_apply_changes::write_osc;
 use crate::invoker::CliInvoker;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element, MemberId};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, MemberId};
 
 /// `(lat, lon)` in decimicrodegrees.
 type Coord = (i32, i32);

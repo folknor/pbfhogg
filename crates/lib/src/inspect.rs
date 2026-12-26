@@ -49,9 +49,9 @@
 //! every element can be decoded, or makes sense.
 //!
 //! To call several operations on one file, pin it once with
-//! [`PinnedInput::pin`](crate::read::input::PinnedInput::pin) and give each the
+//! [`PinnedInput::pin`](crate::PinnedInput::pin) and give each the
 //! pin, so that none of them reads another file that has taken its place.
-//! [`PinnedInput`](crate::read::input::PinnedInput) says how far that goes. It
+//! [`PinnedInput`](crate::PinnedInput) says how far that goes. It
 //! does not help against changes to the file itself.
 //!
 //! # Errors

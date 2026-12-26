@@ -13,8 +13,8 @@
 use std::path::Path;
 
 use crate::invoker::{CliInvoker, CliOutput, EXIT_USAGE};
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 const EXIT_ANSWER_NEGATIVE: i32 = 1;
 const EXIT_ERROR: i32 = 2;

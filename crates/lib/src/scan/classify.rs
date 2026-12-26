@@ -3181,7 +3181,8 @@ mod tests {
 
     /// Write a PBF with `blobs` single-node OSMData blobs and return its path.
     fn write_many_blob_pbf(dir: &std::path::Path, blobs: usize) -> std::path::PathBuf {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let path = dir.join("many.osm.pbf");
@@ -3208,7 +3209,8 @@ mod tests {
     /// single-way blob, `pairs` of each, and return its path.
     #[cfg(pbfhogg_test_hooks)]
     fn write_mixed_blob_pbf(dir: &std::path::Path, pairs: usize) -> std::path::PathBuf {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let path = dir.join("mixed.osm.pbf");
@@ -3656,7 +3658,8 @@ mod tests {
 
     /// A node blob, then a way blob whose indexdata claims nodes.
     fn write_way_blob_claiming_nodes(dir: &std::path::Path) -> std::path::PathBuf {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let path = dir.join("lying.osm.pbf");
@@ -3884,7 +3887,8 @@ mod tests {
     /// those.
     #[test]
     fn an_unindexed_entry_carries_no_claim() {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let dir = crate::path_guard::tests::scratch();

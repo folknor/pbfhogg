@@ -11,9 +11,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
+use pbfhogg::Compression;
 use pbfhogg::transform::{DegradeFlags, DegradeOptions, Reencode};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 /// Nodes 1..=10 and three ways with inline coordinates, under a sorted
 /// header declaring `LocationsOnWays`; indexed when `indexed`.

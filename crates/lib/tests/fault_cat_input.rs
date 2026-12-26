@@ -28,14 +28,11 @@ use crate::reopen_cell;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use pbfhogg::CleanAttrs;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
 use pbfhogg::host::ProcessActions;
 use pbfhogg::process::{FdAllowance, FdReservation};
-use pbfhogg::read::input::PinnedInput;
 use pbfhogg::transform::{ConcatenateOptions, MergeOptions, concatenate, merge};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{MemberId, TypeFilter};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
+use pbfhogg::{CleanAttrs, Compression, MemberId, PinnedInput, TypeFilter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -221,7 +218,7 @@ fn inputs(route: Route) -> Inputs {
     Inputs { dir, paths }
 }
 
-fn run<'a, S: Into<pbfhogg::read::input::InputSource<'a>> + Copy>(
+fn run<'a, S: Into<pbfhogg::InputSource<'a>> + Copy>(
     route: Route,
     files: &[S],
     output: &Path,
@@ -309,7 +306,7 @@ fn check_target(route: Route, target: usize) {
             write_fixture(&replacement, replacement_fixture(route, target));
         },
         |(), step| {
-            let sources: Vec<pbfhogg::read::input::InputSource<'_>> = files
+            let sources: Vec<pbfhogg::InputSource<'_>> = files
                 .iter()
                 .map(|path| {
                     if *path == input.as_path() {
@@ -474,7 +471,7 @@ fn a_repeated_input_is_one_pin() {
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                         run(route, &files, &output, step.host)
                     } else {
-                        let pin = pbfhogg::read::input::InputSource::Pinned(step.pin);
+                        let pin = pbfhogg::InputSource::Pinned(step.pin);
                         run(route, &[pin, pin], &output, step.host)
                     }
                 },
@@ -588,8 +585,8 @@ fn descriptors_are_asked_for_per_pinned_input_and_refused_when_short() {
         let mut host = crate::common::test_host();
         host.process = std::sync::Arc::clone(&grant) as std::sync::Arc<dyn ProcessActions>;
         let sources = [
-            pbfhogg::read::input::InputSource::from(&pinned),
-            pbfhogg::read::input::InputSource::from(b),
+            pbfhogg::InputSource::from(&pinned),
+            pbfhogg::InputSource::from(b),
         ];
         let out = crate::common::out(&output);
         let result = if mode == Mode::Dedupe {

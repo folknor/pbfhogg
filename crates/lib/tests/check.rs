@@ -1117,8 +1117,8 @@ fn check_ids_names_the_first_lying_blob_in_file_order() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn checks_stop_on_a_late_partial_index_after_workers_start() {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
     let dir = crate::common::test_scratch();
     let path = dir.path().join("late-unindexed.osm.pbf");
@@ -1249,8 +1249,8 @@ fn write_unindexed_blobs(path: &std::path::Path, blobs: &[Blob<'_>]) {
 /// Write `blobs` in the given order, each with its indexdata when `indexed`,
 /// under a header that claims no sort order.
 fn write_blobs(path: &std::path::Path, blobs: &[Blob<'_>], indexed: bool) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
 
     let file = std::fs::File::create(path).expect("create fixture");
     let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::default());
@@ -1816,24 +1816,16 @@ fn an_unsupported_required_feature_refuses_every_reader() {
         "inspect",
     );
 
-    // The public first-data-blob probes decode the header too: they answer
-    // for a supported requirement and refuse an unsupported one.
-    let host = crate::common::test_host();
-    let diagnostics = pbfhogg::host::Diagnostics::discard();
-    assert!(pbfhogg::has_indexdata(&ok, false, &diagnostics).expect("ok probes"));
-    assert!(!pbfhogg::has_tagdata(&ok, false, &diagnostics).expect("ok probes"));
-    is_unsupported(
-        pbfhogg::has_indexdata(&bad, false, &diagnostics).map(drop),
-        "has_indexdata",
+    // The first-data-blob probe decodes the header too: it answers for a
+    // supported requirement and refuses an unsupported one.
+    let probe =
+        |path| pbfhogg::probe_blob_indexes(path, &Default::default(), &crate::common::test_host());
+    let first = probe(&ok).expect("ok probes");
+    assert!(
+        first.is_none(),
+        "a header alone has no data blob: {first:?}"
     );
-    is_unsupported(
-        pbfhogg::has_indexdata_in(&bad, false, &host).map(drop),
-        "has_indexdata_in",
-    );
-    is_unsupported(
-        pbfhogg::has_tagdata(&bad, false, &diagnostics).map(drop),
-        "has_tagdata",
-    );
+    is_unsupported(probe(&bad).map(drop), "probe_blob_indexes");
 }
 
 // ---------------------------------------------------------------------------

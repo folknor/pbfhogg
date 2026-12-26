@@ -523,7 +523,8 @@ Gaps no verifier covers:
 
 Whether a file is indexed is not a claim the file makes; commands infer it.
 
-- **The gate reads the first data blob only** (`has_indexdata`). An
+- **The gate reads the first data blob only** (`require_indexdata`, and for a
+  caller of the library `probe_blob_indexes`). An
   all-blob preflight was a measured regression across header-walking
   commands ([performance/README.md](performance/README.md), "TAINTED
   window"), so the probe stays first-blob-only. A header-only file counts as

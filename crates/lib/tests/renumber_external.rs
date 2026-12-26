@@ -637,7 +637,7 @@ fn renumber_nodes_and_ways_end_to_end() {
 /// metadata claims intact, and the output renumbers again.
 #[test]
 fn plain_nodes_and_zero_ref_ways_renumber_as_the_builder_writes_them() {
-    use pbfhogg::block_builder::{BlockBuilder, PartialMetadata};
+    use pbfhogg::write::{BlockBuilder, PartialMetadata};
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("input.osm.pbf");
@@ -1565,7 +1565,7 @@ fn a_way_block_the_rewrite_grows_past_the_limit_is_cut() {
             from,
             crate::common::out(to),
             &RenumberOptions {
-                compression: pbfhogg::writer::Compression::None,
+                compression: pbfhogg::Compression::None,
                 ..opts.clone()
             },
             &crate::common::test_host(),
@@ -1632,8 +1632,8 @@ fn a_way_that_fits_only_with_its_own_strings_is_cut_with_its_own_table() {
         ..default_opts()
     };
     for (name, compression) in [
-        ("none", pbfhogg::writer::Compression::None),
-        ("zlib", pbfhogg::writer::Compression::default()),
+        ("none", pbfhogg::Compression::None),
+        ("zlib", pbfhogg::Compression::default()),
     ] {
         let output = dir.path().join(format!("output-{name}.osm.pbf"));
         renumber(

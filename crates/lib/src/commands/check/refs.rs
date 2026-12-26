@@ -1248,11 +1248,11 @@ pub(super) fn finish(
 mod tests {
     use super::{CheckReferencesOptions, check_refs_inner, replay_nodes};
     use crate::ElementKind;
-    use crate::block_builder::HeaderBuilder;
     use crate::idset::IdSet;
     use crate::read::block::BlockBuffer;
     use crate::read::project_ids::{IdScratch, KindIds};
     use crate::read::wire_fixtures::{Group, block, dense, field_bytes, plain_node, relation, way};
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
 
     #[test]

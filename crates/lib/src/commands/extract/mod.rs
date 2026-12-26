@@ -695,7 +695,7 @@ fn parse_extract_geometry(
 /// with the same options, provided the header and the indexdata of the input
 /// are right. The input is read for all regions together, not once for each.
 /// The outputs are published together, once every extract is done; a failure
-/// before that publishes none. [`publication`](crate::publication) says what
+/// before that publishes none. [`Output`](crate::Output#the-contract) says what
 /// a failure while publishing can leave.
 ///
 /// With [`Overwrite::Replace`](crate::Overwrite::Replace) one of the outputs
@@ -1112,7 +1112,7 @@ fn output_facts(
 ///
 /// The input can be in any order, and the output keeps it. The input is read
 /// in several passes, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// With indexdata, blobs of nodes outside the region need not be read to
 /// find the nodes in it, and other blobs are read fewer times. The ways and
@@ -1395,7 +1395,7 @@ mod tests {
     /// The scoped fixture as one unindexed, unsorted blob holding every kind,
     /// ways first.
     fn write_scoped_mixed_fixture(path: &Path, discarded: bool) {
-        use crate::block_builder::HeaderBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::PbfWriter;
 
         let mut writer = PbfWriter::new(std::fs::File::create(path).unwrap(), Compression::None);
@@ -1409,7 +1409,8 @@ mod tests {
     }
 
     fn write_scoped_fixture(path: &Path, discarded: bool, indexed: bool, sorted: bool) {
-        use crate::block_builder::{HeaderBuilder, OwnedBlock};
+        use crate::block_builder::OwnedBlock;
+        use crate::write::HeaderBuilder;
         use crate::writer::PbfWriter;
 
         let mut writer = PbfWriter::new(std::fs::File::create(path).unwrap(), Compression::None);
@@ -1608,10 +1609,11 @@ mod tests {
     /// be selected by any strategy, single or multi-region.
     #[test]
     fn extract_never_places_a_deleted_node_record_in_a_region() {
-        use crate::block_builder::{HeaderBuilder, OwnedBlock};
+        use crate::block_builder::OwnedBlock;
         use crate::read::wire_fixtures::{
             Group, block, dense, field_bytes, field_varint, packed, way,
         };
+        use crate::write::HeaderBuilder;
         use crate::writer::PbfWriter;
 
         // Node 1's second version is deleted: written because its visible
@@ -1716,8 +1718,9 @@ mod tests {
     #[test]
     fn simple_admits_node_blobs_on_their_stored_box() {
         use crate::blob_meta::BlobBbox;
-        use crate::block_builder::{HeaderBuilder, OwnedBlock};
+        use crate::block_builder::OwnedBlock;
         use crate::read::wire_fixtures::{Group, block, dense, field_bytes, packed};
+        use crate::write::HeaderBuilder;
         use crate::writer::PbfWriter;
 
         // Blob X: node 42 v1, visible, inside. Blob Y: node 42 v2, deleted at

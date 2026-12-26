@@ -6,11 +6,11 @@
 use std::path::{Path, PathBuf};
 
 use pbfhogg::ErrorKind;
+use pbfhogg::PinnedInput;
 use pbfhogg::changes::{
     ApplyChangesOptions, ApplyChangesStats, CompareOptions, DiffOptions, FilterChangesOptions,
     apply_changes, diff, diff_stats, filter_changes,
 };
-use pbfhogg::read::input::PinnedInput;
 
 use crate::common::adversarial::forge_indexdata_range;
 use crate::common::{self, generate_nodes, write_multi_block_test_pbf};
@@ -169,7 +169,7 @@ fn apply_changes_refuses_a_base_moved_to_the_output_during_the_sync() {
     let base = PinnedBase::new();
     let (a, b) = (base.a.clone(), base.b.clone());
     base.host.invocation.faults().on_publish_step(move |step| {
-        if step == pbfhogg::output::PublishStep::StagedSynced {
+        if step == pbfhogg::test_hooks::PublishStep::StagedSynced {
             std::fs::rename(&a, &b).expect("rename");
         }
     });

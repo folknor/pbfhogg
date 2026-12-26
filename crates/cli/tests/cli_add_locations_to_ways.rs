@@ -530,8 +530,8 @@ fn keep_untagged_nodes() {
 /// with history needs `--keep-untagged-nodes`, whichever index is asked for.
 #[test]
 fn history_is_taken_only_with_every_node_version() {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, Metadata, PbfWriter};
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("history.osm.pbf");
@@ -2140,11 +2140,11 @@ fn plain_nodes_supply_coordinates_to_both_backends() {
     }
     let dir = crate::common::test_scratch();
     let input = dir.path().join("plain.osm.pbf");
-    let mut writer = pbfhogg::writer::PbfWriter::new(
+    let mut writer = pbfhogg::write::PbfWriter::new(
         std::fs::File::create(&input).expect("create input"),
-        pbfhogg::writer::Compression::default(),
+        pbfhogg::Compression::default(),
     );
-    let header = pbfhogg::block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .sorted()
         .build()
         .expect("header");
@@ -2167,7 +2167,7 @@ fn plain_nodes_supply_coordinates_to_both_backends() {
     writer
         .write_primitive_block(&block)
         .expect("write plain nodes");
-    let mut builder = pbfhogg::block_builder::BlockBuilder::new();
+    let mut builder = pbfhogg::write::BlockBuilder::new();
     builder.add_way(10, [("highway", "primary")], &[1, 2], None);
     writer
         .write_primitive_block(builder.take().expect("take").expect("way block"))

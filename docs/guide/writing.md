@@ -13,7 +13,7 @@ Writing a PBF file involves three components:
 Every PBF file starts with an `OsmHeader` blob. `HeaderBuilder` constructs it:
 
 ```rust
-use pbfhogg::write::block_builder::HeaderBuilder;
+use pbfhogg::write::HeaderBuilder;
 
 let header_bytes = HeaderBuilder::new()
     .bbox(9.0, 54.0, 13.0, 58.0)  // left, bottom, right, top
@@ -42,7 +42,7 @@ A header that carries metadata over from an input file is built by setting each 
 `BlockBuilder` accumulates OSM elements and serializes them into `PrimitiveBlock` protobuf bytes. It handles string table construction, delta encoding, and dense node packing automatically. Each block holds up to 8000 entities (matching osmium's limit), and each block contains a single element type.
 
 ```rust
-use pbfhogg::write::block_builder::BlockBuilder;
+use pbfhogg::write::BlockBuilder;
 
 let mut bb = BlockBuilder::new();
 ```
@@ -50,7 +50,7 @@ let mut bb = BlockBuilder::new();
 ### add_node
 
 ```rust
-use pbfhogg::write::block_builder::BlockBuilder;
+use pbfhogg::write::BlockBuilder;
 
 let mut bb = BlockBuilder::new();
 
@@ -69,7 +69,7 @@ bb.add_node(
 Tags are passed as anything implementing `IntoIterator<Item = (&str, &str)>`. Slices, arrays, and vectors of tuples all work:
 
 ```rust
-use pbfhogg::write::block_builder::BlockBuilder;
+use pbfhogg::write::BlockBuilder;
 
 let mut bb = BlockBuilder::new();
 
@@ -87,7 +87,7 @@ bb.add_node(3, 555_000_000, 124_000_000, tags, None);
 ### add_way
 
 ```rust
-use pbfhogg::write::block_builder::BlockBuilder;
+use pbfhogg::write::BlockBuilder;
 
 let mut bb = BlockBuilder::new();
 
@@ -105,7 +105,7 @@ bb.add_way(
 For PBFs with LocationsOnWays (embedded node coordinates in ways):
 
 ```rust
-use pbfhogg::write::block_builder::BlockBuilder;
+use pbfhogg::write::BlockBuilder;
 
 let mut bb = BlockBuilder::new();
 
@@ -122,7 +122,8 @@ bb.add_way_with_locations(
 ### add_relation
 
 ```rust
-use pbfhogg::write::block_builder::{BlockBuilder, MemberData, MemberId};
+use pbfhogg::write::{BlockBuilder, MemberData};
+use pbfhogg::MemberId;
 
 let mut bb = BlockBuilder::new();
 
@@ -143,7 +144,7 @@ bb.add_relation(
 `take()` serializes the accumulated elements and returns the block bytes. Returns `None` if the builder is empty. The builder is reset after `take()` and can be reused.
 
 ```rust
-use pbfhogg::write::block_builder::BlockBuilder;
+use pbfhogg::write::BlockBuilder;
 
 let mut bb = BlockBuilder::new();
 bb.add_node(1, 556_761_000, 125_683_000, [("name", "Copenhagen")], None);
@@ -162,7 +163,7 @@ if let Some(bytes) = bb.take()? {
 Optional metadata can be attached to any element:
 
 ```rust
-use pbfhogg::write::block_builder::{BlockBuilder, Metadata};
+use pbfhogg::write::{BlockBuilder, Metadata};
 
 let mut bb = BlockBuilder::new();
 
@@ -179,7 +180,7 @@ bb.add_node(1, 556_761_000, 125_683_000, [("name", "Copenhagen")], Some(&meta));
 
 ## PbfWriter
 
-`PbfWriter` handles blob framing, compression, and file output. It has pipelined constructors (`to_path`, `to_path_parallel`, `to_path_direct`, `to_path_uring`) and synchronous ones (`to_path_sync`, `new`).
+`PbfWriter` handles blob framing, compression, and file output. It has pipelined constructors (`to_path`, `to_path_parallel`, `to_path_direct`, `to_path_uring`) and synchronous ones (`to_path_sync`, `to_path_direct_sync`, `new`).
 
 The `to_path*` constructors write the path they are given, in place. To get the guarantees the commands give their outputs - an existing file refused unless replacing it was asked for, a symlink refused, nothing under the final name until the write has succeeded - write through a `pbfhogg::Output`:
 
@@ -212,9 +213,9 @@ Every decision is a row of `host.invocation.for_each_publication(...)`: its ordi
 Compresses blobs in parallel using rayon, with a dedicated writer thread that reorders results back into sequence order. `to_path_parallel` takes the same arguments and writes the blobs from a pool of threads, for output that a single writing thread cannot keep up with.
 
 ```rust
-use pbfhogg::write::block_builder::{HeaderBuilder, BlockBuilder};
-use pbfhogg::write::writer::{PbfWriter, Compression};
+use pbfhogg::Compression;
 use pbfhogg::host::Executor;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 let header_bytes = HeaderBuilder::new()
     .bbox(9.0, 54.0, 13.0, 58.0)
@@ -239,7 +240,7 @@ writer.flush()?;
 # Ok::<(), std::io::Error>(())
 ```
 
-After successful writes, `flush()` checks completion and reports deferred errors. The file-backed pipelines and `to_path_sync` also sync the file. A synchronous `PbfWriter::new` only calls the underlying `Write::flush`, which does not guarantee durability. Dropping a writer without flushing is cleanup only and reports nothing, including a missing tail.
+After successful writes, `flush()` checks completion and reports deferred errors. The file-backed pipelines, `to_path_sync` and `to_path_direct_sync` also sync the file. A synchronous `PbfWriter::new` only calls the underlying `Write::flush`, which does not guarantee durability. Dropping a writer without flushing is cleanup only and reports nothing, including a missing tail.
 
 ### Executor
 
@@ -247,9 +248,9 @@ Every pipelined constructor (`to_path`, `to_path_parallel`, `to_path_direct`, `t
 
 ```rust
 use std::sync::Arc;
+use pbfhogg::Compression;
 use pbfhogg::host::Executor;
-use pbfhogg::write::block_builder::HeaderBuilder;
-use pbfhogg::write::writer::{PbfWriter, Compression};
+use pbfhogg::write::{HeaderBuilder, PbfWriter};
 
 let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build()?);
 let header_bytes = HeaderBuilder::new().build()?;
@@ -281,9 +282,9 @@ However the writer ends - `flush()`, a write that reports the writer thread's fa
 Bypasses the page cache. Prevents cache pollution at planet scale (80 GB+ output). Requires the `linux-direct-io` feature and a real filesystem (not tmpfs). The path must be a regular file or absent: a FIFO, socket, device or directory is refused with `OutputError::NotAFile` before it is opened (the same holds for `to_path_uring`).
 
 ```rust
-use pbfhogg::write::writer::{PbfWriter, Compression};
-use pbfhogg::write::block_builder::HeaderBuilder;
+use pbfhogg::Compression;
 use pbfhogg::host::Executor;
+use pbfhogg::write::{HeaderBuilder, PbfWriter};
 
 let header_bytes = HeaderBuilder::new().build()?;
 let mut writer = PbfWriter::to_path_direct(
@@ -302,9 +303,9 @@ writer.flush()?;
 Uses io_uring `WriteFixed` with pre-registered page-aligned buffers. Requires the `linux-io-uring` feature and Linux 5.1+ with sufficient `RLIMIT_MEMLOCK`.
 
 ```rust
-use pbfhogg::write::writer::{PbfWriter, Compression};
-use pbfhogg::write::block_builder::HeaderBuilder;
+use pbfhogg::Compression;
 use pbfhogg::host::Executor;
+use pbfhogg::write::{HeaderBuilder, PbfWriter};
 
 let header_bytes = HeaderBuilder::new().build()?;
 let mut writer = PbfWriter::to_path_uring(
@@ -323,8 +324,8 @@ writer.flush()?;
 Compresses and writes on the calling thread into a file it creates, through a 256 KiB buffer it owns. `flush()` writes out the buffer and syncs the file, like the pipelined constructors. Useful when one thread drives many outputs at once, where a pipeline per output would multiply threads. No background threads, no rayon.
 
 ```rust
-use pbfhogg::write::block_builder::HeaderBuilder;
-use pbfhogg::write::writer::{PbfWriter, Compression};
+use pbfhogg::Compression;
+use pbfhogg::write::{HeaderBuilder, PbfWriter};
 
 let header_bytes = HeaderBuilder::new().sorted().build()?;
 let mut writer = PbfWriter::to_path_sync("output.osm.pbf".as_ref(), Compression::default())?;
@@ -334,13 +335,15 @@ writer.flush()?;
 # Ok::<(), std::io::Error>(())
 ```
 
+`to_path_direct_sync` takes the same arguments and writes with O_DIRECT. It needs what `to_path_direct` needs. Nothing can be written after its `flush()`.
+
 ### new - synchronous mode
 
 For tests, small PBFs, or any `Write` implementation (in-memory buffers, network streams). No background threads, no rayon.
 
 ```rust
-use pbfhogg::write::block_builder::{BlockBuilder, HeaderBuilder};
-use pbfhogg::write::writer::{PbfWriter, Compression};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 let header_bytes = HeaderBuilder::new().sorted().build()?;
 let mut buf = std::io::Cursor::new(Vec::new());
@@ -359,7 +362,7 @@ println!("Wrote {} bytes", pbf_bytes.len());
 # Ok::<(), std::io::Error>(())
 ```
 
-Note: with `new()` and `to_path_sync()`, you must call `write_header()` explicitly before writing data blocks. The pipelined constructors write the header automatically.
+Note: with `new()`, `to_path_sync()` and `to_path_direct_sync()`, you must call `write_header()` explicitly before writing data blocks. The pipelined constructors write the header automatically.
 
 ## Compression
 
@@ -383,7 +386,7 @@ Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg 
 
 | Method | Description |
 |--------|-------------|
-| `write_header(&[u8])` | Write the OsmHeader blob (`new` and `to_path_sync` only; the pipelined constructors do this automatically) |
+| `write_header(&[u8])` | Write the OsmHeader blob (`new`, `to_path_sync` and `to_path_direct_sync` only; the pipelined constructors do this automatically) |
 | `write_primitive_block(&[u8])` | Write an OSMData blob from serialized `PrimitiveBlock` bytes |
 | `write_raw(&[u8])` | Write pre-framed raw bytes (for blob passthrough without re-compression) |
 | `flush()` | Drain the pipeline and finalize the file. Must be called before dropping the writer. |
@@ -397,10 +400,9 @@ Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg 
 Reading a PBF, filtering ways, and writing the result:
 
 ```rust
-use pbfhogg::{ElementReader, Element};
-use pbfhogg::write::block_builder::{HeaderBuilder, BlockBuilder};
-use pbfhogg::write::writer::{PbfWriter, Compression};
+use pbfhogg::{Compression, Element, ElementReader};
 use pbfhogg::host::Executor;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 let reader = ElementReader::from_path("crates/lib/tests/test.osm.pbf")?;
 

@@ -23,7 +23,7 @@ use crate::pinned_cell::{self, Cell, Judged};
 use std::path::Path;
 
 use pbfhogg::inspect::{CheckIdsOptions, CheckOutcome, check_ids};
-use pbfhogg::read::input::{InputSource, PinnedInput};
+use pbfhogg::{InputSource, PinnedInput};
 
 use crate::common::{
     TestWay, generate_nodes, write_multi_block_non_indexed_pbf, write_multi_block_test_pbf,

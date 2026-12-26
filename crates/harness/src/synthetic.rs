@@ -8,10 +8,9 @@
 //! readers a library user gets, so, like a library user, they read a
 //! partially indexed file the commands would refuse.
 
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
 use pbfhogg::host::Host;
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element, ElementReader};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, ElementReader};
 use serde_json::{Value, json};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
@@ -327,11 +326,9 @@ fn encode_elements<W: Write>(
 #[allow(clippy::disallowed_methods)] // fixtures in test scratch
 mod tests {
     use super::{Counts, Reader, Writer, decode, encode};
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-    use pbfhogg::elements::MemberId;
     use pbfhogg::host::{Diagnostics, Executor, Fixed, Host, Invocation, NoProcessActions};
-    use pbfhogg::writer::{Compression, PbfWriter, ZlibLevel, ZstdLevel};
-    use pbfhogg::{Element, ElementReader};
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
+    use pbfhogg::{Compression, Element, ElementReader, MemberId, ZlibLevel, ZstdLevel};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 

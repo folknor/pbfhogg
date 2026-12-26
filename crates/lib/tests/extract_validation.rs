@@ -2,14 +2,16 @@
 
 use std::path::Path;
 
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
 use pbfhogg::geo::Bbox;
 use pbfhogg::subset::{
     ExtractManyOptions, ExtractOptions, ExtractStats, ExtractStrategy, Polygon, PolygonRings,
     Region, extract, extract_many,
 };
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{Element, ErrorKind, MemberId, Output, OutputSet, Overwrite, PrimitiveBlock};
+use pbfhogg::write::PbfWriter;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData};
+use pbfhogg::{
+    Compression, Element, ErrorKind, MemberId, Output, OutputSet, Overwrite, PrimitiveBlock,
+};
 use protohoggr::encode_bytes_field_always;
 
 use crate::common::adversarial::{

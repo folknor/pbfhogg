@@ -199,7 +199,7 @@ mod tests {
         let path = dir.path().join("input.pbf");
         let mut writer = PbfWriter::new(std::fs::File::create(&path).unwrap(), Compression::None);
         writer
-            .write_header(&crate::block_builder::HeaderBuilder::new().build().unwrap())
+            .write_header(&crate::write::HeaderBuilder::new().build().unwrap())
             .unwrap();
         for id in 0..5 {
             let group = Group {

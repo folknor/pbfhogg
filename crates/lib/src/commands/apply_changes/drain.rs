@@ -1277,7 +1277,7 @@ mod tests {
     fn rewrite_group_caps_bytes_and_preserves_frame_order() {
         let dir = crate::path_guard::tests::scratch();
         let path = dir.path().join("rewrite-group.pbf");
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let mut writer =
             PbfWriter::to_path_parallel(&path, Compression::None, &header, Executor::for_tests())
                 .unwrap();

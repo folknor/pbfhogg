@@ -24,7 +24,7 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::read::input::InputSource;
+use pbfhogg::InputSource;
 use pbfhogg::subset::{
     ElementIds, References, RemoveByIdOptions, SelectByIdOptions, remove_by_id, select_by_id,
 };

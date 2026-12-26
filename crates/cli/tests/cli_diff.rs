@@ -2228,8 +2228,8 @@ fn layout_expected() -> [ExpectedChanges; 3] {
 }
 
 fn write_layout_fixture(path: &Path, fixture: &LayoutFixture) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
 
     fn meta(m: Option<&TestMeta>) -> Option<Metadata<'static>> {
         m.map(|m| Metadata {

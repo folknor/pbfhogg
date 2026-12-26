@@ -1,7 +1,7 @@
 //! Block builder for constructing PBF `PrimitiveBlock` messages.
 //!
 //! Accumulates OSM elements (nodes, ways, relations) and serializes them into
-//! protobuf `PrimitiveBlock` bytes suitable for [`PbfWriter`](crate::writer::PbfWriter).
+//! protobuf `PrimitiveBlock` bytes suitable for [`PbfWriter`](crate::write::PbfWriter).
 //!
 //! Handles string table construction, delta encoding, dense node packing,
 //! and per-block element caps. The default cap matches the PBF interop
@@ -55,12 +55,7 @@ use super::encode::{
 };
 use super::string_table::StringTable;
 
-// Preserve the public builder import path for downstream callers.
-pub use crate::write::header_builder::HeaderBuilder;
-
-/// Default per-block element cap used by [`BlockBuilder::new`]; owned by
-/// `crate::tunables`, re-exported here so the public path is unchanged.
-pub use crate::tunables::DEFAULT_ELEMENT_CAP;
+use crate::tunables::DEFAULT_ELEMENT_CAP;
 
 // ---------------------------------------------------------------------------
 // Public types

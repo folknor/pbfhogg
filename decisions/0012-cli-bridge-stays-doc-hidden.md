@@ -121,8 +121,47 @@ consumer comes to `transform` for. The cost is that a library user has no
 documented way to strip indexdata, the bounding box or way locations and
 nothing else, or to remove a number of IDs picked by a seed.
 
+Every public item has one public path, hidden ones included. The crate root has
+what a reader of PBFs needs and what several jobs share: elements, blocks,
+blobs, inputs, outputs, errors, how output is compressed. `write` has what only
+somebody who writes a PBF needs. The other public modules are each one job, or,
+as `host`, `process`, `scratch` and `debug`, what a program says to the library
+about the process it runs in. How the source is cut into files is not to be seen:
+the modules that hold it are private. The source-policy rule `public_surface`
+refuses a second path to an item, and the shapes that would hide one from it, such
+as a public glob.
+
+An operation is a public function that takes the host it runs under, as `&Host`,
+wherever it is. No other public function mentions `Host` in its signature. That
+makes them countable: the rule `cancel_sweeps` finds them all, and requires a
+cancellation scenario for each.
+
+A public item is there for a program that uses the library. The spelling of a
+flag, such as the name of the backend that `--direct-io` picks, is in the command
+line. What the command line cannot do without and no program would ask for is
+hidden. What a run says at its end is not hidden, since only the caller knows
+when that is: `Invocation::emit_counters` and `Host::report_degradations`.
+
+A program that wants to know in advance whether a file is indexed calls
+`probe_blob_indexes`, an operation at the root, for it goes with every group. It
+tells "no data blob" from "no indexdata", and reports a record only if it can be read.
+The header of a file and its size come from one open of an
+`ElementReader`, with `header` and `file_metadata`. There is no operation for the
+two together.
+
+The writers that need `O_DIRECT` or io_uring are constructors of `PbfWriter`. The
+types that carry the bytes have no public constructor: pbfhogg has no general
+byte streams to offer.
+
 ## Alternatives considered
 
+- **Several paths to an item, for the reader's types above all.** The short path is
+  the one that examples use, and each further one is another promise, a second
+  entry in every search, and one more place where a feature gate can be forgotten.
+- **All of `write` at the root as well.** A program that only reads would find
+  the writer's builders among the elements.
+- **Leave the end-of-run calls to the operations.** They would come once for each
+  operation, and the totals belong to the invocation.
 - **Have `locate_and_export_ways` bind and publish an `Output`.** It kept
   fabricated coordinates from the caller only by keeping everything from them, and
   to stream the ways of an ordinary file somewhere else took a file of the whole

@@ -1,8 +1,8 @@
 //! Output header fields the caller sets.
 
-use crate::block_builder::HeaderBuilder;
 use crate::error::{Error, Result};
 use crate::timestamp::parse_seconds_or_rfc3339;
+use crate::write::HeaderBuilder;
 
 /// What becomes of one field of the output's header.
 ///

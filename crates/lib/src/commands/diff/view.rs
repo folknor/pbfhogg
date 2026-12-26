@@ -1108,14 +1108,14 @@ mod tests {
     }
 
     fn write_fixture(path: &std::path::Path, blocks: &[Fixture], indexed: bool) {
-        use crate::block_builder::HeaderBuilder;
-        use crate::read::block::Feature;
+        use crate::read::block::HeaderFeature;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let header = HeaderBuilder::new()
             .sorted()
             .historical()
-            .optional_feature(Feature::LOCATIONS_ON_WAYS)
+            .optional_feature(HeaderFeature::LOCATIONS_ON_WAYS)
             .build()
             .unwrap();
         let mut bytes = Vec::new();
@@ -1160,7 +1160,7 @@ mod tests {
     /// Frame a payload with its own claim so the reader, rather than the
     /// writer's validator, decides what to do with malformed metadata.
     fn write_claimed_node(path: &std::path::Path, group: Vec<u8>) {
-        use crate::block_builder::HeaderBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let payload = block_bytes(&[""], &[group], (100, 0, 0));
@@ -1207,7 +1207,7 @@ mod tests {
                 suppress_common,
                 verbose: true,
                 compare: super::super::CompareOptions {
-                    parallelism: crate::host::Parallelism::from_jobs(2),
+                    parallelism: crate::Parallelism::from_jobs(2),
                     ..super::super::CompareOptions::default()
                 },
             };
@@ -1253,7 +1253,7 @@ mod tests {
     fn indexed_and_full_element_entry_points_write_identical_text() {
         let dir = crate::path_guard::tests::scratch();
         let pairs = input_pairs(dir.path());
-        let parallelism = crate::host::Parallelism::from_jobs(2);
+        let parallelism = crate::Parallelism::from_jobs(2);
         for (suppress_common, locations, verbose) in [
             (false, false, false),
             (true, false, false),
@@ -1325,7 +1325,7 @@ mod tests {
                     scratch,
                     &super::super::derive::DeriveChangesOptions {
                         increment_delete_version: true,
-                        parallelism: crate::host::Parallelism::from_jobs(2),
+                        parallelism: crate::Parallelism::from_jobs(2),
                         ..super::super::derive::DeriveChangesOptions::default()
                     },
                     &host,

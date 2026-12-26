@@ -13,7 +13,7 @@ context in which the decision was made.
 Add one when any of the following holds:
 
 - The decision establishes a project-wide convention (e.g. "all commands
-  with file output must route the output through `pbfhogg::output`").
+  with file output must route the output through `pbfhogg::Output`").
 - The decision is a policy call with multiple defensible alternatives and
   the rationale is non-obvious from the code.
 - The decision changes or cements how pbfhogg diverges from a reference
@@ -152,7 +152,7 @@ The skeleton has exactly two sections. `Context`, `Consequences`, and
   gate. Superseded by ADR-0031.
 - [ADR-0012](0012-cli-bridge-stays-doc-hidden.md) - Document entry points
   when their feature group ships. Keep CLI plumbing public and hidden
-  from generated documentation.
+  from generated documentation. Give every public item one path.
 - [ADR-0013](0013-blob-metadata-is-trusted-by-default-and-verified-on-demand.md) -
   `BlobHeader` `indexdata` and `tagdata` stay trusted on every read path;
   verification is opt-in via `check --index`, which by construction gets no
@@ -175,7 +175,7 @@ transient process note retired at the 0.3.0 release (commit `30ca861`);
   owns process policy and supplies a `Host` for each invocation to control
   resources, diagnostics, execution and input page-cache eviction.
 - [ADR-0017](0017-outputs-are-published-by-the-library.md) - Every output
-  is a `pbfhogg::output` value: refused before any work if it exists
+  is a `pbfhogg::Output`: refused before any work if it exists
   without overwrite permission or is a symlink, written to a staging
   sibling, bound to one invocation, and published (exclusively under
   `Refuse`, with group rollback) by the library entry point that owns it;

@@ -128,7 +128,7 @@ impl SortStats {
 /// # Input
 ///
 /// The input is read more than once, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// If its header says that it is sorted, the elements in each blob are believed
 /// to be in order, and the blobs to hold the IDs that their indexdata claims.
@@ -481,9 +481,10 @@ fn sort_to_with_ranges<'a>(
 #[cfg(test)]
 mod range_tests {
     use super::*;
-    use crate::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
+    use crate::block_builder::{BlockBuilder, Metadata};
     use crate::content::{Prepass, write_full_record};
     use crate::osm_id::osm_id_ordinal;
+    use crate::write::HeaderBuilder;
     use crate::writer::PbfWriter;
     use crate::{BlobReader, Element, ElementReader};
     use protohoggr::{
@@ -800,9 +801,10 @@ mod range_tests {
 #[cfg(feature = "linux-direct-io")]
 mod tests {
     use super::*;
-    use crate::block_builder::{BlockBuilder, HeaderBuilder};
+    use crate::block_builder::BlockBuilder;
     use crate::read::header_walker::tests::direct_opens;
     use crate::test_support::direct_reads_supported;
+    use crate::write::HeaderBuilder;
     use crate::writer::PbfWriter;
     use std::path::Path;
 

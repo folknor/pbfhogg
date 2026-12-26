@@ -26,8 +26,8 @@
 use std::path::Path;
 
 use crate::invoker::CliInvoker;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 fn write_fixture(path: &Path) {
     let file = std::fs::File::create(path).unwrap();

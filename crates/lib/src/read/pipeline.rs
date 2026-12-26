@@ -1222,7 +1222,8 @@ impl Drop for EmitOnDrop<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::block_builder::{BlockBuilder, HeaderBuilder};
+    use crate::block_builder::BlockBuilder;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
     use crate::{BlobFilter, ElementReader};
     use std::io::{Cursor, Read, Seek, SeekFrom};

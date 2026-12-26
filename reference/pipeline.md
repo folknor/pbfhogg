@@ -470,7 +470,7 @@ for the command paths that support `--io-uring`.
 
 `crates/lib/src/write/block_builder.rs` - accumulates elements into PBF blocks.
 
-- Default element cap from `block_builder::DEFAULT_ELEMENT_CAP`, one element type per block
+- Default element cap from `write::DEFAULT_ELEMENT_CAP`, one element type per block
 - `StringTable` over one byte arena, deduplicated with FxHash
 - Reusable wire scratch buffers (`wire.rs` encoding primitives)
 - Output: `OwnedBlock { bytes: Vec<u8>, index: BlobIndex, tagdata: Option<Vec<u8>>, way_members: Option<Vec<u8>> }` - serialized data + index + optional tagdata + optional BlobHeader field-5 way-member payload (`None` from the builder; add-locations-to-ways `--inject-prepass` sets it on the way blocks it reframes, and the shared cut in `commands/split.rs` gives each piece of such a block the bits of its own ways)
@@ -1407,8 +1407,8 @@ into a pin with `InputSource::pin`: a path is pinned there, a caller's pin is
 shared as it is (keeping the host it was taken under). That lets a caller
 that does other work on the run's inputs first pin them all up front; the
 getid and getparents CLIs pin their input, then their `-I` PBF, before
-reading any ID file. `has_indexdata` opens once and does not pin: handed a
-pin, it probes through it.
+reading any ID file. `probe_blob_indexes` opens once and does not pin: handed
+a pin, it probes through it.
 
 `cat`, which takes any number of inputs, pins them all, in argument order,
 before it opens any (`read::input::pin_sources`, which uses a caller's pin

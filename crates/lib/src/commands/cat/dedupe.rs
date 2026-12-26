@@ -145,7 +145,7 @@ impl MergeStats {
 /// left out.
 ///
 /// The inputs are read more than once, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin). That takes a
+/// [`InputSource::pin`](crate::InputSource::pin). That takes a
 /// file descriptor for each entry of `inputs`, also if they name the same file,
 /// and some more. The run asks
 /// [`Host::process`](crate::host::Host::process) for them before it reads
@@ -504,7 +504,7 @@ mod tests {
 
     /// [`write_fixture`], the blobs carrying indexdata only when `indexed`.
     fn write_fixture_indexed(path: &Path, blobs: &[Blob<'_>], indexed: bool) {
-        use crate::block_builder::HeaderBuilder;
+        use crate::write::HeaderBuilder;
         let file = std::fs::File::create(path).expect("create fixture");
         let mut writer = PbfWriter::new(
             std::io::BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
@@ -890,7 +890,8 @@ mod tests {
     #[cfg(unix)]
     mod aliases {
         use super::*;
-        use crate::block_builder::{HeaderBuilder, Metadata};
+        use crate::block_builder::Metadata;
+        use crate::write::HeaderBuilder;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicI64, Ordering};
 

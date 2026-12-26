@@ -264,7 +264,7 @@ NAME` list each harness in turn to find one test.
   commands of several groups needs all of theirs, and a file that tests the
   core beside a few commands is mounted always and gates those items inside.
   So the sweep of one feature runs that feature's tests; only `cancel`, the
-  inventory of every command, needs `commands` itself. The CLI binary has no
+  inventory of every operation, needs `commands` itself. The CLI binary has no
   such gates, since `pbfhogg-cli` always
   links the library with `commands`. **`crates/harness/tests/all.rs`** (the
   `pbfhogg-harness` package) is the third: the tests that drive the
@@ -1112,15 +1112,18 @@ exception, not a tier - should not survive across many PRs.
   runs a callback with each checkpoint's 1-based ordinal and may block;
   `Invocation::checks_passed` counts them. Library tests trip the token from
   the callback (`crates/lib/tests/cancel.rs`): its registry gives every
-  command module in `crates/lib/src/commands/` at least one fixture scenario
-  and names the modes it leaves out, and each module gets its own sweep
-  tests, as does the geocode builder, which is outside the registry. The
-  source-policy rule `command_modules`
-  (`crates/source-policy/src/rules/command_modules.rs`) requires every
-  module declared in `crates/lib/src/commands/mod.rs` to be swept or to be
-  in its list of helpers, and keeps `commands` private to the crate. The
+  operation, a public function that takes a `&Host`, at least one fixture
+  scenario, and names the modes it leaves out. The
+  source-policy rule `cancel_sweeps`
+  (`crates/source-policy/src/rules/cancel_sweeps.rs`) requires the registry
+  to name exactly the operations that the walk of the public surface finds,
+  whatever module they are in, and each scenario to call its operation with the
+  scenario's own host and hand its result on. So a new operation fails the
+  audit until it is swept. The rule reads source shapes: it does not prove
+  that the call is reached, and it counts neither the modes of an operation nor
+  the methods that take a host. The
   sweeps (tripped before the start, sampled ordinals capped at 64 per
-  scenario, census, refused thread spawns) are per module, so no test's
+  scenario, census, refused thread spawns) are per operation, so no test's
   time is the whole registry's. The spawn sweep arms `FaultPlan::scoped_spawn_refuse_at`, consulted by `threads::Scope`
   before every scoped spawn, at sampled ordinals of the scenario's counting
   run, and requires each reached refusal to come back as a typed I/O error

@@ -926,7 +926,8 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
+    use crate::block_builder::{BlockBuilder, Metadata};
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
 
     const META: Metadata<'static> = Metadata {

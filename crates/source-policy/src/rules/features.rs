@@ -13,7 +13,7 @@
 //!   and no target requires either. Two exceptions: the dead-code allowance of
 //!   builds without every user of the shared modules (`ALLOWANCE`), and
 //!   `mod cancel` in the library's test binary, the inventory of every
-//!   command. So a build with all the consumer features is the build with
+//!   operation. So a build with all the consumer features is the build with
 //!   `commands`, and a test module says which features it needs. Whether it
 //!   says so truly is not checked: a module that names one too many drops out
 //!   of its feature's sweep;

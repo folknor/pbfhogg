@@ -1,7 +1,8 @@
 use super::finish_invocation;
+use pbfhogg::Compression;
 use pbfhogg::debug::InstrumentSink;
 use pbfhogg::host::Invocation;
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::PbfWriter;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]

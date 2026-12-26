@@ -370,8 +370,8 @@ impl pbfhogg::debug::InstrumentSink for Counters {
 /// holds no set a normal run with the same scheduling could not.
 #[cfg(all(target_os = "linux", pbfhogg_test_hooks))]
 fn the_largest_heavy_run_fits_its_descriptor_charge() {
+    use pbfhogg::OutputBackend;
     use pbfhogg::transform::LocationIndex;
-    use pbfhogg::write::OutputBackend;
 
     let dir = common::test_scratch();
     let input = dir.path().join("fleet.osm.pbf");
@@ -459,7 +459,7 @@ fn charge_arm(
     input: &std::path::Path,
     name: &str,
     index_type: pbfhogg::transform::LocationIndex,
-    backend: pbfhogg::write::OutputBackend,
+    backend: pbfhogg::OutputBackend,
     memory: u64,
 ) -> bool {
     use pbfhogg::host::{Host, ProcessActions};
@@ -624,19 +624,19 @@ fn assert_shape(
 }
 
 #[cfg(all(target_os = "linux", pbfhogg_test_hooks))]
-fn backend_is_uring(backend: pbfhogg::write::OutputBackend) -> bool {
-    backend == pbfhogg::write::OutputBackend::Uring
+fn backend_is_uring(backend: pbfhogg::OutputBackend) -> bool {
+    backend == pbfhogg::OutputBackend::Uring
 }
 
 #[cfg(all(target_os = "linux", pbfhogg_test_hooks))]
-fn backend_is_direct(backend: pbfhogg::write::OutputBackend) -> bool {
-    backend == pbfhogg::write::OutputBackend::Direct
+fn backend_is_direct(backend: pbfhogg::OutputBackend) -> bool {
+    backend == pbfhogg::OutputBackend::Direct
 }
 
 /// Whether `e` is the typed refusal of the arm's own backend, through that
 /// backend's refusal predicate. A buffered arm has no refusal to skip on.
 #[cfg(all(target_os = "linux", pbfhogg_test_hooks))]
-fn backend_refused(backend: pbfhogg::write::OutputBackend, e: &pbfhogg::Error) -> bool {
+fn backend_refused(backend: pbfhogg::OutputBackend, e: &pbfhogg::Error) -> bool {
     #[cfg(feature = "linux-io-uring")]
     if backend_is_uring(backend) {
         return common::is_uring_unavailable(e);

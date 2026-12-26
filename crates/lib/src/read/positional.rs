@@ -1640,7 +1640,8 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_probed_payload_does_not_wait_on_a_helper_read() {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
         let dir = pbfhogg_test_scratch::scratch();
         if !crate::test_support::direct_reads_supported(dir.path(), "probed payload") {

@@ -9,9 +9,10 @@ operations behind nearly all commands are a documented library API. Who has to a
   that check the `schema_version` of `inspect --json`, and config files of
   `extract --config` with keys that pbfhogg does not know. The command line has
   every command, as before.
-- Programs that name `pbfhogg::write::options`, or use `WriteOptions` or the default
-  or helpers of `OutputBackend` from `pbfhogg::write`. Other code
-  that reads and writes PBFs stays as it is.
+- Programs that name items of the library by anything but their shortest path, or
+  that write PBFs. Most of them only have to change their `use` lines: see "paths"
+  below. Code that takes the readers and their types from the crate root stays as
+  it is.
 - Programs that turn the default features off and read change files or call
   commands. They have to name the features they need.
 - Programs that call the functions behind the commands, which until now were hidden
@@ -52,6 +53,40 @@ Geocode indexes built with 0.7 can still be read.
   `subset` or `transform`, and `TagExpression` needs `changes`, `subset`, `inspect`
   or `geojson`.
 
+**Library: paths**
+
+- Every public item has one path now. What is for reading, and what several parts
+  of the library share, is at the crate root, and what is for writing a PBF is in
+  `pbfhogg::write`. The modules in between are gone:
+
+  | Was in `pbfhogg::` | Is in `pbfhogg::` |
+  |---|---|
+  | `blob`, `block`, `dense`, `elements`, `reader`, and the same in `read` | the crate root |
+  | `read::input`, `read::file_reader` | the crate root |
+  | `output`, `publication` | the crate root |
+  | `block_builder`, `write::block_builder`, `write::header_builder` | `write` |
+  | `writer::PbfWriter`, `write::writer::PbfWriter` | `write::PbfWriter` |
+  | `write::file_writer::FileWriter`, `write::direct_writer::DirectWriter` | `write` |
+  | `Compression`, `CompressionError`, `ZlibLevel` and `ZstdLevel` in `writer`, `write::writer` or `write::compression` | the crate root |
+  | `write::OutputBackend`, `write::options::OutputBackend` | `OutputBackend` |
+  | `host::Parallelism` | `Parallelism` |
+  | `host::FdAllowance`, `host::FdReservation` | `process` |
+  | `osc::parse` | `osc` |
+  | `block::Feature` | `HeaderFeature` |
+
+- `read::emit_read_counters` and `write::emit_writer_counters` are one method,
+  `Invocation::emit_counters`. `write::report_writer_degradations` and
+  `Host::report_io_degradations` are `Host::report_degradations`.
+- `has_indexdata`, `has_indexdata_in` and `has_tagdata`, which were hidden, are
+  `probe_blob_indexes`. It returns `None` for a file without a data blob, for which
+  `has_indexdata` said yes. A list of tag keys that cannot be read no longer counts as
+  one.
+- `DirectWriter::create` is gone. For a PBF use the new
+  `PbfWriter::to_path_direct_sync`. `FileReader` cannot be made on its own any
+  more: `ElementReader` and `BlobReader` open files, with `O_DIRECT` too.
+- `Overwrite::from_flag`, `scratch::is_within` and `osc::output_is_gzip` are no longer
+  public API.
+
 **Library: operations**
 
 - The functions behind the commands have moved to one module for each feature.
@@ -90,7 +125,6 @@ Geocode indexes built with 0.7 can still be read.
   | `export::export` | `geojson::export` |
   | `export::export_with_way_locations` | `geojson::locate_and_export_ways` |
   | `cat::CleanAttrs` | `CleanAttrs` |
-  | `write::options::OutputBackend` | `OutputBackend` |
 
   The function behind the command `degrade` has no documented replacement. The
   command stays.
@@ -228,7 +262,8 @@ In `inspect`, counting and looking:
   `summarize` alone: `show_id_ranges` is `ids`, `show_locations` is `way_locations`,
   and `extended` is `ids`, `metadata` and `node_bounds`. The keys of `inspect --get` and
   `format_replication_timestamp` are no longer public API, nor is `inspect_header`:
-  `ElementReader::header` has the header, without the size of the file.
+  `ElementReader::header` has the header, and `ElementReader::file_metadata` the
+  size of the file.
 - `find_element` takes an `ElementId` and returns the element instead of printing
   it: `None` if there is none, otherwise a `FoundElement`, whose `element()` is an
   `Element`.
@@ -304,7 +339,12 @@ In `geojson`:
 - The library's documentation on docs.rs covers what the `linux-direct-io` and
   `linux-io-uring` features enable, and is set up to mark which features an item
   needs.
-- `pbfhogg::OutputBackend` and `pbfhogg::Compression` at the crate root.
+- `pbfhogg::probe_blob_indexes` tells from the first data blob whether a PBF has
+  indexdata and lists of tag keys, without any feature.
+- `ElementReader::file_metadata` has the size of the file that the header came
+  from, also if another file has taken its name.
+- `PbfWriter::to_path_direct_sync` writes a PBF with `O_DIRECT` on the calling
+  thread alone.
 - An `osc` library feature: `pbfhogg::osc`, which reads change files, without the
   commands.
 - A `geocode-builder` library feature: `geocode_index::builder` without the

@@ -135,7 +135,7 @@ impl BlobIndexSummary {
 /// # Input
 ///
 /// The input must be a regular file, in any order. The input is pinned for the
-/// run: see [`InputSource::pin`](crate::read::input::InputSource::pin). Pin it
+/// run: see [`InputSource::pin`](crate::InputSource::pin). Pin it
 /// yourself if you go on to read it another way, as in the example.
 ///
 /// # Errors
@@ -162,7 +162,7 @@ impl BlobIndexSummary {
 /// use std::path::Path;
 ///
 /// use pbfhogg::inspect::{summarize, summarize_blob_indexes};
-/// use pbfhogg::read::input::PinnedInput;
+/// use pbfhogg::PinnedInput;
 ///
 /// # fn example(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
 /// // Both calls read this file, or fail if another has taken its place.

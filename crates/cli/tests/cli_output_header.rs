@@ -36,9 +36,8 @@ use std::path::{Path, PathBuf};
 
 use crate::invoker::{CliInvoker, CliOutput, subcommands};
 use crate::invoker::{EXIT_FAILED, EXIT_USAGE};
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element, HeaderBlock, MemberId};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, HeaderBlock, MemberId};
 use pbfhogg_test_scratch::TestScratch;
 
 macro_rules! ensure {

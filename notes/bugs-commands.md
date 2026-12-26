@@ -487,42 +487,20 @@ DEVIATIONS.md, "Change stream: version precedence is enforced", records the
 limit. Open: whether simplify should carry the claim, which is a change to a
 command's output with osmium parity in play.
 
-## CMD-161 - Public items of the library that belong to no documented job
+## CMD-161 - The public surface was never compared with rustdoc's own output
 
 Reported by: the implementer of making `commands` private and the
-documentation pass, with their spar partner (2026-12-26). Read from the source
-by hand and with a script over the text, not from rustdoc's output. Open
-questions about the public surface, meant to be worked as one item.
+documentation pass, with their spar partner (2026-12-26); narrowed 2026-12-26.
 
-- Public, neither hidden nor documented as part of a job, and made for the
-  start or end of our own binaries' runs: `read::emit_read_counters`,
-  `write::emit_writer_counters`, `write::report_writer_degradations`,
-  `Host::report_io_degradations`, `scratch::find_stale`,
-  `find_stale_in_index`, `report_stale` and `is_within` (used only inside the
-  library), `osc::output_is_gzip`, `Overwrite::from_flag`,
-  `Parallelism::from_jobs`. `docs/guide/advanced.md` describes `find_stale`
-  and `report_stale`. Which of them a library user is meant to call, and
-  whether the rest should be hidden (ADR-0012), is not decided.
-- The module `read` has no module docs, those of `write` speak of private
-  types and an ADR to someone looking for how to write a PBF, and
-  `Diagnostics::summary_writer` has no docs.
-- A reader type has up to three paths (`pbfhogg::Blob`, `pbfhogg::blob::Blob`,
-  `pbfhogg::read::blob::Blob`, and so for `block`, `dense`, `elements` and
-  `reader`); `writer` and `block_builder` have two. The types the operation
-  groups share have one documented path. Not decided.
-- `write::uring_writer` is a public module without a public type.
-  `write::direct_writer::DirectWriter` has a public constructor; whether it is
-  an API of its own is open. `FileWriter` and `FileReader` are named by public
-  signatures and have to stay.
-- `has_indexdata`, `has_indexdata_in` and `has_tagdata` are hidden, need no
-  feature, and the changelog used to recommend them. Whether they become
-  documented API is open (pbfhogg#158 covers only their parameters).
-- A library user has no single documented call for the header of a file and
-  its size, which the hidden `inspect_header` gives from one open. Idea.
-- In the hook build (`pbfhogg_test_hooks`), `Reader::admin_pip_calls` and
-  `reset_admin_pip_calls` are visible in the docs, where other test-only
-  methods are hidden.
-- Not checked: the surface against rustdoc's own output.
+The source-policy rule `public_surface` walks the library's public items from
+the source, and holds each to one path. What it does not see is named in its
+module docs: items a macro makes (records of `geocode_index::format`), methods,
+items no path reaches, and whether every type in a public signature can be
+named. Rustdoc's list of all items would show the first two, and has not been
+looked at: brokkr runs rustdoc as a check and keeps no pages. Nothing is known to
+be wrong.
+
+Kind: not verified.
 
 ## CMD-162 - Claimed numbers are added into counted ones in two library results
 

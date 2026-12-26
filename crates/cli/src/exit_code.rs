@@ -435,7 +435,8 @@ mod tests {
     #[test]
     fn only_an_oversized_data_blob_earns_the_element_cap_advice() {
         use super::output_hint;
-        use pbfhogg::writer::{Compression, PbfWriter};
+        use pbfhogg::Compression;
+        use pbfhogg::write::PbfWriter;
         let oversized = vec![0x5Au8; 32 * 1024 * 1024 + 1];
         let offered = super::Advice {
             element_cap: Some("--elements-per-blob"),
@@ -455,7 +456,7 @@ mod tests {
         assert_eq!(output_hint(&header, &offered), None);
 
         let mut writer = PbfWriter::new(Vec::new(), Compression::None);
-        let header_bytes = pbfhogg::block_builder::HeaderBuilder::new()
+        let header_bytes = pbfhogg::write::HeaderBuilder::new()
             .build()
             .expect("a default header builds");
         writer

@@ -37,7 +37,7 @@ use super::overflow::{
 };
 use super::stats::MergeStats;
 
-pub(super) const ELEMENT_CAP: usize = crate::block_builder::DEFAULT_ELEMENT_CAP.get();
+pub(super) const ELEMENT_CAP: usize = crate::write::DEFAULT_ELEMENT_CAP.get();
 
 /// Output from `rewrite_block_parallel`, from a rewrite whose walk has
 /// ended.

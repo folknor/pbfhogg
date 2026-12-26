@@ -243,7 +243,7 @@ fn merge_creates(
         // Plain XML and uncompressed output: the batching is independent
         // of both, and gzip and zlib in a debug build would be most of the
         // run.
-        compression: pbfhogg::writer::Compression::None,
+        compression: pbfhogg::Compression::None,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     let host = crate::common::test_host();
@@ -264,7 +264,7 @@ fn assert_run_written_whole(full_blocks: usize, batch_blocks: usize) {
     let dir = crate::common::test_scratch();
     let osc = dir.path().join("diff.osc");
     let output = dir.path().join("out.osm.pbf");
-    let cap = pbfhogg::block_builder::DEFAULT_ELEMENT_CAP.get();
+    let cap = pbfhogg::write::DEFAULT_ELEMENT_CAP.get();
     let first = 1000_i64;
     let count = full_blocks * cap + 1;
     write_node_creates(&osc, first, count, None);
@@ -307,7 +307,7 @@ fn a_create_block_over_the_blob_limit_fails_the_merge_from_a_later_batch() {
     let dir = crate::common::test_scratch();
     let osc = dir.path().join("diff.osc");
     let output = dir.path().join("out.osm.pbf");
-    let cap = pbfhogg::block_builder::DEFAULT_ELEMENT_CAP.get();
+    let cap = pbfhogg::write::DEFAULT_ELEMENT_CAP.get();
     let first = 1000_i64;
     let failing = first + i64::try_from(cap).unwrap();
     write_node_creates(&osc, first, 2 * cap + 1, Some((failing, OVERSIZE)));

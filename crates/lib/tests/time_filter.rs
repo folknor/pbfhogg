@@ -12,9 +12,8 @@
 
 use std::path::Path;
 
-use pbfhogg::block_builder::HeaderBuilder;
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{Element, ElementReader};
+use pbfhogg::write::{HeaderBuilder, PbfWriter};
+use pbfhogg::{Compression, Element, ElementReader};
 
 use crate::common::groups::{Versioned, versioned_block};
 

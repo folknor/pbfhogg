@@ -7,8 +7,8 @@
 
 use std::sync::atomic::Ordering;
 
-use pbfhogg::block_builder::{self, BlockBuilder};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, PbfWriter};
 
 /// A panic in the uring writer thread mid-stream must surface
 /// via `PbfWriter::flush()` (which joins the writer thread and
@@ -25,7 +25,9 @@ fn fault_injection_uring_writer_dispatch_panic_surfaces_via_flush() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("uring_fault.osm.pbf");
 
-    let header = block_builder::HeaderBuilder::new().build().expect("header");
+    let header = pbfhogg::write::HeaderBuilder::new()
+        .build()
+        .expect("header");
 
     // Construct the uring writer. Init may fail on hosts with
     // insufficient MEMLOCK; treat that as "environment not

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 use crate::counters::Stopwatch;
 
@@ -139,7 +139,7 @@ crate::counters::counter_set! {
         /// output; see `copy_range::kernel_copy_refused`) and that were routed
         /// to the userspace copy instead. Non-zero on a planet run is a
         /// performance cliff worth knowing about, not a failure; the CLI
-        /// reports it as a note (`report_writer_degradations`).
+        /// reports it as a note (`Host::report_degradations`).
         pub copy_range_fallback_ranges => "writer_copy_range_fallback_ranges",
         /// Bytes those ranges routed to the userspace fallback, counted when the
         /// range is routed (a fallback that then fails is still counted).
@@ -149,8 +149,8 @@ crate::counters::counter_set! {
         /// `FileWriter` scalar and vectored writes and the logical bytes
         /// they accepted - not syscalls or physical bytes. `CopyRange`, internal
         /// buffer flushes and `O_DIRECT` padding bypass them. Synchronous writers over a
-        /// plain `BufWriter<File>` or an arbitrary `Write` never go through
-        /// `FileWriter`, so zero here does not mean no buffered output.
+        /// plain `BufWriter<File>`, a `DirectWriter` or an arbitrary `Write`
+        /// never go through `FileWriter`, so zero here does not mean no buffered output.
         pub buffered_write_calls => "writer_buffered_write_calls",
         pub buffered_write_bytes => "writer_buffered_write_bytes",
         pub direct_write_calls => "writer_direct_write_calls",
@@ -232,12 +232,9 @@ crate::counters::counter_set! {
         pub coop_wait_ns => "writer_coop_wait_ns",
     }
     extra {
-        /// Latch for [`WriterMetrics::emit_once`], so an invocation emits the
-        /// counter set exactly once no matter how many writers it flushes.
-        emitted: AtomicBool = AtomicBool::new(false),
         /// The errno of the first `copy_file_range` refusal that routed a
         /// range to the userspace fallback (0 = none yet). Kept for the
-        /// run's note (`report_writer_degradations`), not emitted as a
+        /// run's note (`Host::report_degradations`), not emitted as a
         /// counter: a later refusal may carry a different errno, and only
         /// the first is claimed. Only a kernel refusal on Linux records it.
         pub copy_range_fallback_errno: AtomicI32 = AtomicI32::new(0),
@@ -319,7 +316,9 @@ impl WriterMetrics {
         crate::counters::record_max(&self.reorder_bytes_high_water, bytes);
     }
 
-    /// Emit the counters, at most once per invocation.
+    /// Emit the counters. Called by
+    /// [`Invocation::emit_counters`](crate::host::Invocation::emit_counters)
+    /// alone, which lets one call per invocation through.
     ///
     /// The set belongs to the invocation, not to any writer, so its numbers
     /// are the invocation's totals and nothing else (see the note at the end
@@ -341,17 +340,9 @@ impl WriterMetrics {
     /// otherwise publish a full set of zeroes that a sidecar reader has to
     /// recognise and discard.
     ///
-    /// Returns `true` if this call did the emitting.
-    pub fn emit_once(&self, invocation: &crate::host::Recorder) -> bool {
-        if self.emitted.swap(true, Relaxed) {
-            return false;
-        }
-        self.emit(invocation)
-    }
-
     /// Returns `true` if anything was emitted. Emits one captured snapshot:
     /// the values the all-zero gate checks are the values published.
-    fn emit(&self, invocation: &crate::host::Recorder) -> bool {
+    pub(crate) fn emit(&self, invocation: &crate::host::Recorder) -> bool {
         let mut counters: Vec<(&'static str, u64)> = Vec::new();
         self.for_each(|name, value| counters.push((name, value)));
 
@@ -381,7 +372,7 @@ impl WriterMetrics {
 // five-region run is the five regions' framing time added together. Two
 // invocations, concurrent or not, record into two sets.
 //
-// Emitting once per invocation (`WriterMetrics::emit_once`) makes that
+// Emitting once per invocation (`Invocation::emit_counters`) makes that
 // reading unambiguous rather than merely true.
 //
 // # Why not one instance per writer
@@ -422,31 +413,6 @@ mod tests {
         );
     }
 
-    /// `emit_once` emits exactly once, however many times it is called.
-    ///
-    /// Tested on a fresh instance, whose latch no other test can have
-    /// tripped.
-    #[test]
-    fn emit_once_latches_after_the_first_call() {
-        let metrics = super::WriterMetrics::new();
-        // Record some writer activity first. On a pristine instance every
-        // counter is zero, and `emit_once` correctly declines to emit that -
-        // so asserting `emit_once() == true` on a fresh instance would fail
-        // for a reason that has nothing to do with the latch.
-        metrics.record_accepted(4096);
-        assert!(
-            metrics.emit_once(&crate::host::Call::detached()),
-            "the first emit_once must be the one that emits"
-        );
-        for _ in 0..4 {
-            assert!(
-                !metrics.emit_once(&crate::host::Call::detached()),
-                "emit_once must not emit a second time; that is exactly the \
-                 per-region re-emission it exists to stop"
-            );
-        }
-    }
-
     /// An invocation with no writer activity emits nothing.
     ///
     /// Emission is at the end of the invocation, which every command reaches -
@@ -457,15 +423,13 @@ mod tests {
     fn an_untouched_metrics_set_emits_nothing() {
         let metrics = super::WriterMetrics::new();
         assert!(
-            !metrics.emit_once(&crate::host::Call::detached()),
+            !metrics.emit(&crate::host::Call::detached()),
             "an all-zero counter set must not be emitted"
         );
-        // ...and the gate must be on the values, not a second latch: once
-        // there is real activity, emission happens.
         let active = super::WriterMetrics::new();
         active.bytes_framed.fetch_add(1, Relaxed);
         assert!(
-            active.emit_once(&crate::host::Call::detached()),
+            active.emit(&crate::host::Call::detached()),
             "a counter set with real activity must still emit"
         );
     }

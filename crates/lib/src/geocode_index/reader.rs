@@ -1387,6 +1387,7 @@ impl Reader {
 
     /// Zero this reader's admin point-in-polygon call count.
     #[cfg(pbfhogg_test_hooks)]
+    #[doc(hidden)]
     pub fn reset_admin_pip_calls(&self) {
         self.admin_pip_calls
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1396,6 +1397,7 @@ impl Reader {
     /// or last reset. Other readers do not contribute; concurrent queries on
     /// this same reader do.
     #[cfg(pbfhogg_test_hooks)]
+    #[doc(hidden)]
     pub fn admin_pip_calls(&self) -> usize {
         self.admin_pip_calls
             .load(std::sync::atomic::Ordering::Relaxed)

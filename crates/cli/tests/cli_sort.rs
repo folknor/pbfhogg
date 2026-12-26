@@ -18,8 +18,8 @@ use crate::common::{
 };
 use crate::invoker::CliInvoker;
 use crate::invoker::{EXIT_ANSWER_NEGATIVE, EXIT_FAILED};
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, Metadata, PbfWriter};
 
 /// Invoke `pbfhogg sort --force -o <output> <input>`.
 fn run_sort(input: &Path, output: &Path) {
@@ -90,7 +90,7 @@ fn write_unsorted_overlapping_pbf(path: &Path) {
     bb.add_relation(
         300,
         [("type", "route")],
-        &[pbfhogg::block_builder::MemberData {
+        &[pbfhogg::write::MemberData {
             id: pbfhogg::MemberId::Way(100),
             role: "outer",
         }],
@@ -139,7 +139,7 @@ fn write_type_unsorted_pbf(path: &Path) {
     bb.add_relation(
         300,
         [("type", "route")],
-        &[pbfhogg::block_builder::MemberData {
+        &[pbfhogg::write::MemberData {
             id: pbfhogg::MemberId::Way(100),
             role: "outer",
         }],
@@ -219,7 +219,7 @@ fn write_intra_unsorted_non_indexed_pbf(path: &Path) {
     bb.add_relation(
         300,
         [("type", "route")],
-        &[pbfhogg::block_builder::MemberData {
+        &[pbfhogg::write::MemberData {
             id: pbfhogg::MemberId::Way(100),
             role: "outer",
         }],

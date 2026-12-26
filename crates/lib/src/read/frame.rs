@@ -1721,7 +1721,7 @@ mod tests {
         let mut writer =
             crate::writer::PbfWriter::new(Vec::new(), crate::writer::Compression::None);
         writer
-            .write_header(&crate::block_builder::HeaderBuilder::new().build().unwrap())
+            .write_header(&crate::write::HeaderBuilder::new().build().unwrap())
             .unwrap();
         let mut block = crate::block_builder::BlockBuilder::new();
         for (id, index) in (1_i64..).zip(blobs) {

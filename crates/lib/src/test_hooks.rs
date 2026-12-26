@@ -27,7 +27,7 @@
 //! still releases and joins them on every exit path.
 //!
 //! The library's public path constructors (`PbfWriter::to_path` and kin)
-//! mint their own token; [`PbfWriter::test_faults`](crate::writer::PbfWriter::test_faults)
+//! mint their own token; [`PbfWriter::test_faults`](crate::write::PbfWriter::test_faults)
 //! reaches that writer's plan.
 //!
 //! # Hooks owned elsewhere

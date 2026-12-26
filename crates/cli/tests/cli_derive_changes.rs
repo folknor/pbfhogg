@@ -27,9 +27,8 @@ use crate::common::{
 };
 use crate::invoker::EXIT_FAILED;
 use crate::invoker::{CliInvoker, CliOutput};
-use pbfhogg::MemberId;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, Metadata, PbfWriter};
+use pbfhogg::{Compression, MemberId};
 
 // ---------------------------------------------------------------------------
 // Helpers

@@ -1,5 +1,5 @@
 //! Caller-owned process actions and resources for a library invocation.
-pub use crate::process::{FdAllowance, FdReservation};
+use crate::process::{FdAllowance, FdReservation};
 use std::{num::NonZeroUsize, sync::Arc};
 
 /// What a run may use of the process and the machine, chosen by the caller.
@@ -658,6 +658,39 @@ impl Invocation {
         }
     }
 
+    /// Emit the totals of the run to the invocation's sink: every `writer_*`
+    /// counter if anything was written, then the counters of the read buffers,
+    /// the direct opens and the read-ahead advice.
+    ///
+    /// The other counters and the markers reach an
+    /// [`InstrumentSink`](crate::debug::InstrumentSink) while the run goes on.
+    /// These are totals of the whole invocation, so only the caller knows when
+    /// they are final: call this once at the end, whether the run succeeded or
+    /// failed, when its writers are finished and before [`seal`](Self::seal).
+    /// The first call emits, and later ones do nothing, so a call made too
+    /// early cannot be made good. A second call at the same time may return
+    /// while the first is still emitting. Without a sink, and under a sealed
+    /// invocation, it does nothing.
+    ///
+    /// To read the counters without a sink use
+    /// [`for_each_counter`](Self::for_each_counter), or the snapshot that
+    /// `seal` returns.
+    pub fn emit_counters(&self) {
+        let Ok(call) = self.call() else {
+            return;
+        };
+        let metrics = call.metrics();
+        // One latch for both halves, so two callers cannot mix their order.
+        if metrics
+            .totals_emitted
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        metrics.writer.emit(&call);
+        crate::read::emit_counters(&call);
+    }
+
     /// Run the test-only checkpoint hook without reading the token: the
     /// publication decision reads the token under the log's lock, and a
     /// hook that cancels must not run there.
@@ -1301,15 +1334,30 @@ impl std::ops::Deref for Entered<'_> {
 }
 
 impl Host {
-    /// Report a zero direct-I/O alignment discovered by this invocation, once.
-    /// Call after the run's workers join, on success or failure. A zero report
-    /// can mean buffered fallback; it is not proof that every transfer buffered.
-    /// An unavailable statx query does not trigger this note. Sealed invocations
-    /// are inert, as for other end-of-run reporting.
-    pub fn report_io_degradations(&self) {
-        let Ok(host) = self.enter() else {
+    /// Tell [`diagnostics`](Self::diagnostics) where the run fell short of the
+    /// normal path without failing, each thing once in an invocation:
+    ///
+    /// - a warning when blobs were written without their list of tag keys,
+    ///   because it did not fit into the blob header. The file is valid, but a
+    ///   later filter by tags has to decode more of it.
+    /// - a note when the kernel refused to copy ranges from file to file, so
+    ///   that they went through this process. It names the first refusal.
+    /// - a note when the system gave no usable alignment for direct I/O on a
+    ///   file. The filesystem may then have used the page cache in spite of
+    ///   `O_DIRECT`.
+    ///
+    /// Call it at the end of a run, whether it succeeded or failed, when its
+    /// writers are finished and before [`Invocation::seal`]: under a sealed
+    /// invocation it does nothing. An operation does not call it by itself,
+    /// since a run can be several operations.
+    pub fn report_degradations(&self) {
+        let Ok(host) = &self.enter() else {
             return;
         };
+        crate::write::report_degradations(host);
+        // A zero report can mean buffered fallback; it is no proof that every
+        // transfer was buffered. A statx query that is unavailable does not
+        // trigger the note.
         if host
             .invocation
             .metrics()
@@ -1640,7 +1688,7 @@ pub enum PageCachePolicy {
 /// framing and the parallel-iterator work in commands (repack, degrade,
 /// simple extract, the geocode index builder, merge-changes), and the
 /// batch workers of merge-changes and the OSC tags-filter, at every
-/// [`Parallelism`].
+/// [`Parallelism`](crate::Parallelism).
 ///
 /// It does not confine all library computation and imposes no aggregate
 /// concurrency limit. Dedicated pipelines (the pipelined reader's decode
@@ -2064,66 +2112,6 @@ pub(crate) fn sized_workers(
         .min(crate::tunables::MAX_WORKER_THREADS)
 }
 
-/// How many worker threads a command may run its worker pools with.
-///
-/// The one shape every command with a `-j/--jobs` knob takes. `Auto` is not
-/// one rule: each command sizes itself as it always has (a reserve of cores
-/// for its scanner, drain or writer threads, a minimum, a fallback when the
-/// host cannot say how many cores it has), and that sizing lives with the
-/// command. `Fixed(1)` runs a command's sequential path where it has one;
-/// `Fixed(n)` caps its worker pools at `n` threads. For `merge_changes`,
-/// `simplify_changes` and `filter_changes`, whose workers are jobs on
-/// [`Host::executor`] at every setting, `Fixed(n)` caps how many of those jobs
-/// run at once (and, for the first two, their reader threads at `n`); `Auto`
-/// leaves the jobs to the executor's width.
-///
-/// pbfhogg makes no pool of more than 1024 threads, whatever `n` is, and runs no
-/// more of those jobs at once.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Parallelism {
-    /// The command sizes its own pools from the host.
-    #[default]
-    Auto,
-    /// At most this many worker threads.
-    Fixed(NonZeroUsize),
-}
-
-impl Parallelism {
-    /// The CLI spelling: `0` is [`Parallelism::Auto`], any other count is
-    /// [`Parallelism::Fixed`].
-    #[must_use]
-    pub const fn from_jobs(jobs: usize) -> Self {
-        match NonZeroUsize::new(jobs) {
-            Some(n) => Self::Fixed(n),
-            None => Self::Auto,
-        }
-    }
-
-    /// The explicit cap, if one was asked for.
-    #[must_use]
-    pub const fn fixed(self) -> Option<usize> {
-        match self {
-            Self::Auto => None,
-            Self::Fixed(n) => Some(n.get()),
-        }
-    }
-
-    /// [`Self::fixed`] as a number of threads to start: at most
-    /// [`MAX_WORKER_THREADS`](crate::tunables::MAX_WORKER_THREADS). What sizes
-    /// a pool takes this one.
-    pub(crate) fn fixed_threads(self) -> Option<usize> {
-        self.fixed()
-            .map(|n| n.min(crate::tunables::MAX_WORKER_THREADS))
-    }
-
-    /// The cap, or `auto()` - the command's own sizing - when none was asked
-    /// for; under the same ceiling either way.
-    pub(crate) fn resolve(self, auto: impl FnOnce() -> usize) -> usize {
-        self.fixed()
-            .unwrap_or_else(auto)
-            .min(crate::tunables::MAX_WORKER_THREADS)
-    }
-}
 #[derive(Clone)]
 pub(crate) struct ResourcesHandle(pub(crate) Arc<dyn Resources>);
 impl std::fmt::Debug for ResourcesHandle {
@@ -2209,6 +2197,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Parallelism;
 
     #[cfg(pbfhogg_test_hooks)]
     #[test]
@@ -2488,7 +2477,8 @@ pub trait DiagnosticSink: Send + Sync {
 }
 /// Where a run's diagnostic events go: a handle on a [`DiagnosticSink`].
 ///
-/// Cloning shares the sink and nothing else. A `Diagnostics` holds no run
+/// Cloning shares the sink, and whether it has been switched off after a
+/// panic (see [`DiagnosticSink`]). A `Diagnostics` holds no run
 /// state: the diagnostics a run reports only once (a missing-indexdata note,
 /// an unrecognised-indexdata warning, a writer degradation) are once per
 /// [`Invocation`], whose report-once keys every part of the run shares. Two
@@ -2512,12 +2502,14 @@ impl DiagnosticSink for Discard {
     fn event(&self, _event: &Event<'_>) {}
 }
 impl Diagnostics {
+    /// Deliver events to `sink`.
     pub fn new(sink: Arc<dyn DiagnosticSink>) -> Self {
         Self {
             sink,
             failed: Arc::default(),
         }
     }
+    /// Drop every event.
     pub fn discard() -> Self {
         Self::new(Arc::new(Discard))
     }
@@ -2527,6 +2519,10 @@ impl Diagnostics {
     pub fn sink_failed(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::Relaxed)
     }
+    /// A [`Write`](std::io::Write) whose lines become [`EventKind::Summary`]
+    /// events under `key`: where the command line prints the summary of a
+    /// command, which the results write as text.
+    #[doc(hidden)]
     pub fn summary_writer(&self, key: &'static str) -> SummaryWriter<'_> {
         SummaryWriter {
             diagnostics: self,
@@ -2560,6 +2556,7 @@ impl Diagnostics {
 /// write starts a new one. Dropping the writer does the same. Each line is
 /// decoded (lossily) only once complete, so a code point split across writes
 /// survives.
+#[doc(hidden)]
 pub struct SummaryWriter<'a> {
     diagnostics: &'a Diagnostics,
     key: &'static str,

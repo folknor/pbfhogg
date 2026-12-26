@@ -489,7 +489,8 @@ fn walk_all<P: crate::read::header_walker::Positional>(
 
 /// An OSMHeader blob and two zlib-compressed OSMData blobs.
 fn intact_pbf() -> Vec<u8> {
-    use crate::block_builder::{BlockBuilder, HeaderBuilder};
+    use crate::block_builder::BlockBuilder;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
 
     let mut buf: Vec<u8> = Vec::new();

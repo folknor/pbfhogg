@@ -831,24 +831,25 @@ region = "code"
 must_scan = ["crates/lib/src/write/parallel_gzip.rs"]
 message = "the OSC gzip writer keeps its own parallel_gzip_* counters and proves completeness in finish against its own sent count; the PBF loop's records would change what the PBF writer counters mean"
 
-# Writer counter emission. The writer set is an invocation total, so emitting
-# it from a per-writer path (`PbfWriter::flush` once did) publishes N sidecar
-# samples of one total that a reader takes for N per-writer numbers, and the
-# `emit_once` latch then turns the real end-of-invocation call into a no-op.
-# Only the end-of-invocation hook (`pbfhogg::write::emit_writer_counters`,
-# called once from the CLI's exit path) may emit. `emit` is private to
-# write/metrics.rs, so `emit_once(invocation)` is the one spelling to
-# cover, inline (`metrics.writer.emit_once(..)`) or rustfmt-wrapped (a line
-# beginning with `.emit_once(`); the pattern matches both. host.rs is
-# excluded for `Diagnostics::emit_once`, a different method. Owners are
-# write/metrics.rs (defines emit and emit_once), write/mod.rs (the hook) and
-# crates/cli/src/lib.rs (the exit path that calls it).
+# Emission of the invocation's totals. The writers' counters and the read
+# pools' drop counters are totals of an invocation, so emitting them from a
+# per-writer or per-pipeline path (`PbfWriter::flush` once did) publishes N
+# sidecar samples of one total that a reader takes for N numbers of parts.
+# `Invocation::emit_counters` (host.rs) is the one place that emits them, once,
+# through `WriterMetrics::emit` and `read::emit_counters`; `Diagnostics::emit`
+# in host.rs is another method. The method calls are matched inline and
+# rustfmt-wrapped.
 [[textlint]]
 require_live_paths = true
-name = "writer-counters-emitted-only-from-the-exit-hook"
-pattern = '\.\s*emit_once\s*\('
+name = "invocation-totals-emitted-only-by-emit-counters"
+pattern = '\.\s*writer\s*\.\s*emit\s*\(|\bread::emit_counters\s*\(|\bemit_decompress_pool_counters\s*\('
 paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs"]
-exclude = ["crates/lib/src/write/metrics.rs", "crates/lib/src/write/mod.rs", "crates/lib/src/host.rs"]
+exclude = [
+    "crates/lib/src/host.rs",
+    "crates/lib/src/read/mod.rs",
+    "crates/lib/src/read/pipeline_metrics.rs",
+    "crates/lib/src/write/metrics.rs",
+]
 region = "code"
 test_code = "skip"
 must_scan = [
@@ -858,19 +859,30 @@ must_scan = [
     "crates/lib/src/write/uring_writer.rs",
     "crates/lib/src/write/pipeline.rs",
     "crates/lib/src/write/writer.rs",
+    "crates/lib/src/read/pipeline.rs",
+    "crates/lib/src/read/reader.rs",
+    "crates/lib/src/read/blob.rs",
+    "crates/lib/src/read/decompress.rs",
+    "crates/lib/src/scan/classify.rs",
 ]
-message = "writer counters are an invocation total; emit them only from the end-of-invocation hook pbfhogg::write::emit_writer_counters, never from a per-writer path"
+message = "the writer and read-pool counters are invocation totals; only Invocation::emit_counters emits them, never a per-writer or per-pipeline path"
 
-# The hook spelling: a backend calling `emit_writer_counters()` (qualified or
-# imported) re-creates per-writer emission by the other route. Only the
-# CLI's exit path and the library harness's runner (once per call, after it
-# returns) call it; write/mod.rs defines it.
+# The call itself: the first one takes the once-only emission, so it belongs at
+# the end of a run. The CLI's exit path, the bench binary's and the library
+# harness's runner (once per call, after it returns) make it; host.rs defines
+# it. In the CLI the `lifecycle` source rule holds it to finish_invocation.
 [[textlint]]
 require_live_paths = true
-name = "writer-counter-hook-called-only-from-the-cli-exit-path"
-pattern = '\bemit_writer_counters\s*\('
-paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs", "crates/harness/src/**/*.rs"]
-exclude = ["crates/lib/src/write/mod.rs", "crates/cli/src/lib.rs", "crates/harness/src/runner.rs"]
+name = "invocation-totals-asked-for-only-at-the-end-of-a-run"
+pattern = '\bemit_counters\s*\('
+paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs", "crates/bench/src/**/*.rs", "crates/harness/src/**/*.rs"]
+exclude = [
+    "crates/lib/src/host.rs",
+    "crates/lib/src/read/mod.rs",
+    "crates/cli/src/lib.rs",
+    "crates/bench/src/main.rs",
+    "crates/harness/src/runner.rs",
+]
 region = "code"
 test_code = "skip"
 must_scan = [
@@ -880,48 +892,13 @@ must_scan = [
     "crates/lib/src/write/uring_writer.rs",
     "crates/lib/src/write/pipeline.rs",
     "crates/lib/src/write/writer.rs",
-]
-message = "emit_writer_counters is the once-per-invocation exit hook; only the CLI exit path and the harness runner call it"
-
-# Read-side twin of the writer exit-hook rules. The pool-drop counters are
-# invocation totals, so only the one end-of-invocation hook may emit them; a
-# per-pipeline emission would publish N samples of a total, and the latch
-# would turn the exit call into a no-op after the first. The per-pool emitter
-# is called only by the hook (read/mod.rs); the hook only by the CLI exit path
-# and the library harness's runner.
-[[textlint]]
-require_live_paths = true
-name = "read-pool-counters-emitted-only-from-the-exit-hook"
-pattern = '\bemit_decompress_pool_counters\s*\('
-paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs"]
-exclude = ["crates/lib/src/read/mod.rs", "crates/lib/src/read/pipeline_metrics.rs"]
-region = "code"
-test_code = "skip"
-must_scan = [
     "crates/lib/src/read/pipeline.rs",
     "crates/lib/src/read/reader.rs",
     "crates/lib/src/read/blob.rs",
     "crates/lib/src/read/decompress.rs",
     "crates/lib/src/scan/classify.rs",
 ]
-message = "pool-drop counters are an invocation total; only pbfhogg::read::emit_read_counters (read/mod.rs) emits them"
-
-[[textlint]]
-require_live_paths = true
-name = "read-counter-hook-called-only-from-the-cli-exit-path"
-pattern = '\bemit_read_counters\s*\('
-paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs", "crates/harness/src/**/*.rs"]
-exclude = ["crates/lib/src/read/mod.rs", "crates/cli/src/lib.rs", "crates/harness/src/runner.rs"]
-region = "code"
-test_code = "skip"
-must_scan = [
-    "crates/lib/src/read/pipeline.rs",
-    "crates/lib/src/read/reader.rs",
-    "crates/lib/src/read/blob.rs",
-    "crates/lib/src/read/decompress.rs",
-    "crates/lib/src/scan/classify.rs",
-]
-message = "emit_read_counters is the once-per-invocation exit hook; only the CLI exit path and the harness runner call it"
+message = "Invocation::emit_counters emits once per invocation; only the exit path of a binary and the harness runner call it"
 
 # The Rust-source audits that no one-line forbid rule can express (sealed
 # lifecycle shapes, counter casts, the library static inventory, the ID

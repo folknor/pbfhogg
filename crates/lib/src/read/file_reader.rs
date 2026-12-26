@@ -21,7 +21,13 @@ use crate::read::positional_source::Acquisition;
 #[cfg(feature = "linux-direct-io")]
 use super::direct_extents::DirectExtents;
 
-/// A file reader that selects between buffered and O_DIRECT I/O at runtime.
+/// The file that a reader opened by path reads from, through the page cache or
+/// with `O_DIRECT`.
+///
+/// Public only as the type parameter of such a reader, `BlobReader<FileReader>`
+/// or `ElementReader<FileReader>`; there is no public constructor. To choose
+/// direct reads use [`ElementReader::open_with`](crate::ElementReader::open_with)
+/// or [`BlobReader::open_with`](crate::BlobReader::open_with).
 pub struct FileReader(Inner);
 
 enum Inner {
@@ -59,16 +65,14 @@ impl Seeks {
 #[cfg(feature = "linux-direct-io")]
 struct DirectStream {
     extents: DirectExtents,
-    permit: Option<crate::host::Permit>,
-    _ticket: Option<crate::host::Ticket>,
+    permit: crate::host::Permit,
+    _ticket: crate::host::Ticket,
 }
 
 #[cfg(feature = "linux-direct-io")]
 impl Drop for DirectStream {
     fn drop(&mut self) {
-        if let Some(permit) = &self.permit {
-            self.extents.record_into(permit);
-        }
+        self.extents.record_into(&self.permit);
     }
 }
 
@@ -199,7 +203,7 @@ impl FileReader {
     }
 
     /// Open `source` for the public seekable reader: a regular file, read
-    /// through a pin ([`PinnedInput`](crate::read::input::PinnedInput); a
+    /// through a pin ([`PinnedInput`](crate::PinnedInput); a
     /// path is pinned here, a pinned source opened from its pin), advised
     /// `POSIX_FADV_SEQUENTIAL`, in the positional mode from its first byte
     /// with [`Acquisition::WINDOWS_SEQUENTIAL`], its reads counted into
@@ -431,7 +435,7 @@ impl FileReader {
     /// # Errors
     /// The open failure, or [`ErrorKind::Sealed`](crate::ErrorKind::Sealed)
     /// under a sealed invocation.
-    pub fn buffered_in(path: &Path, invocation: &crate::host::Invocation) -> Result<Self> {
+    pub(crate) fn buffered_in(path: &Path, invocation: &crate::host::Invocation) -> Result<Self> {
         let _call = invocation.call()?;
         Self::buffered_from(InputSource::Path(path), invocation)
     }
@@ -453,20 +457,12 @@ impl FileReader {
     /// direct I/O alignment. Past its first transfer the reader reads ahead
     /// on two threads of its own, in whole extents, joined when it drops.
     #[cfg(feature = "linux-direct-io")]
-    pub fn direct(path: &Path) -> Result<Self> {
-        Self::direct_from(InputSource::Path(path), None)
-    }
-
-    #[cfg(feature = "linux-direct-io")]
-    fn direct_from(
-        source: InputSource<'_>,
-        invocation: Option<&crate::host::Recorder>,
-    ) -> Result<Self> {
+    fn direct_from(source: InputSource<'_>, invocation: &crate::host::Recorder) -> Result<Self> {
         let extents = open_direct_with(source, invocation, DirectExtents::stream)?;
         Ok(Self(Inner::Direct(Box::new(DirectStream {
             extents,
-            permit: invocation.map(crate::host::Recorder::permit),
-            _ticket: invocation.map(|recorder| recorder.ticket(crate::host::Kind::Session)),
+            permit: invocation.permit(),
+            _ticket: invocation.ticket(crate::host::Kind::Session),
         }))))
     }
 
@@ -481,7 +477,7 @@ impl FileReader {
         let call = invocation.call()?;
         open_direct_with(
             source,
-            Some(&call),
+            &call,
             crate::read::direct_extents::DirectExtents::from_opened,
         )
     }
@@ -493,7 +489,7 @@ impl FileReader {
         pool: std::sync::Arc<crate::read::direct_extents::ExtentPool>,
     ) -> Result<crate::read::direct_extents::DirectExtents> {
         let call = invocation.call()?;
-        open_direct_with(source, Some(&call), |file, align, path| {
+        open_direct_with(source, &call, |file, align, path| {
             crate::read::direct_extents::DirectExtents::with_pool(file, align, path, pool)
         })
     }
@@ -506,12 +502,12 @@ impl FileReader {
 #[cfg(feature = "linux-direct-io")]
 fn open_direct_with<T>(
     source: InputSource<'_>,
-    invocation: Option<&crate::host::Recorder>,
+    invocation: &crate::host::Recorder,
     build: impl FnOnce(std::fs::File, usize, &Path) -> Result<T>,
 ) -> Result<T> {
     let path = source.path();
     source
-        .open_direct(invocation)
+        .open_direct(Some(invocation))
         .and_then(|(file, align)| build(file, align, path))
         .map_err(|e| {
             if matches!(
@@ -528,7 +524,7 @@ fn open_direct_with<T>(
 impl FileReader {
     /// Open an input under `invocation`, selecting buffered or O_DIRECT based
     /// on the `direct` flag. A path (`&Path`, `&PathBuf`) is opened as
-    /// given; a [`PinnedInput`](crate::read::input::PinnedInput) is opened as
+    /// given; a [`PinnedInput`](crate::PinnedInput) is opened as
     /// the file it pinned. A buffered open's failed readahead advice counts
     /// into `invocation` (see [`FileReader::buffered_in`]). A direct reader
     /// records its extent totals on drop and keeps the invocation open until
@@ -536,7 +532,7 @@ impl FileReader {
     ///
     /// Returns an error if `direct` is true but the `linux-direct-io` feature
     /// is not enabled.
-    pub fn open_in<'a>(
+    pub(crate) fn open_in<'a>(
         source: impl Into<InputSource<'a>>,
         direct: bool,
         invocation: &crate::host::Invocation,
@@ -546,7 +542,7 @@ impl FileReader {
         if direct {
             #[cfg(feature = "linux-direct-io")]
             {
-                return Self::direct_from(source, Some(&_call));
+                return Self::direct_from(source, &_call);
             }
             #[cfg(not(feature = "linux-direct-io"))]
             {
@@ -581,7 +577,7 @@ impl FileReader {
     /// contains `n` bytes from the current position. Without the post-skip
     /// read, `BufReader::seek_relative` can succeed past EOF on file-backed
     /// readers - the truncation would only surface at the next caller's
-    /// read, leaving callers like `has_indexdata` that don't immediately
+    /// read, leaving callers like the indexdata probe that don't immediately
     /// read again with a silent shape-4 truncation hole. Per
     /// `reference/truncation-handling.md`,
     /// a payload that doesn't deliver the declared `data_size` must
@@ -911,7 +907,7 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let path = dir.path().join("in.osm.pbf");
         let program = "x".repeat(4 * crate::write::IO_BUF_BYTES);
-        let header = crate::block_builder::HeaderBuilder::new()
+        let header = crate::write::HeaderBuilder::new()
             .writing_program(&program)
             .build()
             .unwrap();

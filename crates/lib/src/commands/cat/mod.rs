@@ -229,7 +229,7 @@ impl ConcatenateStats {
 /// # Input
 ///
 /// The inputs can be in any order. Each is opened more than once, and pinned
-/// for the run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// for the run: see [`InputSource::pin`](crate::InputSource::pin).
 /// That takes a file descriptor for each input, or one for a path that is given
 /// several times, and some more. The run asks
 /// [`Host::process`](crate::host::Host::process) for them before it reads
@@ -497,7 +497,14 @@ fn raw_copy_ways(
         return Ok(Ways::BlobsCopied);
     }
     for file in files {
-        if !crate::read::probe::has_indexdata_in(file, direct_io, host)? {
+        let first = crate::read::probe::probe_first_data_blob(
+            file,
+            direct_io,
+            crate::read::probe::HeaderAdmission::Decode,
+            &host.diagnostics,
+            &host.invocation,
+        )?;
+        if !crate::read::probe::counts_as_indexed(first.as_ref()) {
             return Ok(unindexed);
         }
     }
@@ -1617,9 +1624,9 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::block_builder::HeaderBuilder;
     use crate::host::{Diagnostics, Host};
     use crate::output::{Output, Overwrite};
+    use crate::write::HeaderBuilder;
 
     const WAYS: TypeFilter = TypeFilter {
         nodes: false,

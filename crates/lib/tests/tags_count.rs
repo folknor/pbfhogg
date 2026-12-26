@@ -53,9 +53,8 @@ fn pair(k: &str, v: &str, n: u64) -> (String, Option<String>, u64) {
 
 #[test]
 fn tag_counts_refuse_a_late_partial_index_after_workers_start() {
-    use pbfhogg::block_builder::BlockBuilder;
-    use pbfhogg::writer::{Compression, PbfWriter};
-    use pbfhogg::{ByteOffset, ErrorKind};
+    use pbfhogg::write::{BlockBuilder, PbfWriter};
+    use pbfhogg::{ByteOffset, Compression, ErrorKind};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -570,8 +569,8 @@ fn distrust_counts_what_false_indexes_hide() {
 /// on only some of its blobs.
 #[test]
 fn distrust_still_refuses_a_partially_indexed_file() {
-    use pbfhogg::block_builder::BlockBuilder;
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, PbfWriter};
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("partial.osm.pbf");

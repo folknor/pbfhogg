@@ -463,7 +463,7 @@ fn effective_start(start: i64) -> i64 {
 /// adds it. The kinds it claims are checked, and the numbers of nodes and ways.
 ///
 /// The input is read in several passes, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// # Output
 ///

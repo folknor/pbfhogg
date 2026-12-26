@@ -87,7 +87,7 @@ impl SelectParentsStats {
 /// # Input
 ///
 /// The input can be in any order, and the output keeps it. It is pinned for
-/// the run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// the run: see [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// Without indexdata the whole input is decoded. With it, only the blobs of
 /// relations are (none if there are no IDs), those of ways if a node is named,
@@ -412,8 +412,9 @@ mod tests {
     // share that host's invocation (publication refuses another), so a run
     // and its bind take the same local host.
     use super::{SelectParentsOptions, scan_parents};
-    use crate::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
+    use crate::block_builder::{BlockBuilder, MemberData};
     use crate::commands::getid::ElementIds;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
     use crate::{Element, ElementKind, ElementReader, MemberId};
 

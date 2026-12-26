@@ -22,9 +22,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::MemberId;
-use pbfhogg::read::input::InputSource;
 use pbfhogg::transform::{RenumberOptions, RenumberStats, renumber};
+use pbfhogg::{InputSource, MemberId};
 
 use crate::common::{
     TestMember, TestRelation, generate_nodes, generate_ways, read_normalized,

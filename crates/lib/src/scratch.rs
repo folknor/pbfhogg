@@ -1287,7 +1287,7 @@ fn walk_size(path: &Path) -> (u64, bool) {
 ///
 /// # Errors
 /// A path exists but cannot be resolved.
-pub fn is_within(inner: &Path, outer: &Path) -> io::Result<bool> {
+pub(crate) fn is_within(inner: &Path, outer: &Path) -> io::Result<bool> {
     let resolve = |path: &Path| match fs::canonicalize(path) {
         Ok(p) => Ok(Some(p)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),

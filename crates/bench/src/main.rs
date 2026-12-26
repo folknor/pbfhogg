@@ -88,7 +88,7 @@ enum Instrument {
         staging_dir: Option<PathBuf>,
         /// Blob compression: none, zlib or zstd, each optionally `:LEVEL`
         #[arg(long, default_value = "zlib")]
-        compression: pbfhogg::writer::Compression,
+        compression: pbfhogg::Compression,
         /// Output backend
         #[arg(long, value_enum, default_value = "buffered")]
         io_mode: merge::IoMode,
@@ -145,10 +145,8 @@ fn main() -> ExitCode {
     };
 
     let result = run(cli.instrument, &host, host::Markers(fifo.as_ref()));
-    pbfhogg::write::emit_writer_counters(&host.invocation);
-    pbfhogg::read::emit_read_counters(&host.invocation);
-    pbfhogg::write::report_writer_degradations(&host);
-    host.report_io_degradations();
+    host.invocation.emit_counters();
+    host.report_degradations();
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -17,14 +17,14 @@
 
 use crate::process::Nofile;
 use crate::protocol::{AssertionDecl, CallDecl, GeneratedKind, Role, RoleDecl, ScenarioDecl};
-use pbfhogg::CleanAttrs;
 use pbfhogg::host::{Host, PageCachePolicy};
 use pbfhogg::inspect::DigestOptions;
 use pbfhogg::subset::{ExtractManyOptions, ExtractStrategy};
 use pbfhogg::transform::{AddLocationsToWaysOptions, ConcatenateOptions, LocationIndex};
-use pbfhogg::write::OutputBackend;
-use pbfhogg::writer::{Compression, ZlibLevel};
-use pbfhogg::{FieldOverride, HeaderOverrides, Overwrite, TypeFilter};
+use pbfhogg::{
+    CleanAttrs, Compression, FieldOverride, HeaderOverrides, OutputBackend, Overwrite, TypeFilter,
+    ZlibLevel,
+};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1145,8 +1145,7 @@ impl Workload {
 /// A sorted PBF of `blocks` blocks of untagged nodes, ids from 1, each
 /// block written as one blob with indexdata.
 fn write_nodes(path: &Path, blocks: u64) -> pbfhogg::Result<()> {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::PbfWriter;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
     let file = std::fs::File::create(path)?;
     let mut writer = PbfWriter::new(std::io::BufWriter::new(file), NODES_COMPRESSION);
     let header = HeaderBuilder::new();

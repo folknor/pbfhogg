@@ -11,11 +11,12 @@
 
 use std::path::Path;
 
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
+use pbfhogg::Compression;
 use pbfhogg::inspect::{
     CheckWayLocationsOptions, WayLocationReport, WayLocationViolationKind, check_way_locations,
 };
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::PbfWriter;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder};
 
 /// One way: id, refs, and inline coordinates (`None`: no coordinate arrays).
 type Way = (i64, Vec<i64>, Option<Vec<(i32, i32)>>);

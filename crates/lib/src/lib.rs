@@ -118,12 +118,12 @@ println!("Number of ways: {ways}");
 
 ## Example: Write a PBF file
 
-Build blocks with [`BlockBuilder`](crate::block_builder::BlockBuilder) and write them with [`PbfWriter`](crate::writer::PbfWriter):
+Build blocks with [`BlockBuilder`](crate::write::BlockBuilder) and write them with [`PbfWriter`](crate::write::PbfWriter):
 
 ```rust,no_run
-use pbfhogg::write::block_builder::{BlockBuilder, HeaderBuilder};
-use pbfhogg::write::writer::{PbfWriter, Compression};
+use pbfhogg::Compression;
 use pbfhogg::host::Executor;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 let header_bytes = HeaderBuilder::new()
     .bbox(9.0, 54.0, 13.0, 58.0)
@@ -175,11 +175,11 @@ match ElementReader::from_path("does-not-exist.osm.pbf") {
 
 ## Example: Write to memory
 
-For tests or small PBFs, use [`PbfWriter::new`](crate::writer::PbfWriter::new) with any [`Write`](std::io::Write) impl:
+For tests or small PBFs, use [`PbfWriter::new`](crate::write::PbfWriter::new) with any [`Write`](std::io::Write) impl:
 
 ```rust,no_run
-use pbfhogg::write::block_builder::{BlockBuilder, HeaderBuilder};
-use pbfhogg::write::writer::{PbfWriter, Compression};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
 let header_bytes = HeaderBuilder::new().sorted().build()?;
 let mut buf = std::io::Cursor::new(Vec::new());
@@ -282,13 +282,16 @@ pub mod osc;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod osm_id;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
-pub mod output;
+mod output;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod owned;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
+mod parallelism;
 #[doc(hidden)]
 pub mod path_guard;
-pub mod publication;
-pub mod read;
+mod publication;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
+mod read;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod reorder_buffer;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
@@ -305,9 +308,8 @@ pub mod subset;
     feature = "geojson",
     test
 ))]
-#[doc(hidden)]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
-pub mod tag_expr;
+mod tag_expr;
 // The one way the library opens a scope of `std` worker threads: every thread
 // is joined, thread-local destructors included, before the scope returns.
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
@@ -341,15 +343,12 @@ pub mod write;
 // ---------------------------------------------------------------------------
 // Public API re-exports
 //
-// 1. **Explicit item-level re-exports** flatten selected types into the crate
-//    root so external consumers get a clean API:
-//      use pbfhogg::{Element, BlobReader, PrimitiveBlock};
-//
-// 2. **Named module-level re-exports** create short `crate::blob`,
-//    `crate::block_builder`, `crate::writer` paths used throughout the crate.
+// Every public item has one public path (ADR-0012), held by the source-policy
+// rule `public_surface`. The root has what a reader of PBFs needs and what
+// several jobs share: inputs, outputs, elements, errors, how output is
+// compressed. What belongs to one job is in the public module of that job.
 // ---------------------------------------------------------------------------
 
-// Explicit re-exports: flat public API (`pbfhogg::Element`, `pbfhogg::BlobReader`, etc.)
 pub use blob_meta::{BlobBbox, BlobFilter};
 pub use element_id::ElementId;
 pub use element_kind::{ElementKind, ElementKindSet};
@@ -358,10 +357,11 @@ pub use error::{
     StagingProblem, Unresolved,
 };
 pub use output::{
-    BindOutput, BindOutputSet, BoundOutput, BoundOutputDir, BoundOutputSet, Output, OutputDir,
-    OutputSet, Overwrite, Staging,
+    BindOutput, BindOutputSet, BoundOutput, BoundOutputDir, BoundOutputSet, DirWriter, Output,
+    OutputDir, OutputSet, OutputWriter, Overwrite, Staging, Validator,
 };
 pub use owned::{ParseTypeFilterError, TypeFilter};
+pub use parallelism::Parallelism;
 pub use publication::{CancelOutcome, Decision, Effect, Publication, PublishedMember};
 pub use read::blob::{
     Blob, BlobDecode, BlobHeader, BlobReader, BlobReaderSource, BlobType, ByteOffset,
@@ -369,7 +369,8 @@ pub use read::blob::{
 };
 pub use read::block::{
     BlockElementsIter, BlockType, GroupIter, GroupNodeIter, GroupRelationIter, GroupWayIter,
-    HeaderBBox, HeaderBlock, PrimitiveBlock, PrimitiveGroup, ValidatedWay, WayProjection,
+    HeaderBBox, HeaderBlock, HeaderFeature, PrimitiveBlock, PrimitiveGroup, ValidatedWay,
+    WayProjection,
 };
 pub use read::dense::{
     DenseColumns, DenseNode, DenseNodeInfo, DenseNodeInfoIter, DenseNodeIter, DenseRawTagIter,
@@ -379,10 +380,11 @@ pub use read::elements::{
     Element, Info, MemberId, MemberType, Node, RawTagIter, RelMember, RelMemberIter, Relation,
     TagIter, Way, WayNodeLocation, WayNodeLocationsIter, WayRefIter,
 };
+pub use read::file_reader::FileReader;
+pub use read::input::{InputFile, InputSource, PinnedInput};
+pub use read::probe::{BlobIndexProbe, ProbeBlobIndexesOptions, probe_blob_indexes};
 pub use read::reader::{ElementReader, PipelinedBlocks};
 
-// Module re-exports: short internal paths (`crate::blob`, `crate::block_builder`, etc.)
-// Required by imports and doc links in commands/, read/, and write/ modules.
 #[cfg(any(feature = "subset", feature = "transform"))]
 pub use commands::clean::CleanAttrs;
 // The command line's `--output-header` entry.
@@ -391,10 +393,6 @@ pub use commands::clean::CleanAttrs;
 pub use commands::header_overrides::OutputHeaderEntry;
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 pub use commands::header_overrides::{FieldOverride, HeaderOverrides};
-#[doc(hidden)]
-pub use read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
-pub use read::{blob, block, dense, elements, reader};
-pub(crate) use read::{file_reader, frame};
 #[cfg(any(
     feature = "changes",
     feature = "subset",
@@ -402,13 +400,28 @@ pub(crate) use read::{file_reader, frame};
     feature = "geojson"
 ))]
 pub use tag_expr::TagExpression;
+// The expressions file of the command line's tag filters.
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "inspect",
+    feature = "geojson"
+))]
+#[doc(hidden)]
+pub use tag_expr::read_expressions_file;
+pub use write::compression::{Compression, CompressionError, ZlibLevel, ZstdLevel};
+pub use write::options::OutputBackend;
+
+// Short paths for the crate's own modules (`crate::blob`, `crate::writer`).
+pub(crate) use read::{blob, block, elements, file_reader, frame};
+pub(crate) use write::block_builder;
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 pub(crate) use write::file_writer;
-pub use write::{OutputBackend, block_builder, compression::Compression, writer};
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform", test))]
+pub(crate) use write::writer;
 
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod host;
-pub use host::Parallelism;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod process;
 

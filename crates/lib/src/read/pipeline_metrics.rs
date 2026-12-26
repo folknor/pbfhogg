@@ -27,7 +27,7 @@
 //! sequential `for_each` have none of these stages and emit nothing.
 //! Pool-drop counters are invocation totals of every decompression pool, not
 //! only this pipeline's, emitted after dispatch through
-//! [`crate::read::emit_read_counters`]. Existing `pipeline_*` counter names
+//! [`Invocation::emit_counters`]. Existing `pipeline_*` counter names
 //! remain stable for sidecar consumers.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -293,7 +293,7 @@ impl DecompressPoolMetrics {
 }
 
 /// Emit an invocation's pool-drop totals after all its work has joined.
-/// Only `crate::read::emit_read_counters` calls this.
+/// Only `Invocation::emit_counters` calls this.
 pub(crate) fn emit_decompress_pool_counters(
     metrics: &DecompressPoolMetrics,
     invocation: &crate::host::Recorder,

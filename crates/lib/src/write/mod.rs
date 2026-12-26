@@ -1,36 +1,87 @@
-//! PBF write path: block building, blob framing, and the output backends.
+//! Write PBF files.
 //!
-//! # Four backends, deliberately not unified
+//! A PBF file is a header and then blocks of elements, each compressed on its
+//! own:
 //!
-//! `FileWriter` (buffered), `DirectWriter` (`O_DIRECT`), `UringState`
-//! (`io_uring`) and `parallel_writer`'s `pwrite` pool sit behind the
-//! `OutputSink` boundary as four separate implementations. That is a
-//! decision, not drift - see `decisions/0014-output-backends-stay-separate.md`
-//! for why, including the correction that only two of the four ever
-//! duplicated the page-alignment logic that unification proposals cite.
+//! 1. [`HeaderBuilder`] makes the header.
+//! 2. [`BlockBuilder`] collects nodes, ways or relations, one kind per block,
+//!    until the block is full.
+//! 3. [`PbfWriter`] compresses the blocks and writes them, in the order they
+//!    were given.
 //!
-//! What the backends must share, they share by name rather than by
-//! inheritance: the `SeqTotal` / `check_stream_complete` end-of-stream
-//! handshake, the `PermitGuard` write-ahead discipline, the
-//! `WriterMetrics::sync_recorded` / `record_recv_wait` funnels, and the
-//! `flush`-versus-`sync` split. Each of those is enforced or asserted
-//! somewhere concrete; changing one is the trigger to re-read the ADR.
+//! [`flush`](PbfWriter::flush) ends the file and reports what went wrong. A
+//! writer that is dropped without it can lose an error.
 //!
-//! The pipelined backends also share one receive loop,
-//! `pipeline::deliver_in_order`: receive, reorder, time and count each
-//! handoff, prove the stream complete. It touches no bytes, so it is not the
-//! unified buffering core the ADR rejects; each backend is an `OutputSink`
-//! for its byte path and finalizes on its own after the loop returns.
+//! | To write | Use |
+//! |---|---|
+//! | a file, compressing on several threads | [`PbfWriter::to_path`], or [`PbfWriter::to_path_with`] under a [`Host`](crate::host::Host) |
+//! | a file, on the calling thread only | [`PbfWriter::to_path_sync`] |
+//! | to memory, a socket or any other [`Write`](std::io::Write) | [`PbfWriter::new`] |
+//! | a file that appears only once it is complete | [`Output::pbf_writer`](crate::BoundOutput::pbf_writer) of a bound [`Output`](crate::Output) |
+//!
+//! With the feature `linux-direct-io` there are writers that bypass the page
+//! cache, and with `linux-io-uring` one that writes through io_uring.
+//!
+//! How the blocks are compressed is a [`Compression`](crate::Compression).
+//!
+//! # Example
+//!
+//! ```
+//! use pbfhogg::Compression;
+//! use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
+//!
+//! let mut writer = PbfWriter::new(Vec::new(), Compression::default());
+//! writer.write_header(&HeaderBuilder::new().sorted().build()?)?;
+//!
+//! let mut block = BlockBuilder::new();
+//! for id in 1..=20_000 {
+//!     if !block.can_add_node()
+//!         && let Some(bytes) = block.take()?
+//!     {
+//!         writer.write_primitive_block(bytes)?;
+//!     }
+//!     block.add_node(id, 556_761_000, 125_683_000, [("name", "Copenhagen")], None);
+//! }
+//! if let Some(bytes) = block.take()? {
+//!     writer.write_primitive_block(bytes)?;
+//! }
+//! writer.flush()?;
+//! let file: Vec<u8> = writer.into_inner()?;
+//! # assert!(!file.is_empty());
+//! # Ok::<(), pbfhogg::Error>(())
+//! ```
+
+// # Four backends, deliberately not unified
+//
+// `FileWriter` (buffered), `DirectWriter` (`O_DIRECT`), `UringState`
+// (`io_uring`) and `parallel_writer`'s `pwrite` pool sit behind the
+// `OutputSink` boundary as four separate implementations. That is a
+// decision, not drift - see `decisions/0014-output-backends-stay-separate.md`
+// for why, including the correction that only two of the four ever
+// duplicated the page-alignment logic that unification proposals cite.
+//
+// What the backends must share, they share by name rather than by
+// inheritance: the `SeqTotal` / `check_stream_complete` end-of-stream
+// handshake, the `PermitGuard` write-ahead discipline, the
+// `WriterMetrics::sync_recorded` / `record_recv_wait` funnels, and the
+// `flush`-versus-`sync` split. Each of those is enforced or asserted
+// somewhere concrete; changing one is the trigger to re-read the ADR.
+//
+// The pipelined backends also share one receive loop,
+// `pipeline::deliver_in_order`: receive, reorder, time and count each
+// handoff, prove the stream complete. It touches no bytes, so it is not the
+// unified buffering core the ADR rejects; each backend is an `OutputSink`
+// for its byte path and finalizes on its own after the loop returns.
 
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
-pub mod block_builder;
-pub mod compression;
+pub(crate) mod block_builder;
+pub(crate) mod compression;
 mod copy_range;
 #[cfg(feature = "linux-direct-io")]
-pub mod direct_writer;
+pub(crate) mod direct_writer;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod encode;
-pub mod file_writer;
+pub(crate) mod file_writer;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod framing;
 #[cfg(all(
@@ -40,7 +91,7 @@ mod framing;
 pub(crate) use framing::encode_blob_header_into;
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 pub(crate) use framing::{check_data_frame, encoded_body_len, worst_case_body_len};
-pub mod header_builder;
+pub(crate) mod header_builder;
 #[cfg(feature = "changes")]
 pub(crate) mod parallel_gzip;
 pub(crate) mod parallel_writer;
@@ -54,44 +105,20 @@ mod string_table;
 
 pub(crate) mod metrics;
 
-/// Emit `invocation`'s `writer_*` sidecar counters, at most once per
-/// invocation.
-///
-/// Call this once, on the way out, after every `PbfWriter` of the invocation
-/// has been flushed and its outputs published - the CLI does so on its single
-/// exit path. Repeat calls are no-ops, so an early-return path may call it
-/// too.
-///
-/// The counters are the invocation's totals rather than per-writer numbers;
-/// `write::metrics` says why. Under a sealed invocation it does nothing: the
-/// seal's snapshot carries the final values.
-pub fn emit_writer_counters(invocation: &crate::host::Invocation) {
-    if let Ok(call) = invocation.call() {
-        call.metrics().writer.emit_once(&call);
-    }
-}
-
-/// Report, once each, the ways the writers' output or speed fell short of
-/// the normal path, for users who never read sidecar counters:
+/// The writers' half of [`Host::report_degradations`](crate::host::Host::report_degradations):
 ///
 /// - a warning when output blobs lost their optional tag skip-index
-///   (`tagdata`) because their headers exceeded the size limit. Output stays
-///   valid; later tag filtering of that file decodes more blobs.
+///   (`tagdata`) because their headers exceeded the size limit;
 /// - a note when the kernel refused `copy_file_range` for passthrough ranges
 ///   and they were routed to the userspace copy, naming the first refusal.
 ///   The note says only that the userspace copy was selected, not that it
 ///   finished: the count is taken when a range is routed, and this runs on
 ///   failure too.
 ///
-/// Call after dispatch, beside [`emit_writer_counters`]: the counts are the
-/// same invocation totals (of `host.invocation`) behind the
+/// The counts are the invocation totals behind the
 /// `writer_tagdata_dropped_oversize` and `writer_copy_range_fallback_*`
-/// counters, reported to `host.diagnostics`. Under a sealed invocation it
-/// does nothing.
-pub fn report_writer_degradations(host: &crate::host::Host) {
-    let Ok(host) = &host.enter() else {
-        return;
-    };
+/// counters.
+pub(crate) fn report_degradations(host: &crate::host::Entered<'_>) {
     use std::sync::atomic::Ordering::Relaxed;
     let diagnostics = &host.diagnostics;
     let m = &host.invocation.metrics().writer;
@@ -121,13 +148,21 @@ pub fn report_writer_degradations(host: &crate::host::Host) {
         );
     }
 }
-mod options;
+pub(crate) mod options;
 #[cfg(feature = "linux-io-uring")]
-pub mod uring_writer;
+pub(crate) mod uring_writer;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
-pub mod writer;
+pub(crate) mod writer;
 
-pub use options::OutputBackend;
+pub(crate) use options::OutputBackend;
+
+pub use crate::tunables::DEFAULT_ELEMENT_CAP;
+pub use block_builder::{BlockBuilder, MemberData, Metadata, PartialMetadata};
+#[cfg(feature = "linux-direct-io")]
+pub use direct_writer::DirectWriter;
+pub use file_writer::FileWriter;
+pub use header_builder::HeaderBuilder;
+pub use writer::PbfWriter;
 
 /// What a pipelined writer does at end of stream beyond finishing the file
 /// (draining, tail padding, truncation to the logical size).

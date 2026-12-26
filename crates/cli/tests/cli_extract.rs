@@ -34,9 +34,8 @@ use crate::common::{
     write_test_pbf, write_test_pbf_sorted,
 };
 use crate::invoker::{CliInvoker, CliOutput};
-use pbfhogg::MemberId;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
+use pbfhogg::{Compression, MemberId};
 
 const BBOX_STR: &str = "12.4,55.6,12.7,55.8";
 

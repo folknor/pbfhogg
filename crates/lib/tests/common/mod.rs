@@ -47,9 +47,8 @@ pub use model::{
     NormalizedWay, RawMeta,
 };
 
-use pbfhogg::block_builder::{self, BlockBuilder, MemberData};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element, ElementReader, MemberId};
+use pbfhogg::write::{BlockBuilder, MemberData, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, ElementReader, MemberId};
 
 // Scratch comes from the dev-only `pbfhogg-test-scratch` crate, the one
 // owner for every harness; this name is only the integration tests' handle.
@@ -252,7 +251,7 @@ pub(crate) use fd_gate::{FdTicket, heavy_host, with_heavy_ticket};
 // ---------------------------------------------------------------------------
 
 /// Optional test-side element metadata. Every field mirrors
-/// [`pbfhogg::block_builder::Metadata`] but uses `&'static str` for `user` so
+/// [`pbfhogg::write::Metadata`] but uses `&'static str` for `user` so
 /// struct literals stay cheap. `Default` gives a valid, stable set of values
 /// suitable for tests that just want "some metadata" (version 1, epoch 0,
 /// changeset 0, uid 0, user "", visible).
@@ -279,8 +278,8 @@ impl Default for TestMeta {
     }
 }
 
-fn to_block_meta(m: &TestMeta) -> block_builder::Metadata<'_> {
-    block_builder::Metadata {
+fn to_block_meta(m: &TestMeta) -> pbfhogg::write::Metadata<'_> {
+    pbfhogg::write::Metadata {
         version: m.version,
         timestamp: m.timestamp,
         changeset: m.changeset,
@@ -519,7 +518,7 @@ pub fn frame_fixture_blocks(path: &Path, blocks: &[Vec<u8>], framing: FixtureFra
         writer.flush().expect("flush");
     }
 
-    let mut hb = block_builder::HeaderBuilder::new();
+    let mut hb = pbfhogg::write::HeaderBuilder::new();
     if framing.sorted {
         hb = hb.sorted();
     }
@@ -647,7 +646,7 @@ pub fn write_many_block_pbf(path: &Path, node_blocks: usize) {
     let file = std::fs::File::create(path).expect("create pbf");
     let mut writer = PbfWriter::new(file, Compression::default());
 
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .bbox(9.0, 54.0, 13.0, 58.0)
         .build()
         .expect("build header");
@@ -951,14 +950,20 @@ pub fn generate_relations_with_negatives(
 // Indexdata assertions
 // ---------------------------------------------------------------------------
 
+/// The index records of the first data blob, which has to exist.
+fn first_data_blob(path: &Path) -> pbfhogg::BlobIndexProbe {
+    pbfhogg::probe_blob_indexes(path, &Default::default(), &test_host())
+        .expect("probe the first data blob")
+        .expect("a data blob")
+}
+
 /// Assert the PBF's first OsmData blob carries indexdata. Matches the
-/// representativeness assumption of `pbfhogg::has_indexdata`: the first
+/// representativeness assumption of `pbfhogg::probe_blob_indexes`: the first
 /// data blob is trusted to speak for the rest of the file. `write_test_pbf`
 /// and friends always emit indexed blobs, so this is a fast smoke check
 /// that a helper hasn't accidentally dropped indexdata.
 pub fn assert_indexed(path: &Path) {
-    let indexed = pbfhogg::has_indexdata(path, false, &pbfhogg::host::Diagnostics::discard())
-        .expect("probe indexdata");
+    let indexed = first_data_blob(path).indexdata;
     assert!(
         indexed,
         "expected {} to carry indexdata on its first data blob",
@@ -970,8 +975,7 @@ pub fn assert_indexed(path: &Path) {
 /// `write_test_pbf_non_indexed` (see the non-indexed writer helper) to
 /// confirm the blob really landed without the indexdata field.
 pub fn assert_non_indexed(path: &Path) {
-    let indexed = pbfhogg::has_indexdata(path, false, &pbfhogg::host::Diagnostics::discard())
-        .expect("probe indexdata");
+    let indexed = first_data_blob(path).indexdata;
     assert!(
         !indexed,
         "expected {} to have no indexdata on its first data blob",
@@ -1012,8 +1016,7 @@ pub fn assert_every_data_blob_indexed(path: &Path) {
 /// really has a per-blob tag key index before a `--strip-tagdata` run so the
 /// removal is a meaningful assertion.
 pub fn assert_has_tagdata(path: &Path) {
-    let tagged = pbfhogg::has_tagdata(path, false, &pbfhogg::host::Diagnostics::discard())
-        .expect("probe tagdata");
+    let tagged = first_data_blob(path).tag_keys;
     assert!(
         tagged,
         "expected {} to carry tagdata on its first data blob",
@@ -1024,8 +1027,7 @@ pub fn assert_has_tagdata(path: &Path) {
 /// Assert the PBF's first OsmData blob has no tagdata. Pair with
 /// `--strip-tagdata` to confirm the field really landed cleared.
 pub fn assert_no_tagdata(path: &Path) {
-    let tagged = pbfhogg::has_tagdata(path, false, &pbfhogg::host::Diagnostics::discard())
-        .expect("probe tagdata");
+    let tagged = first_data_blob(path).tag_keys;
     assert!(
         !tagged,
         "expected {} to have no tagdata on its first data blob",
@@ -1036,7 +1038,7 @@ pub fn assert_no_tagdata(path: &Path) {
 /// Count OsmData blobs whose `BlobHeader` carries a `tagdata` field (field 4)
 /// by walking every blob frame in the file, not just the first.
 ///
-/// `pbfhogg::has_tagdata` trusts the first data blob; this inspects the whole
+/// `pbfhogg::probe_blob_indexes` trusts the first data blob; this inspects the whole
 /// file so a `--strip-tagdata` run can be proven to have cleared *every* blob
 /// (and so a fixture can be proven to carry tagdata across more than one
 /// blob). Parses the outer PBF envelope directly: each frame is

@@ -988,8 +988,8 @@ const NODES_PER_BLOB: i64 = 6_000;
 /// overlap worker in pass 2. Every node sits at latitude `lat`. Returns its
 /// frames.
 fn write_interleaved_runs(path: &std::path::Path, lat: i32) -> Vec<(u64, u64)> {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
     let file = std::fs::File::create(path).expect("create fixture");
     let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::default());
     writer
@@ -1174,7 +1174,7 @@ fn recording_host(cores: usize) -> (pbfhogg::host::Host, std::sync::Arc<Counters
 /// spend their time in the sweep, not in zlib.
 fn uncompressed_sort_opts() -> SortOptions {
     SortOptions {
-        compression: pbfhogg::writer::Compression::None,
+        compression: pbfhogg::Compression::None,
         allow_unindexed: true,
         ..SortOptions::default()
     }
@@ -1182,7 +1182,7 @@ fn uncompressed_sort_opts() -> SortOptions {
 
 fn uncompressed_opts() -> MergeOptions {
     MergeOptions {
-        compression: pbfhogg::writer::Compression::None,
+        compression: pbfhogg::Compression::None,
         ..default_opts()
     }
 }
@@ -1197,8 +1197,8 @@ fn write_node_blobs(
     blobs: &[Vec<i64>],
     value: impl Fn(i64) -> String,
 ) -> Vec<u64> {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
     let file = std::fs::File::create(path).expect("create fixture");
     let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::None);
     let header = if sorted {
@@ -1444,8 +1444,8 @@ fn sparse_tails_are_demoted_within_the_pinned_budget() {
 /// refusal cleanup; the unit-test drop assertion would mask the error.
 #[test]
 fn a_believed_blob_internally_out_of_order_is_still_refused() {
-    use pbfhogg::block_builder::{BlockBuilder, DEFAULT_ELEMENT_CAP, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, DEFAULT_ELEMENT_CAP, HeaderBuilder, PbfWriter};
 
     // 128 full blobs share one range and exceed the one-million-record
     // threshold. Build the repeated payload once to keep the fixture cheap.
@@ -1569,8 +1569,8 @@ fn tail_way_location(r: i64) -> (i32, i32) {
 /// coordinates and the declaration.
 #[test]
 fn sorted_view_way_cursors_are_demoted_with_their_locations() {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
     const BLOBS: i64 = 12;
     const DENSE: i64 = 8_000;
     const TAIL: i64 = 1 << 40;
@@ -1680,8 +1680,8 @@ fn sorted_view_way_cursors_are_demoted_with_their_locations() {
 /// the versions (a scan of the group per copy would not finish here).
 #[test]
 fn a_many_version_group_ships_block_by_block() {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, Metadata, PbfWriter};
     const VERSIONS: i32 = 100_000;
     let dir = crate::common::test_scratch();
     let a = dir.path().join("a.osm.pbf");
@@ -1756,8 +1756,8 @@ fn a_many_version_group_ships_block_by_block() {
 /// first element, not an unlocated failure of a later write.
 #[test]
 fn an_overlap_block_no_cut_fits_is_refused_at_its_first_input() {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
     // `MAX_BLOB_MESSAGE_SIZE`, the inclusive payload limit.
     const RAW_LIMIT: usize = 32 << 20;
     let dir = crate::common::test_scratch();

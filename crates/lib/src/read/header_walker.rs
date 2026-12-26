@@ -1893,7 +1893,8 @@ pub(crate) mod tests {
         assert!(direct.next_header().expect("direct end").is_none());
         assert_eq!(frames, 6);
     }
-    use crate::block_builder::{BlockBuilder, HeaderBuilder};
+    use crate::block_builder::BlockBuilder;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
 
     #[test]

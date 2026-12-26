@@ -411,10 +411,11 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::block_builder::{BlockBuilder, HeaderBuilder, OwnedBlock};
+    use crate::block_builder::{BlockBuilder, OwnedBlock};
     use crate::host::Host;
     use crate::output::{Output, Overwrite};
     use crate::scan::classify::KindClaims;
+    use crate::write::HeaderBuilder;
     use crate::write::OutputBackend;
     use crate::writer::{Compression, PbfWriter};
 

@@ -423,10 +423,12 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use crate::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-    use crate::host::{Host, Invocation, Parallelism};
+    use crate::Parallelism;
+    use crate::block_builder::{BlockBuilder, MemberData};
+    use crate::host::{Host, Invocation};
     use crate::output::{Output, Overwrite};
     use crate::scratch::RunScratch;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
 
     use super::super::{

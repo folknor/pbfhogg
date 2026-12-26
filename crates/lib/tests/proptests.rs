@@ -6,9 +6,8 @@
 
 use std::io::Cursor;
 
-use pbfhogg::block_builder::{BlockBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element, Info, MemberId, PrimitiveBlock};
+use pbfhogg::write::{BlockBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element, Info, MemberId, PrimitiveBlock};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestCaseResult, TestRunner};
 
@@ -177,7 +176,7 @@ fn member_id(kind: u8, id: i64) -> MemberId {
 
 fn encode(cases: &[CodecCase]) -> Vec<u8> {
     let mut writer = PbfWriter::new(Vec::new(), Compression::None);
-    let header = pbfhogg::write::header_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .build()
         .expect("header");
     writer.write_header(&header).expect("write header");

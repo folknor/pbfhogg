@@ -38,12 +38,11 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::{Path, PathBuf};
 
-use pbfhogg::CleanAttrs;
-use pbfhogg::MemberId;
 use pbfhogg::geo::Bbox;
 use pbfhogg::subset::{
     ExtractManyOptions, ExtractOptions, ExtractStrategy, Region, extract, extract_many,
 };
+use pbfhogg::{CleanAttrs, MemberId};
 
 use crate::common::{
     TestMember, TestRelation, TestWay, generate_nodes, generate_ways, write_multi_block_test_pbf,
@@ -266,7 +265,7 @@ fn regions() -> [Region; 2] {
 
 fn run<'a>(
     route: Route,
-    input: impl Into<pbfhogg::read::input::InputSource<'a>>,
+    input: impl Into<pbfhogg::InputSource<'a>>,
     outputs: &[PathBuf],
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {

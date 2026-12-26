@@ -7,7 +7,7 @@ Status: Accepted (supersedes the user-named-output rules of ADR-0003)
 
 ## Decision
 
-Every file or directory a command produces is a `pbfhogg::output` value -
+Every file or directory a command produces is one of three library values -
 `Output` (one file), `OutputDir` (one directory; the geocode builder takes
 it wrapped as `IndexOutput`, which only `index_output` builds, so its
 index-or-empty rule cannot be skipped, on top of the leftover rule every

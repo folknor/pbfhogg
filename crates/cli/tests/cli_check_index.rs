@@ -762,8 +762,8 @@ fn malformed_payload_without_metadata_is_an_error() {
     let dir = crate::common::test_scratch();
     let input = dir.path().join("malformed.pbf");
     let file = std::fs::File::create(&input).expect("create input");
-    let mut writer = pbfhogg::writer::PbfWriter::new(file, pbfhogg::writer::Compression::None);
-    let header = pbfhogg::block_builder::HeaderBuilder::new()
+    let mut writer = pbfhogg::write::PbfWriter::new(file, pbfhogg::Compression::None);
+    let header = pbfhogg::write::HeaderBuilder::new()
         .build()
         .expect("header");
     writer.write_header(&header).expect("write header");

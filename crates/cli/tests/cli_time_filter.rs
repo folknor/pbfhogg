@@ -16,9 +16,8 @@ use std::path::Path;
 
 use crate::common::read_header;
 use crate::invoker::CliInvoker;
-use pbfhogg::MemberId;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{Compression, MemberId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeSnapshot {

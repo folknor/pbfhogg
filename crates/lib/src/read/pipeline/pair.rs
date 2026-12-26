@@ -330,7 +330,8 @@ impl DecodeState<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::block_builder::{BlockBuilder, HeaderBuilder};
+    use crate::block_builder::BlockBuilder;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
     use std::io::Cursor;
     use std::sync::atomic::AtomicUsize;

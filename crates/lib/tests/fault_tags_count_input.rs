@@ -18,8 +18,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
+use pbfhogg::InputSource;
 use pbfhogg::inspect::{CountTagsOptions, TagCountOrder, count_tags};
-use pbfhogg::read::input::InputSource;
 
 use crate::common::{
     TestWay, generate_nodes, write_multi_block_non_indexed_pbf, write_multi_block_test_pbf,

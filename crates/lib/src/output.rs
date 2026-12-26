@@ -1,115 +1,5 @@
 //! Output publication: the one policy behind every file or directory a
-//! command produces.
-//!
-//! # The contract
-//!
-//! - **Nothing is written under the destination's name until the run has
-//!   succeeded.** Constructing an output reserves a hidden staging entry
-//!   (`.pbfhogg-tmp-<pid>-<n>.<name>`) in the destination's directory, or in
-//!   a caller-chosen staging directory ([`Output::with_staging`]); the
-//!   command writes there, and [`BoundOutput::publish`] renames it into
-//!   place after the final flush and every post-write check. Dropping an
-//!   output without publishing removes the staging entry, so a failed,
-//!   cancelled, panicking or dropped run leaves nothing at the destination
-//!   and leaves a pre-existing destination byte-identical. A run cancelled
-//!   before [`BoundOutput::publish`] decides is refused there; once
-//!   publication has decided it completes (ADR-0019).
-//! - **An output is bound to one invocation before work, for good.**
-//!   [`Output::bind`] (and [`OutputDir::bind`], [`OutputSet::bind`])
-//!   consumes the unbound value and enlists it as pending in the
-//!   invocation's publication log ([`crate::publication`]): the invocation
-//!   then owes it exactly one decision, made by its publication, by
-//!   [`Invocation::cancel`](crate::host::Invocation::cancel), or by the
-//!   bound owner being dropped undecided. Writing and publishing happen only
-//!   on the bound value, under that invocation. Publications of one
-//!   invocation are admitted one at a time through completion, so their
-//!   ordinals are their execution order, and each row records what it did
-//!   to every destination (an [`Effect`](crate::publication::Effect)),
-//!   observed from the renames and removals it made. A process ended without unwinding
-//!   (SIGKILL, the OOM killer, power loss, the CLI's second interrupt) skips
-//!   the cleanup and can leave a hidden `.pbfhogg-tmp-*` entry (in the
-//!   staging directory, when there is one), never a partial file under the
-//!   name the caller chose. Ended inside publication, it can also leave
-//!   `.pbfhogg-backup-*` entries beside the destinations (in the staging
-//!   directory under [`Staging::DirWithBackups`]; empty, holding the
-//!   previous output whole, or holding part of it when the end came while a
-//!   backup was being removed), and each destination holds its previous
-//!   output, its whole new one, or, while a backed-up destination is between
-//!   its two renames, nothing, with the previous output in its backup. A
-//!   group is not all-or-nothing across such an end. At each step a
-//!   publication announces to a test (`PublishStep`) the names are exactly
-//!   what the steps so far describe; between two steps the only operation
-//!   that leaves an intermediate state is a backup's recursive removal,
-//!   which deletes only inside that backup.
-//! - **An existing destination is refused unless the caller asked to replace
-//!   it** ([`Overwrite::Replace`]). The check runs at construction, which a
-//!   caller does before handing the output to a command, so a refusal costs
-//!   no work. Under [`Overwrite::Refuse`] publication itself is exclusive as
-//!   well: a destination that appeared while the command ran is not
-//!   replaced, and a filesystem that cannot publish exclusively is reported
-//!   ([`OutputError::ExclusivePublishUnsupported`]) rather than raced.
-//! - **A symlink is never an output path**, whatever the overwrite intent:
-//!   renaming over it would silently turn the caller's link into a regular
-//!   file. The error names the link and its target.
-//! - **The destination must be of the right kind.** A file output refuses an
-//!   existing directory or special file (renaming over `/dev/null` would
-//!   replace the device node), a directory output refuses an existing
-//!   non-directory or mount point, even under [`Overwrite::Replace`].
-//! - **Nothing pbfhogg never deletes is deleted by publication.** A
-//!   destination named like, or inside, a staging entry, a backup or a run
-//!   directory is refused ([`OutputError::ReservedName`]). A directory to be
-//!   replaced is walked first, and one that holds any of those names
-//!   anywhere inside it is refused ([`OutputError::HoldsLeftovers`]); only an
-//!   index's `.buckets-level*` scratch trees may go with it. The same walk
-//!   runs before a replaced output's backup or a directory output's staging
-//!   is removed recursively, and what it finds is kept and reported.
-//! - **Only a finished writing session is published.** Every output is
-//!   written through [`BoundOutput::writer`], [`BoundOutput::pbf_writer`] or
-//!   [`BoundOutputDir::writer`]; publication refuses an output nobody wrote, or
-//!   whose writer was not finished or failed ([`OutputError::Unfinished`]).
-//! - **Trouble that does not fail the run is reported, never dropped.** Every
-//!   output is constructed with a [`Diagnostics`]; cleanup that fails, and
-//!   anything kept back from cleanup, becomes an `output.cleanup` warning,
-//!   delivered while a panic unwinds too. A sink that panicked earlier has
-//!   been switched off ([`Diagnostics::sink_failed`]) and gets nothing more.
-//!
-//! The staging and backup names, which an external tool may delete, and the
-//! guarantee a caller-chosen staging directory gives a caller that removes
-//! it after a killed run, are defined in `docs/cli/commands.md`,
-//! "Staging directory" and "Names pbfhogg leaves behind". A backup stays
-//! beside its destination unless the caller chose
-//! [`Staging::DirWithBackups`], accepting that removing its staging
-//! directory removes any previous output kept there.
-//! Durability and timing are decided in ADR-0017: writers finish their files,
-//! publication syncs them, and `PUBLISH_START`/`PUBLISH_END` bracket it.
-//!
-//! # Concurrency
-//!
-//! Under `Refuse` the guarantee holds against concurrent processes: the
-//! final step is `renameat2(RENAME_NOREPLACE)` or, for files where that is
-//! unavailable, `link(2)`, both of which fail rather than replace. Under
-//! `Replace` a file's destination is re-inspected after the staged file has
-//! been synced, immediately before the rename; a directory's, which takes a
-//! walk of its tree, before the staged tree is synced;
-//! another process mutating the destination entry in the instant between
-//! that inspection and the rename is outside the contract (the rename never
-//! follows a link, so nothing is written through one), and so is another
-//! process creating entries inside a directory destination while it is being
-//! published: the walks before a recursive removal narrow that window, they
-//! do not close it. Nothing here makes a group of outputs visible to readers
-//! atomically.
-//!
-//! # Shapes
-//!
-//! [`Output`] is one file, [`OutputDir`] one directory (the geocode index),
-//! [`OutputSet`] a group of files published together (`extract --config`).
-//! A group publishes all or nothing as far as failures allow: if a member
-//! fails to install, members already installed are rolled back, and a
-//! rollback step that cannot complete keeps the previous output in a
-//! `.pbfhogg-backup-*` entry (a sibling, or in the staging directory under
-//! [`Staging::DirWithBackups`]) and says so in the error. A lone file
-//! replacing an existing one has no backup, so its rename is irreversible:
-//! a failure after it keeps the new output and reports it as not undone.
+//! command produces. What it promises is the documentation of [`Output`].
 
 // This module is the output choke point the crate-root deny points at: the
 // staging, publication, rollback and directory syncs it owns are the calls
@@ -138,14 +28,6 @@ pub enum Overwrite {
     Refuse,
     /// Replace an existing destination of the right kind.
     Replace,
-}
-
-impl Overwrite {
-    /// `Replace` when `replace` is true, `Refuse` otherwise.
-    #[must_use]
-    pub const fn from_flag(replace: bool) -> Self {
-        if replace { Self::Replace } else { Self::Refuse }
-    }
 }
 
 /// Where publication puts the entries it creates for an output: the staging
@@ -2785,6 +2667,116 @@ fn sync_dir(_dir: &Path, _sync: &PublishSync<'_>) -> io::Result<()> {
 /// the host's invocation at entry) or a `BoundOutput` (refused unless bound
 /// to the host's invocation) and publish it themselves once they have
 /// succeeded.
+///
+/// # The contract
+///
+/// - **Nothing is written under the destination's name until the run has
+///   succeeded.** Constructing an output reserves a hidden staging entry
+///   (`.pbfhogg-tmp-<pid>-<n>.<name>`) in the destination's directory, or in
+///   a caller-chosen staging directory ([`Output::with_staging`]); the
+///   command writes there, and [`BoundOutput::publish`] renames it into
+///   place after the final flush and every post-write check. Dropping an
+///   output without publishing removes the staging entry, so a failed,
+///   cancelled, panicking or dropped run leaves nothing at the destination
+///   and leaves a pre-existing destination byte-identical. A run cancelled
+///   before [`BoundOutput::publish`] decides is refused there; once
+///   publication has decided it completes (ADR-0019).
+/// - **An output is bound to one invocation before work, for good.**
+///   [`Output::bind`] (and [`OutputDir::bind`], [`OutputSet::bind`])
+///   consumes the unbound value and enlists it as pending in the
+///   invocation's publication log ([`Publication`](crate::Publication)): the invocation
+///   then owes it exactly one decision, made by its publication, by
+///   [`Invocation::cancel`](crate::host::Invocation::cancel), or by the
+///   bound owner being dropped undecided. Writing and publishing happen only
+///   on the bound value, under that invocation. Publications of one
+///   invocation are admitted one at a time through completion, so their
+///   ordinals are their execution order, and each row records what it did
+///   to every destination (an [`Effect`](crate::publication::Effect)),
+///   observed from the renames and removals it made. A process ended without unwinding
+///   (SIGKILL, the OOM killer, power loss, the CLI's second interrupt) skips
+///   the cleanup and can leave a hidden `.pbfhogg-tmp-*` entry (in the
+///   staging directory, when there is one), never a partial file under the
+///   name the caller chose. Ended inside publication, it can also leave
+///   `.pbfhogg-backup-*` entries beside the destinations (in the staging
+///   directory under [`Staging::DirWithBackups`]; empty, holding the
+///   previous output whole, or holding part of it when the end came while a
+///   backup was being removed), and each destination holds its previous
+///   output, its whole new one, or, while a backed-up destination is between
+///   its two renames, nothing, with the previous output in its backup. A
+///   group is not all-or-nothing across such an end. At each step a
+///   publication announces to a test (`PublishStep`) the names are exactly
+///   what the steps so far describe; between two steps the only operation
+///   that leaves an intermediate state is a backup's recursive removal,
+///   which deletes only inside that backup.
+/// - **An existing destination is refused unless the caller asked to replace
+///   it** ([`Overwrite::Replace`]). The check runs at construction, which a
+///   caller does before handing the output to a command, so a refusal costs
+///   no work. Under [`Overwrite::Refuse`] publication itself is exclusive as
+///   well: a destination that appeared while the command ran is not
+///   replaced, and a filesystem that cannot publish exclusively is reported
+///   ([`OutputError::ExclusivePublishUnsupported`]) rather than raced.
+/// - **A symlink is never an output path**, whatever the overwrite intent:
+///   renaming over it would silently turn the caller's link into a regular
+///   file. The error names the link and its target.
+/// - **The destination must be of the right kind.** A file output refuses an
+///   existing directory or special file (renaming over `/dev/null` would
+///   replace the device node), a directory output refuses an existing
+///   non-directory or mount point, even under [`Overwrite::Replace`].
+/// - **Nothing pbfhogg never deletes is deleted by publication.** A
+///   destination named like, or inside, a staging entry, a backup or a run
+///   directory is refused ([`OutputError::ReservedName`]). A directory to be
+///   replaced is walked first, and one that holds any of those names
+///   anywhere inside it is refused ([`OutputError::HoldsLeftovers`]); only an
+///   index's `.buckets-level*` scratch trees may go with it. The same walk
+///   runs before a replaced output's backup or a directory output's staging
+///   is removed recursively, and what it finds is kept and reported.
+/// - **Only a finished writing session is published.** Every output is
+///   written through [`BoundOutput::writer`], [`BoundOutput::pbf_writer`] or
+///   [`BoundOutputDir::writer`]; publication refuses an output nobody wrote, or
+///   whose writer was not finished or failed ([`OutputError::Unfinished`]).
+/// - **Trouble that does not fail the run is reported, never dropped.** Every
+///   output is constructed with a [`Diagnostics`]; cleanup that fails, and
+///   anything kept back from cleanup, becomes an `output.cleanup` warning,
+///   delivered while a panic unwinds too. A sink that panicked earlier has
+///   been switched off ([`Diagnostics::sink_failed`]) and gets nothing more.
+///
+/// The staging and backup names, which an external tool may delete, and the
+/// guarantee a caller-chosen staging directory gives a caller that removes
+/// it after a killed run, are defined in `docs/cli/commands.md`,
+/// "Staging directory" and "Names pbfhogg leaves behind". A backup stays
+/// beside its destination unless the caller chose
+/// [`Staging::DirWithBackups`], accepting that removing its staging
+/// directory removes any previous output kept there.
+/// Durability and timing are decided in ADR-0017: writers finish their files,
+/// publication syncs them, and `PUBLISH_START`/`PUBLISH_END` bracket it.
+///
+/// # Concurrency
+///
+/// Under `Refuse` the guarantee holds against concurrent processes: the
+/// final step is `renameat2(RENAME_NOREPLACE)` or, for files where that is
+/// unavailable, `link(2)`, both of which fail rather than replace. Under
+/// `Replace` a file's destination is re-inspected after the staged file has
+/// been synced, immediately before the rename; a directory's, which takes a
+/// walk of its tree, before the staged tree is synced;
+/// another process mutating the destination entry in the instant between
+/// that inspection and the rename is outside the contract (the rename never
+/// follows a link, so nothing is written through one), and so is another
+/// process creating entries inside a directory destination while it is being
+/// published: the walks before a recursive removal narrow that window, they
+/// do not close it. Nothing here makes a group of outputs visible to readers
+/// atomically.
+///
+/// # Shapes
+///
+/// [`Output`] is one file, [`OutputDir`] one directory (the geocode index),
+/// [`OutputSet`] a group of files published together (`extract --config`).
+/// A group publishes all or nothing as far as failures allow: if a member
+/// fails to install, members already installed are rolled back, and a
+/// rollback step that cannot complete keeps the previous output in a
+/// `.pbfhogg-backup-*` entry (a sibling, or in the staging directory under
+/// [`Staging::DirWithBackups`]) and says so in the error. A lone file
+/// replacing an existing one has no backup, so its rename is irreversible:
+/// a failure after it keeps the new output and reports it as not undone.
 #[derive(Debug)]
 pub struct Output {
     target: Target,
@@ -3287,11 +3279,11 @@ impl BoundOutput {
         self
     }
 
-    /// Open the output's single writing session as a pipelined [`PbfWriter`](crate::writer::PbfWriter)
+    /// Open the output's single writing session as a pipelined [`PbfWriter`](crate::write::PbfWriter)
     /// on `backend`, with `header_block_bytes` (a serialized `HeaderBlock`,
-    /// as [`HeaderBuilder::build`](crate::block_builder::HeaderBuilder::build)
+    /// as [`HeaderBuilder::build`](crate::write::HeaderBuilder::build)
     /// makes) already written. The session finishes when the writer's
-    /// [`flush`](crate::writer::PbfWriter::flush) succeeds; any error the writer reports
+    /// [`flush`](crate::write::PbfWriter::flush) succeeds; any error the writer reports
     /// fails it for good. The writer does not `fsync` at its end of stream:
     /// [`publish`](Self::publish) does.
     ///
@@ -3396,7 +3388,7 @@ impl BoundOutput {
 }
 
 /// One output directory, written in a staging directory and swapped into
-/// place as a whole.
+/// place as a whole. What an output promises is said at [`Output`](Output#the-contract).
 #[derive(Debug)]
 pub struct OutputDir {
     target: Target,
@@ -3570,7 +3562,8 @@ impl BoundOutputDir {
 /// Every member is checked at construction, so a refusal for the last
 /// member costs no work, and two members resolving to one file are refused.
 /// Members are lent out as `&Output` only; the set publishes them all at
-/// once.
+/// once. What an output promises, and what a failure halfway through a group
+/// can leave, is said at [`Output`](Output#the-contract).
 #[derive(Debug)]
 pub struct OutputSet {
     members: Vec<Output>,
@@ -4327,7 +4320,7 @@ mod tests {
         let run = crate::host::Host::for_tests();
         let dir = scratch();
         let host = run.entered();
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let out = Output::new(
             dir.path().join("out.osm.pbf"),
             Overwrite::Refuse,
@@ -4582,7 +4575,7 @@ mod tests {
         let dir = scratch();
         let dest = dir.path().join("out.osm.pbf");
         let host = run.entered();
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
 
         // A writer was started and has not reached a successful flush (a
         // `PbfWriter` dropped unflushed would trip its own test assertion, so
@@ -4688,7 +4681,7 @@ mod tests {
         let dir = scratch();
         let dest = dir.path().join("out.osm.pbf");
         let host = run.entered();
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let out = Output::new(&dest, Overwrite::Refuse, &discard()).unwrap();
         let out = out.bind(&run.invocation).expect("bind output fixture");
         let mut writer = out

@@ -4,7 +4,7 @@
 //! directory when dropped, unless [`PathGuard::commit`] was called
 //! first. Use it to avoid leaving scratch state on disk when a command
 //! errors mid-stream. Outputs - anything a caller named - go through
-//! [`crate::output`] instead.
+//! [`Output`](crate::Output) instead.
 //!
 //! Happy-path cost is a single `Option::take`; the actual filesystem
 //! work only runs on the error path.
@@ -95,7 +95,7 @@ fn remove_best_effort(path: &Path, kind: Kind) {
 ///
 /// The identity test of the CLI preflight, which has only paths. A run that
 /// has pinned its input compares the pinned file instead
-/// ([`crate::output`]), since a path can lead elsewhere by then.
+/// (`crate::output`), since a path can lead elsewhere by then.
 ///
 /// # Errors
 /// Returns any canonicalization or metadata error other than not-found.

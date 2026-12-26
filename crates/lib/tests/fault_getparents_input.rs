@@ -18,9 +18,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::read::input::InputSource;
 use pbfhogg::subset::{ElementIds, SelectParentsOptions, SelectParentsStats, select_parents};
-use pbfhogg::{Element, MemberId};
+use pbfhogg::{Element, InputSource, MemberId};
 
 use crate::common::{
     TestMember, TestRelation, TestWay, generate_nodes, write_multi_block_non_indexed_pbf,

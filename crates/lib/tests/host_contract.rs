@@ -407,8 +407,7 @@ fn instrumented_cat(count: i64, invocation: pbfhogg::host::Invocation) -> u64 {
         &host,
     )
     .expect("cat");
-    pbfhogg::write::emit_writer_counters(&host.invocation);
-    pbfhogg::read::emit_read_counters(&host.invocation);
+    host.invocation.emit_counters();
     std::fs::metadata(&out).expect("output").len()
 }
 
@@ -893,7 +892,7 @@ fn one_thread_pool() -> Arc<rayon::ThreadPool> {
 /// A minimal but real PrimitiveBlock: one empty PrimitiveGroup (field 2).
 const EMPTY_BLOCK: [u8; 2] = [0x12, 0x00];
 fn empty_header() -> Vec<u8> {
-    pbfhogg::block_builder::HeaderBuilder::new()
+    pbfhogg::write::HeaderBuilder::new()
         .build()
         .expect("header")
 }
@@ -912,7 +911,7 @@ fn writer_on_a_one_thread_pool_flushes() {
     let path = dir.path().join("pool.pbf");
     let pool = one_thread_pool();
     pool.install(|| -> pbfhogg::Result<()> {
-        let mut writer = pbfhogg::writer::PbfWriter::to_path(
+        let mut writer = pbfhogg::write::PbfWriter::to_path(
             &path,
             Default::default(),
             &empty_header(),
@@ -937,7 +936,7 @@ fn writer_on_a_one_thread_pool_drops_unflushed() {
     // library allows (its unit-test-only flush assertion does not apply to
     // integration tests).
     pool.install(|| -> pbfhogg::Result<()> {
-        let mut writer = pbfhogg::writer::PbfWriter::to_path(
+        let mut writer = pbfhogg::write::PbfWriter::to_path(
             &path,
             Default::default(),
             &empty_header(),
@@ -973,7 +972,7 @@ fn pipelined_framing_runs_on_the_callers_pool() {
             .expect("pool"),
     );
     let write = |path: &std::path::Path| -> pbfhogg::Result<pbfhogg::host::Invocation> {
-        let mut writer = pbfhogg::writer::PbfWriter::to_path(
+        let mut writer = pbfhogg::write::PbfWriter::to_path(
             path,
             Default::default(),
             &empty_header(),
@@ -1001,7 +1000,7 @@ fn pipelined_framing_runs_on_the_callers_pool() {
 fn synchronous_framing_is_never_counted_on_an_executor() {
     let invocation = pbfhogg::host::Invocation::new();
     let mut writer =
-        pbfhogg::writer::PbfWriter::new_in(Vec::new(), Default::default(), invocation.clone())
+        pbfhogg::write::PbfWriter::new_in(Vec::new(), Default::default(), invocation.clone())
             .expect("writer");
     // Driven from a worker of a pool, too: still the caller's thread.
     one_thread_pool().install(|| {
@@ -1019,7 +1018,7 @@ fn ambient_writer_inside_a_foreign_pool_flushes() {
     let path = dir.path().join("ambient.pbf");
     one_thread_pool()
         .install(|| -> pbfhogg::Result<()> {
-            let mut writer = pbfhogg::writer::PbfWriter::to_path(
+            let mut writer = pbfhogg::write::PbfWriter::to_path(
                 &path,
                 Default::default(),
                 &empty_header(),
@@ -1044,7 +1043,7 @@ fn swallowed_framing_panic_surfaces_at_flush() {
             .build()
             .expect("pool"),
     );
-    let mut writer = pbfhogg::writer::PbfWriter::to_path(
+    let mut writer = pbfhogg::write::PbfWriter::to_path(
         &dir.path().join("panic.pbf"),
         Default::default(),
         &empty_header(),
@@ -1066,7 +1065,7 @@ fn swallowed_framing_panic_surfaces_at_flush() {
 /// on a later write (once the writer thread has stopped on it) or at flush.
 #[cfg(pbfhogg_test_hooks)]
 fn write_then_flush<W: std::io::Write>(
-    writer: &mut pbfhogg::writer::PbfWriter<W>,
+    writer: &mut pbfhogg::write::PbfWriter<W>,
     count: usize,
 ) -> pbfhogg::Result<()> {
     for _ in 0..count {
@@ -1098,7 +1097,7 @@ fn swallowed_framing_panics_on_one_worker_fail_flush() {
         (1, 0, "output item 0 ended without a result"),
     ] {
         pool.install(|| {
-            let mut writer = pbfhogg::writer::PbfWriter::to_path(
+            let mut writer = pbfhogg::write::PbfWriter::to_path(
                 &dir.path().join(format!("panic-{count}-{panic_at}.pbf")),
                 Default::default(),
                 &empty_header(),
@@ -1228,7 +1227,7 @@ fn external_backend_output_refusal_stays_typed_across_stage_join() {
                 crate::common::scratch_in(dir.path()),
                 &pbfhogg::transform::AddLocationsToWaysOptions {
                     keep_untagged_nodes: true,
-                    backend: Some(pbfhogg::write::OutputBackend::Direct),
+                    backend: Some(pbfhogg::OutputBackend::Direct),
                     direct_reads: false,
                     index: pbfhogg::transform::LocationIndex::External,
                     inject_prepass: false,
@@ -1839,14 +1838,15 @@ mod direct_read {
     /// `None` on the typed direct-io setup refusal, which skips.
     fn direct_probe(path: &std::path::Path, refused: &str) -> Option<pbfhogg::Error> {
         let host = common::test_host();
-        match pbfhogg::has_indexdata_in(path, true, &host) {
+        let options = pbfhogg::ProbeBlobIndexesOptions { direct_reads: true };
+        match pbfhogg::probe_blob_indexes(path, &options, &host) {
             Ok(_) => panic!("{refused}"),
             Err(error) if common::direct_io_unavailable(&error) => {
                 common::skip(format!("O_DIRECT not supported: {error}"));
                 None
             }
             Err(error) => {
-                common::assert_direct_opened(&host.invocation, "read", "has_indexdata_in");
+                common::assert_direct_opened(&host.invocation, "read", "probe_blob_indexes");
                 Some(error)
             }
         }

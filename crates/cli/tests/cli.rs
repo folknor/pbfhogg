@@ -21,8 +21,8 @@ fn write_minimal_sorted_pbf(path: &Path) {
 }
 
 fn write_minimal_pbf_impl(path: &Path, sorted: bool) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
 
     let file = std::fs::File::create(path).expect("create file");
     let mut writer = PbfWriter::new(file, Compression::default());

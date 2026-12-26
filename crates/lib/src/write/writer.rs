@@ -2,7 +2,7 @@
 //!
 //! Writes valid `.osm.pbf` files. The writer handles the low-level blob framing
 //! (4-byte header length, BlobHeader, compressed Blob) and delegates block
-//! construction to [`BlockBuilder`](crate::block_builder::BlockBuilder).
+//! construction to [`BlockBuilder`](crate::write::BlockBuilder).
 //!
 //! # Pipelined mode
 //!
@@ -24,9 +24,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 
-// Compression type moved to the sibling `compression` module; re-exported
-// here to preserve the public `crate::writer::Compression` API.
-pub use crate::write::compression::{Compression, CompressionError, ZlibLevel, ZstdLevel};
+// Also under `crate::writer`, where the crate's own modules look for it.
+pub(crate) use crate::write::compression::Compression;
 
 // Blob framing / encoding helpers live in the sibling `framing` module.
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
@@ -1032,7 +1031,7 @@ impl<W: Write> PbfWriter<W> {
     /// header in the constructor.
     ///
     /// `header_block_bytes` is a serialized `HeaderBlock` protobuf message,
-    /// typically produced by [`HeaderBuilder::build`](crate::block_builder::HeaderBuilder::build).
+    /// typically produced by [`HeaderBuilder::build`](crate::write::HeaderBuilder::build).
     pub fn write_header(&mut self, header_block_bytes: &[u8]) -> Result<()> {
         let _call = self.cancel.call();
         let result = self
@@ -1051,7 +1050,7 @@ impl<W: Write> PbfWriter<W> {
     /// this method returns immediately. Errors from compression or I/O are
     /// deferred until [`flush`](Self::flush).
     ///
-    /// `block_bytes` is produced by [`BlockBuilder::take`](crate::block_builder::BlockBuilder::take).
+    /// `block_bytes` is produced by [`BlockBuilder::take`](crate::write::BlockBuilder::take).
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn write_primitive_block(&mut self, block_bytes: &[u8]) -> Result<()> {
         let _call = self.cancel.call();
@@ -1092,7 +1091,7 @@ impl<W: Write> PbfWriter<W> {
     /// the block bytes and its tagdata and WayMembers payloads into the
     /// pipeline closure instead of copying them, and frames with the block's
     /// pre-computed [`BlobIndex`](crate::blob_meta::BlobIndex) from
-    /// [`BlockBuilder::take_owned`](crate::block_builder::BlockBuilder::take_owned)
+    /// [`BlockBuilder::take_owned`](crate::write::BlockBuilder::take_owned)
     /// instead of rescanning the serialized bytes. The block's tagdata and
     /// WayMembers are emitted exactly as given: an absent one is not
     /// recomputed.
@@ -1410,7 +1409,7 @@ impl<W: Write> PbfWriter<W> {
         // (`multi-extract` opens one writer per region) publish the same
         // running totals once per region flush, which reads as a per-region
         // breakdown and is not one. The counters are emitted once per
-        // invocation instead - `pbfhogg::write::emit_writer_counters`, which
+        // invocation instead - `Invocation::emit_counters`, which
         // the CLI calls on its single exit path.
         Ok(())
     }
@@ -1551,9 +1550,41 @@ impl PbfWriter<BufWriter<File>> {
     }
 }
 
+#[cfg(feature = "linux-direct-io")]
+impl PbfWriter<crate::write::DirectWriter> {
+    /// Create a synchronous writer that owns an output file opened with
+    /// `O_DIRECT`: [`to_path_direct`](PbfWriter::to_path_direct) without the
+    /// threads.
+    ///
+    /// The returned writer has no header yet. Call
+    /// [`write_header`](Self::write_header), write its blocks, then call
+    /// [`flush`](Self::flush), which ends the file and synchronizes it. After
+    /// that nothing more can be written: direct I/O writes whole pages, and the
+    /// last one has been cut to size. A second `flush` is allowed.
+    ///
+    /// # Errors
+    ///
+    /// The path cannot be created, or names something else than a regular file,
+    /// or its filesystem has no direct I/O.
+    pub fn to_path_direct_sync(path: &Path, compression: Compression) -> Result<Self> {
+        let call = crate::host::Call::detached();
+        // Recorded in the writer's own invocation, which the file does not
+        // hold on to: see `DirectWriter`.
+        let opened = crate::write::DirectWriter::create_in(path, &call).map(|file| {
+            let mut writer = Self::with_permit(file, compression, call.permit()).issued();
+            writer.finalize_writer = |file, metrics| {
+                file.flush()?;
+                Ok(file.sync_all(metrics)?)
+            };
+            writer
+        });
+        named_path(path, opened)
+    }
+}
+
 /// A path constructor's result, named for `path`: its errors, and every
 /// error the writer returns afterwards.
-fn named_path(path: &Path, result: Result<PbfWriter<FileWriter>>) -> Result<PbfWriter<FileWriter>> {
+fn named_path<W: Write>(path: &Path, result: Result<PbfWriter<W>>) -> Result<PbfWriter<W>> {
     match result {
         Ok(mut writer) => {
             writer.output_name = Some(std::sync::Arc::from(path));
@@ -1743,7 +1774,7 @@ mod tests {
     fn malformed_primitive_block_reaches_pipeline_flush() {
         let dir = crate::path_guard::tests::scratch();
         let path = dir.path().join("malformed.pbf");
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let mut writer =
             PbfWriter::to_path(&path, Compression::None, &header, Executor::for_tests()).unwrap();
         // The worker reports on the ordered channel; enqueue may succeed.
@@ -1764,7 +1795,7 @@ mod tests {
     fn a_refused_pool_worker_fails_the_parallel_constructor() {
         let dir = crate::path_guard::tests::scratch();
         let path = dir.path().join("refused.pbf");
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let invocation = crate::host::Call::detached().permit();
         invocation
             .faults()
@@ -1805,7 +1836,7 @@ mod tests {
     fn a_refused_writeback_helper_fails_the_buffered_constructor() {
         let dir = crate::path_guard::tests::scratch();
         let path = dir.path().join("refused.pbf");
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let invocation = crate::host::Call::detached().permit();
         invocation
             .faults()
@@ -1948,7 +1979,7 @@ mod tests {
     fn writing_after_flush_on_a_pipelined_writer_errors_instead_of_panicking() {
         let dir = crate::path_guard::tests::scratch();
         let path = dir.path().join("post-flush.osm.pbf");
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let mut w =
             PbfWriter::to_path(&path, Compression::None, &header, Executor::for_tests()).unwrap();
         w.flush().unwrap();
@@ -2058,7 +2089,7 @@ mod tests {
         std::fs::write(&input_path, &payload).unwrap();
         std::fs::write(&decoy_path, &decoy).unwrap();
 
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let mut w =
             PbfWriter::to_path(&out_path, Compression::None, &header, Executor::for_tests())
                 .unwrap();
@@ -2118,7 +2149,7 @@ mod tests {
     fn a_copy_from_the_output_itself_is_refused_before_queueing() {
         use std::sync::Arc;
 
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         for (backend, open, refusals) in copying_backends() {
             for how in ["path", "hard link", "rebound path"] {
                 let dir = crate::path_guard::tests::scratch();
@@ -2180,7 +2211,7 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let input_path = dir.path().join("input.bin");
         std::fs::write(&input_path, [7u8; 64]).unwrap();
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let mut w = match PbfWriter::to_path_direct(
             &dir.path().join("out.osm.pbf"),
             Compression::None,
@@ -2227,7 +2258,7 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
 
         let dir = crate::path_guard::tests::scratch();
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
 
         let path = dir.path().join("durable.osm.pbf");
         let mut w =
@@ -2340,7 +2371,7 @@ mod tests {
                 .unwrap(),
         );
         let dir = crate::path_guard::tests::scratch();
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let block = [0x12u8, 0x00];
         let raw = super::frame_blob(
             "OSMData",
@@ -2432,7 +2463,7 @@ mod tests {
         }
 
         let dir = crate::path_guard::tests::scratch();
-        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
         let block = [0x12u8, 0x00];
         let raw = super::frame_blob(
             "OSMData",

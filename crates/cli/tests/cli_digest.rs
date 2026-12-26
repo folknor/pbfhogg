@@ -752,8 +752,8 @@ fn full_fixture() -> FullFixture {
 /// Write `f`: nodes 1 to 3, way 10 over them, relation 20, sorted, with
 /// indexdata when `indexed`, one element per block when `one_per_block`.
 fn write_full(path: &Path, f: &FullFixture, indexed: bool, one_per_block: bool) {
-    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
 
     let to_meta = |m: &TestMeta| Metadata {
         version: m.version,

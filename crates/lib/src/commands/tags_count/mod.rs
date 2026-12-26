@@ -156,7 +156,7 @@ pub struct CountTagsOptions {
     /// How many threads decode and count. `Auto` derives it from
     /// [`Host::resources`](crate::host::Host::resources). The result does not
     /// depend on it.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
     /// Decode every blob, instead of trusting what its indexdata and its list
     /// of tag keys say it holds.
     ///
@@ -185,7 +185,7 @@ impl Default for CountTagsOptions {
             min_count: 0,
             max_count: None,
             order: TagCountOrder::default(),
-            parallelism: crate::host::Parallelism::Auto,
+            parallelism: crate::Parallelism::Auto,
             distrust_blob_indexes: false,
             allow_unindexed: false,
             direct_reads: false,
@@ -231,7 +231,7 @@ impl CountTagsOptions {
 ///
 /// The input must be a regular file, in any order. In a file with history,
 /// every version counts. The input is pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// The count can skip blobs that by their indexdata or their list of tag keys
 /// hold nothing to be counted. Both are trusted unless

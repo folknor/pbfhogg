@@ -77,7 +77,7 @@ pub struct DeriveChangesOptions {
     pub delete_timestamp: Option<u64>,
     /// Worker threads. `Auto` uses one per core of the host. The changes do
     /// not depend on it.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
     /// Read both files with `O_DIRECT`. Refused in a build without the
     /// `linux-direct-io` feature.
     pub direct_reads: bool,
@@ -198,7 +198,7 @@ pub(crate) fn derive_changes_to(
     } = options;
     host.invocation.check()?;
     // The name rule every OSC producer shares, applied before any work.
-    let gzip = crate::osc::output_is_gzip(output.destination())?;
+    let gzip = crate::osc::write::output_is_gzip(output.destination())?;
     // The delete override must be one OSC can spell, judged once here, before
     // either input is opened and whether or not any delete is ever written.
     check_delete_timestamp(timestamp)?;
@@ -1440,7 +1440,7 @@ fn derive_ranges<'feed>(
 fn assemble_osc(
     output: &crate::output::BoundOutput,
     sink: &ChangeSink,
-    parallelism: crate::host::Parallelism,
+    parallelism: crate::Parallelism,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
     let creates_path = &sink.creates_path;
@@ -1459,9 +1459,9 @@ fn assemble_osc(
     host.invocation.check()?;
 
     // Framing follows the output name, the rule every OSC producer shares
-    // (`crate::osc::output_is_gzip`): `.osc.gz` is written as ordered gzip
+    // (`crate::osc::write::output_is_gzip`): `.osc.gz` is written as ordered gzip
     // chunks, `.osc` as plain XML.
-    let gzip = crate::osc::output_is_gzip(output.destination())?;
+    let gzip = crate::osc::write::output_is_gzip(output.destination())?;
     // The three XML fragments remain live throughout gzip assembly. Their
     // exact lengths are now known, but are not the compressed output size:
     // refusing unless that much space remains would reject compressible XML.

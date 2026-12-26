@@ -1570,9 +1570,9 @@ and further bytes. pbfhogg compares exactly and refuses those. Unknown
 optional feature names are accepted. Every HeaderBlock decode refuses, and
 every command that reads elements or derives metadata from data blobs
 decodes the header first, `inspect` included, as `osmium fileinfo` does.
-The public indexdata and tagdata probes (`has_indexdata`,
-`has_indexdata_in`, `has_tagdata`, and so `inspect --indexed`) decode the
-header too, though they read no data payload, so no `inspect` mode answers
+The public probe for indexdata and lists of tag keys (`probe_blob_indexes`,
+and so `inspect --indexed`) decodes the
+header too, though it reads no data payload, so no `inspect` mode answers
 for a file the readers refuse. The one path that never decodes the header is
 `degrade`'s header-only passthrough: it copies the OSMData payload bytes and
 keeps the required-feature declarations in the header it forwards. A

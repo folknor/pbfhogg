@@ -18,7 +18,7 @@ use crate::pinned_cell::{self, Cell, Judged};
 use std::path::Path;
 
 use pbfhogg::inspect::{Digest, DigestOptions};
-use pbfhogg::read::input::{InputSource, PinnedInput};
+use pbfhogg::{InputSource, PinnedInput};
 
 use crate::common::{TestNode, write_multi_block_test_pbf};
 

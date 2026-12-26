@@ -36,10 +36,11 @@ use std::ops::Range;
 use rayon::prelude::*;
 
 use crate::ElementKind;
-use crate::block_builder::{BlockBuilder, DEFAULT_ELEMENT_CAP};
+use crate::block_builder::BlockBuilder;
 use crate::file_writer::FileWriter;
 use crate::osc::sorted::SortedDiff;
 use crate::tunables::APPLY_CHANGES_CREATE_BATCH_BLOCKS;
+use crate::write::DEFAULT_ELEMENT_CAP;
 use crate::writer::{Compression, PbfWriter, frame_blob_pipelined};
 
 use super::Result;

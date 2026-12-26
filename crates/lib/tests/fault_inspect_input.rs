@@ -26,8 +26,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
+use pbfhogg::InputSource;
 use pbfhogg::inspect::InspectRequest;
-use pbfhogg::read::input::InputSource;
 
 use crate::common::{TestNode, TestRelation, TestWay, generate_nodes};
 
@@ -181,7 +181,7 @@ fn check_route(route: Route) {
             &cell,
             |host| {
                 if route.decode_only {
-                    let pin = pbfhogg::read::input::PinnedInput::pin(&input, host)?;
+                    let pin = pbfhogg::PinnedInput::pin(&input, host)?;
                     run_inspect(route, &pin, host)
                 } else {
                     run_inspect(route, &input, host)
@@ -562,7 +562,7 @@ fn find_element_reads_only_the_pinned_input() {
         let replacement = dir.path().join("replacement.osm.pbf");
         write_input(&input, true);
         write_replacement(&replacement, true);
-        let run = |source: &pbfhogg::read::input::PinnedInput, host: &pbfhogg::host::Host| {
+        let run = |source: &pbfhogg::PinnedInput, host: &pbfhogg::host::Host| {
             let options = pbfhogg::inspect::FindElementOptions {
                 direct_reads: direct,
                 ..Default::default()
@@ -573,7 +573,7 @@ fn find_element_reads_only_the_pinned_input() {
         let cell = Cell::new("find_element", direct, &input, &replacement, 1, "D");
         pinned_cell::check(
             &cell,
-            |host| run(&pbfhogg::read::input::PinnedInput::pin(&input, host)?, host),
+            |host| run(&pbfhogg::PinnedInput::pin(&input, host)?, host),
             |found| {
                 assert!(found, "node 30 is in the unreplaced input");
                 found
@@ -602,7 +602,7 @@ fn find_element_reads_only_the_pinned_input() {
 
 /// The size `inspect_header` reports through `pin`, its header checked.
 fn inspect_header_size(
-    pin: &pbfhogg::read::input::PinnedInput,
+    pin: &pbfhogg::PinnedInput,
     direct: bool,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<u64> {
@@ -634,13 +634,13 @@ fn inspect_header_takes_the_size_from_its_one_open() {
                 .len(),
             "the sizes must differ for the check to mean anything"
         );
-        let header = |source: &pbfhogg::read::input::PinnedInput, host: &pbfhogg::host::Host| {
+        let header = |source: &pbfhogg::PinnedInput, host: &pbfhogg::host::Host| {
             inspect_header_size(source, direct, host)
         };
         let cell = Cell::new("inspect_header", direct, &input, &replacement, 1, "D");
         pinned_cell::check(
             &cell,
-            |host| header(&pbfhogg::read::input::PinnedInput::pin(&input, host)?, host),
+            |host| header(&pbfhogg::PinnedInput::pin(&input, host)?, host),
             |file_size| {
                 assert_eq!(file_size, size, "the unreplaced size");
                 file_size

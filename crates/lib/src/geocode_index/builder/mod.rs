@@ -233,7 +233,7 @@ pub struct BuildStats {
 /// (`InvalidArgument` otherwise) and is pinned for the build: a path is
 /// pinned once the configuration and output are checked, a caller's pin is
 /// shared as it is (see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin)).
+/// [`InputSource::pin`](crate::InputSource::pin)).
 pub fn build_geocode_index<'a>(
     input: impl Into<crate::read::input::InputSource<'a>>,
     config: &BuildConfig,
@@ -1246,10 +1246,11 @@ mod build_tests {
     use std::path::Path;
 
     use crate::MemberId;
-    use crate::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
+    use crate::block_builder::{BlockBuilder, MemberData};
     use crate::host::Host;
     use crate::read::input::PinnedInput;
     use crate::scratch::RunScratch;
+    use crate::write::HeaderBuilder;
     use crate::writer::{Compression, PbfWriter};
 
     use super::*;

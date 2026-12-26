@@ -87,7 +87,7 @@ pub struct ApplyChangesOptions {
     /// one that writes. `Auto` leaves two of the host's cores to those and
     /// uses at least two workers. `Fixed(n)` also caps the jobs a large
     /// change file is parsed with.
-    pub parallelism: crate::host::Parallelism,
+    pub parallelism: crate::Parallelism,
     #[cfg(test)]
     rewrite_mode: RewriteMode,
 }
@@ -285,7 +285,7 @@ fn wire_locations(
 /// [`ApplyChangesOptions::header`].
 ///
 /// The base is read in several passes, and pinned for the run: see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// [`InputSource::pin`](crate::InputSource::pin).
 ///
 /// # Errors
 ///
@@ -911,8 +911,8 @@ mod tests {
 
     use super::*;
     use crate::ElementKind::{Node, Relation, Way};
-    use crate::block_builder::{DEFAULT_ELEMENT_CAP, HeaderBuilder};
     use crate::read::header_walker::HeaderWalker;
+    use crate::write::{DEFAULT_ELEMENT_CAP, HeaderBuilder};
     use crate::writer::{Compression, PbfWriter};
     use crate::{BlobDecode, BlobReader, Element, ElementKind};
     use protohoggr::{encode_bytes_field, encode_bytes_field_always, encode_varint};
@@ -1028,7 +1028,7 @@ mod tests {
         let options = ApplyChangesOptions {
             compression: Compression::None,
             locations_on_ways: locations.then(LocationsOnWays::default),
-            parallelism: crate::host::Parallelism::from_jobs(1),
+            parallelism: crate::Parallelism::from_jobs(1),
             rewrite_mode,
             ..ApplyChangesOptions::default()
         };

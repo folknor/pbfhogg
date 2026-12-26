@@ -40,9 +40,8 @@
 use std::path::Path;
 
 use crate::invoker::CliInvoker;
-use pbfhogg::MemberId;
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, PbfWriter};
+use pbfhogg::{Compression, MemberId};
 
 /// What one blob in a hand-laid fixture holds.
 enum Blob {

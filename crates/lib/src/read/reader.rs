@@ -1266,9 +1266,16 @@ impl ByteBudget {
 }
 
 impl ElementReader<FileReader> {
-    /// The metadata of the file this reader opened (an `fstat` of its own
-    /// descriptor, never a stat of the path).
-    pub(crate) fn file_metadata(&self) -> std::io::Result<std::fs::Metadata> {
+    /// The metadata of the file this reader opened, such as its size.
+    ///
+    /// It is asked of the open file as it is now, not of the path, so it
+    /// describes the file that [`header`](Self::header) came from even if
+    /// another one has taken its name.
+    ///
+    /// # Errors
+    ///
+    /// The system's, if it cannot tell.
+    pub fn file_metadata(&self) -> std::io::Result<std::fs::Metadata> {
         self.blob_iter.file_metadata()
     }
 
@@ -1698,7 +1705,8 @@ mod tests {
 
     #[test]
     fn sorted_history_allows_repeated_node_ids_in_both_iteration_paths() {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
+        use crate::block_builder::{BlockBuilder, Metadata};
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let mut pbf = Vec::new();
@@ -1935,7 +1943,8 @@ mod tests {
     /// four dense nodes each. Enough distinct blobs to exercise batching,
     /// budget backpressure, and mid-stream failures.
     fn build_pbf(data_blobs: usize) -> Vec<u8> {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let mut buf = Vec::new();

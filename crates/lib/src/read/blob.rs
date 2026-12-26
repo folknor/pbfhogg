@@ -272,7 +272,7 @@ impl Blob {
     /// [`PrimitiveBlock::from_vec_projecting`]: one walk of the block's ways
     /// serves both validation and the projection. The projection comes back
     /// only with an accepted block; see
-    /// [`WayProjection`](crate::block::WayProjection) for its provisional
+    /// [`WayProjection`](crate::WayProjection) for its provisional
     /// contract.
     pub fn to_primitiveblock_projecting<P: crate::block::WayProjection>(
         &self,
@@ -1619,7 +1619,7 @@ impl SeekableBlobReader {
     /// Open the regular file at `path`. The reader starts at offset 0 under a
     /// fresh invocation of its own, which its reads count into.
     ///
-    /// The path is pinned first ([`PinnedInput`](crate::read::input::PinnedInput)),
+    /// The path is pinned first ([`PinnedInput`](crate::PinnedInput)),
     /// which classifies it without reading it, so a FIFO is refused without
     /// connecting to a writer waiting on it, and the file read is the one
     /// pinned. Where `/proc/self/fd` cannot reopen the pin, the path is
@@ -1672,7 +1672,7 @@ impl SeekableBlobReader {
     }
 
     /// [`Self::open`] of `source` under `host`: a path (pinned here) or a
-    /// [`PinnedInput`](crate::read::input::PinnedInput) the caller holds
+    /// [`PinnedInput`](crate::PinnedInput) the caller holds
     /// (opened from its pin, so the reader reads the file pinned); the
     /// host's diagnostics, and its invocation, which the reads count into
     /// and whose cancellation stops the reader at the next frame (one
@@ -2219,7 +2219,8 @@ mod tests {
 
     /// A header blob followed by one data blob, in memory.
     fn one_block_pbf() -> Vec<u8> {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let mut buf: Vec<u8> = Vec::new();
@@ -2595,7 +2596,8 @@ mod tests {
     /// count and hard-errors on a mismatch.
     #[test]
     fn way_member_count_exposes_within_byte_gap_vs_decoded_ways() {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
 
         let mut bb = BlockBuilder::new();
@@ -2657,7 +2659,8 @@ mod tests {
     /// window threshold, and every frame's offset (its own walk, by the
     /// stream).
     fn small_frames(path: &Path, frames: i64) -> Vec<u64> {
-        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::block_builder::BlockBuilder;
+        use crate::write::HeaderBuilder;
         use crate::writer::{Compression, PbfWriter};
         let file = std::fs::File::create(path).expect("create");
         let mut writer = PbfWriter::new(file, Compression::default());

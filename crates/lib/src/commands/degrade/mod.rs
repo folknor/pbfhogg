@@ -99,7 +99,7 @@ use rustc_hash::FxHashSet;
 use super::Result;
 use crate::ElementKind;
 use crate::blob::BlobKind;
-use crate::block_builder::{BlockBuilder, DEFAULT_ELEMENT_CAP, MemberData, OwnedBlock};
+use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{
     ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
@@ -118,6 +118,7 @@ use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
 use crate::read::probe::require_indexdata;
 use crate::scan::classify::{KindSchedules, PhasedRest, parallel_project_phase};
+use crate::write::DEFAULT_ELEMENT_CAP;
 use crate::write::OutputBackend;
 use crate::writer::{Compression, PbfWriter, strip_blob_header_fields};
 use crate::{Element, ElementReader};
@@ -505,7 +506,7 @@ impl DegradeStats {
 /// readable input serves it, a FIFO included (with buffered reads). The decode
 /// path reads it in several passes, so there it must be a regular file
 /// (`InvalidArgument` otherwise) and is pinned for the run (see
-/// [`PinnedInput`](crate::read::input::PinnedInput)). A caller's pin is
+/// [`PinnedInput`](crate::PinnedInput)). A caller's pin is
 /// used as it is on either route; where a later open cannot reach the
 /// pinned file, an input replaced mid-run fails with `InputReplaced` and
 /// nothing is published.

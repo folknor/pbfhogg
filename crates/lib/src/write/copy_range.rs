@@ -31,7 +31,7 @@
 //! at planet scale, so every range routed to it is counted
 //! (`writer_copy_range_fallback_ranges` / `_bytes`), the first refusing errno
 //! is kept, and the CLI turns them into one note per run
-//! (`report_writer_degradations`).
+//! (`Host::report_degradations`).
 //!
 //! The module compiles in every build, and every backend that can splice
 //! does so in every build: splicing used to need the `linux-direct-io`
@@ -554,7 +554,7 @@ fn unsafe_pair(input: &InputFile, offset: u64, len: u64) -> Error {
 /// batch of `WILLNEED` advice, as the kernel call is passed: production
 /// passes `fadvise::will_need_extent`, tests a recorder that can cancel.
 /// Advice time accumulates in the invocation's metrics and is published once
-/// at the end of the run (`read::emit_read_counters`), never per copy: the
+/// at the end of the run (`Invocation::emit_counters`), never per copy: the
 /// pool's workers copy concurrently.
 #[cfg(target_os = "linux")]
 #[allow(clippy::cast_possible_wrap, clippy::too_many_arguments)]

@@ -191,9 +191,9 @@ pub(crate) struct InvocationMetrics {
     pub(crate) fadvise: Padded<crate::fadvise::FadviseMetrics>,
     pub(crate) body_advice: Padded<crate::read::body_advice::BodyAdviceMetrics>,
     pub(crate) direct_io: Padded<crate::direct_io::DirectIoMetrics>,
-    /// Latch for the end-of-invocation read emission
-    /// (`crate::read::emit_read_counters`), so repeat calls are no-ops.
-    pub(crate) read_emitted: std::sync::atomic::AtomicBool,
+    /// Latch for the end-of-invocation emission of the totals
+    /// (`Invocation::emit_counters`), so repeat calls are no-ops.
+    pub(crate) totals_emitted: std::sync::atomic::AtomicBool,
 }
 
 impl InvocationMetrics {

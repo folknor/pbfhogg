@@ -227,30 +227,6 @@ Reported by: the implementer of the `geojson` entry points (2026-12-26).
 
 Kind: coverage gap.
 
-## VER-189 - The cancellation inventory counts modules, not operations
-
-Reported by: the implementer of making `commands` private and its spar partner
-(2026-12-26); read from source.
-
-`crates/lib/tests/cancel.rs` and the source-policy rule `command_modules` count
-modules. A further operation in a module that is swept already, or one put in a
-helper such as `prepared` or `relation_closure`, is noticed by nothing: the
-`cat` scenario runs `concatenate` alone, so `transform::merge` and `reindex`
-have no cancellation scenario. One idea, not done: an audit holding the
-functions the group modules re-export, hidden `degrade` included, against the
-scenarios that call them; it has to tell operations from parsers and option
-types and needs a new notion in the registry.
-
-The rule also does not prove that `sweeps!` makes a test of every name, does
-not follow a command placed outside `crates/lib/src/commands/` (the geocode
-builder is one), does not expand macros, takes `src/lib.rs` for the library's
-root, and refuses any attribute on the `sweeps!` call, which is stricter than
-needed. `geocode_builder` is taken out of the sweep list by a filter and a
-`+ 1`, and is the rule's exception; naming the scenarios outside `commands`
-separately was thought of and not done.
-
-Kind: coverage gap.
-
 ## VER-190 - verify cannot judge hidden creates and modifies in a change file
 
 Reported by: the implementer of the count-overflow fix and its spar partner

@@ -24,8 +24,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Instant;
 
+use pbfhogg::Compression;
 use pbfhogg::host::{Executor, Invocation};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::write::PbfWriter;
 
 /// A minimal but real PrimitiveBlock: one empty PrimitiveGroup (field 2).
 const EMPTY_BLOCK: [u8; 2] = [0x12, 0x00];
@@ -51,9 +52,7 @@ enum End {
 }
 
 fn open(backend: Backend, path: &Path, executor: Executor) -> PbfWriter<impl Write> {
-    let header = pbfhogg::block_builder::HeaderBuilder::new()
-        .build()
-        .unwrap();
+    let header = pbfhogg::write::HeaderBuilder::new().build().unwrap();
     match backend {
         Backend::Buffered => PbfWriter::to_path(path, Compression::None, &header, executor),
         Backend::Parallel => {

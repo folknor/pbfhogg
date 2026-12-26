@@ -298,8 +298,7 @@ fn publication_cannot_be_reentered_from_a_hook() {
 #[cfg(pbfhogg_test_hooks)]
 mod faults {
     use super::*;
-    use pbfhogg::output::PublishFault;
-    use pbfhogg::test_hooks::PublishStep;
+    use pbfhogg::test_hooks::{PublishFault, PublishStep};
 
     /// The cancel and the decision race on the log, parked from both
     /// sides. Parked before the decision (at its checkpoint), a cancel

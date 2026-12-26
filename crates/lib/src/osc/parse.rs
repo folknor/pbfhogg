@@ -13,18 +13,13 @@ use crate::ElementKind;
 
 use super::ParseResult;
 use super::compact::{
-    ArenaMeta, NODE_META_OFF, RELATION_META_OFF, WAY_META_OFF, arena_append_node,
-    arena_append_relation, arena_append_way, version_at,
+    ArenaMeta, CompactNodeRef, CompactRelationRef, CompactWayRef, NODE_META_OFF, RELATION_META_OFF,
+    WAY_META_OFF, arena_append_node, arena_append_relation, arena_append_way, version_at,
 };
 use super::interner::StringInterner;
 use super::version_floor::VersionFloor;
 pub(crate) use super::xml_parse::HiddenUpserts;
 use super::xml_parse::{CompactSink, parse_osc_path};
-
-pub use super::compact::{
-    CompactMemberIter, CompactNodeRef, CompactRefIter, CompactRelationRef, CompactTagIter,
-    CompactWayRef,
-};
 
 // ---------------------------------------------------------------------------
 // CompactDiffOverlay

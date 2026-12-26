@@ -1,6 +1,6 @@
 use crate::common::{TestNode, TestRelation, TestWay, generate_nodes, write_multi_block_test_pbf};
-use pbfhogg::block_builder::{self, BlockBuilder};
-use pbfhogg::writer::{Compression, PbfWriter};
+use pbfhogg::Compression;
+use pbfhogg::write::{BlockBuilder, PbfWriter};
 
 /// The value of an `inspect --get` key.
 fn get(
@@ -62,7 +62,7 @@ fn write_simple_pbf(path: &std::path::Path) {
 }
 
 fn write_nodes_blocks(path: &std::path::Path, blocks: &[usize]) {
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .build()
         .expect("build header");
     let mut writer = PbfWriter::to_path(
@@ -1080,7 +1080,9 @@ fn only_the_decode_reads_a_fifo() {
 fn summarize_counts_locations_per_way() {
     let dir = crate::common::test_scratch();
     let input = dir.path().join("located.osm.pbf");
-    let header = block_builder::HeaderBuilder::new().build().expect("header");
+    let header = pbfhogg::write::HeaderBuilder::new()
+        .build()
+        .expect("header");
     let mut writer = PbfWriter::to_path(
         &input,
         Compression::default(),
@@ -1506,7 +1508,11 @@ fn forced_node_stats_refuses_a_late_partial_index_after_workers_start() {
 
     let mut writer = PbfWriter::new(Vec::new(), Compression::None);
     writer
-        .write_header(&block_builder::HeaderBuilder::new().build().expect("header"))
+        .write_header(
+            &pbfhogg::write::HeaderBuilder::new()
+                .build()
+                .expect("header"),
+        )
         .expect("write header");
     let header = writer.into_inner().expect("header bytes");
     let first = header.len() as u64;
@@ -1593,7 +1599,11 @@ fn indexed_node_stats_refuses_a_late_partial_index_after_workers_start() {
 
     let mut writer = PbfWriter::new(Vec::new(), Compression::None);
     writer
-        .write_header(&block_builder::HeaderBuilder::new().build().expect("header"))
+        .write_header(
+            &pbfhogg::write::HeaderBuilder::new()
+                .build()
+                .expect("header"),
+        )
         .expect("write header");
     // The tail lies beyond both bounded queues.
     for _ in 0..2_048 {
@@ -1782,7 +1792,11 @@ fn find_element_takes_a_partially_indexed_file() {
     let input = dir.path().join("partial.osm.pbf");
     let mut writer = PbfWriter::new(Vec::new(), Compression::None);
     writer
-        .write_header(&block_builder::HeaderBuilder::new().build().expect("header"))
+        .write_header(
+            &pbfhogg::write::HeaderBuilder::new()
+                .build()
+                .expect("header"),
+        )
         .expect("write header");
     let mut block = BlockBuilder::new();
     for id in [1, 2, 3] {
@@ -2027,8 +2041,7 @@ fn report_header_quotes_file_name_and_features() {
 #[test]
 fn find_element_quotes_and_escapes_text() {
     use crate::common::{TestMember, TestMeta};
-    use pbfhogg::ElementKind;
-    use pbfhogg::MemberId;
+    use pbfhogg::{ElementKind, MemberId};
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("text.osm.pbf");
@@ -2310,7 +2323,7 @@ fn inspect_extended_checks_raw_size_before_projecting() {
 
 /// Node blocks with the given IDs, one block per slice.
 fn write_node_id_blocks(path: &std::path::Path, blocks: &[&[i64]]) {
-    let header = block_builder::HeaderBuilder::new()
+    let header = pbfhogg::write::HeaderBuilder::new()
         .build()
         .expect("build header");
     let mut writer = PbfWriter::to_path(
@@ -2373,7 +2386,9 @@ fn full_decode_judges_id_order_across_blob_boundaries() {
 fn inspect_empty_payload_is_visible_but_neutral_to_ordering() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("empty-block.osm.pbf");
-    let header = block_builder::HeaderBuilder::new().build().expect("header");
+    let header = pbfhogg::write::HeaderBuilder::new()
+        .build()
+        .expect("header");
     let mut writer = PbfWriter::to_path(
         &path,
         Compression::default(),

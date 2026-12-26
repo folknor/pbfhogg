@@ -20,9 +20,8 @@ use crate::common::{
     write_multi_block_test_pbf, write_test_pbf_non_indexed,
 };
 use crate::invoker::{CliInvoker, EXIT_FAILED, EXIT_USAGE};
-use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
-use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{BlobDecode, BlobReader, Element};
+use pbfhogg::write::{BlockBuilder, HeaderBuilder, MemberData, Metadata, PbfWriter};
+use pbfhogg::{BlobDecode, BlobReader, Compression, Element};
 
 /// Build a sorted, multi-blob fixture: 60 nodes, 12 ways, 6 relations,
 /// packed at 20 elements/blob. Yields 3 node blobs + 1 way blob + 1

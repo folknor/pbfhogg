@@ -1,4 +1,5 @@
-//! Select the changes of an OSC by tag expressions, keeping every delete action.
+//! Select the changes of an OSC by tag expressions, keeping every deletion: the
+//! delete actions, and the creates and modifies marked `visible="false"`.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -36,7 +37,7 @@ use crate::tag_expr::{TagExpression, tag_matches};
 
 // This tag-first traversal borrows owned OSC tags without building a
 // temporary borrowed-tag vector.
-// It selects an entire create/modify element; deletes bypass this predicate.
+// It selects an entire create/modify element; deletions bypass this predicate.
 // An empty expression list matches nothing, unlike export's optional filter.
 // Single-tag wildcard and negation semantics remain owned by tag_matches.
 #[cfg(test)]
@@ -204,12 +205,12 @@ pub struct FilterChangesOptions {
 /// Write the changes of a change file whose elements have matching tags.
 ///
 /// A create or modify is kept when any tag of the element as the change
-/// gives it matches any of the expressions. Every record in a delete section
-/// is kept, matching or not. A create or modify marked `visible="false"`
-/// must match like any other, though
-/// [`apply_changes`](crate::changes::apply_changes) takes it for a deletion.
-/// The order is unchanged. What is kept of an element is as for
-/// [`merge_changes`](crate::changes::merge_changes).
+/// gives it matches any of the expressions. Every deletion is kept, matching or
+/// not: every record in a delete section, and every create or modify marked
+/// `visible="false"`, which [`apply_changes`](crate::changes::apply_changes)
+/// takes for one. The value has to be exactly `false`, not `False`. A kept
+/// change stays in its section, and the order is unchanged. What is kept of an
+/// element is as for [`merge_changes`](crate::changes::merge_changes).
 ///
 /// This selects changes, not elements. When an element loses its matching
 /// tag, the change that takes the tag away does not match and is dropped, so
@@ -282,7 +283,7 @@ pub fn filter_changes(
 /// The input runs through merge-changes' streaming path ([`stream::run`]):
 /// one reader frames and checks the document and cuts it into batches of
 /// whole elements, and workers check every element of a batch with the
-/// shared parsers and render the kept ones (every delete, and each create or
+/// shared parsers and render the kept ones (every deletion, and each create or
 /// modify with a matching tag) in input order, each batch opening and
 /// closing its own action sections and, for `.osc.gz`, deflated as its own
 /// gzip member. The batches are written in order as they finish.
@@ -341,8 +342,10 @@ pub(crate) fn filter_changes_to(
     Ok(stats)
 }
 
-/// One batch, filtered and rendered in input order: every delete, and each
-/// create or modify with a tag an expression admits for its kind.
+/// One batch, filtered and rendered in input order: every deletion, hidden
+/// creates and modifies included, and each create or modify with a tag an
+/// expression admits for its kind. Tags do not decide about a hidden one: it
+/// usually has none, and an apply without it would leave the object alive.
 fn filter_batch(
     batch: &LexBatch,
     path: &Path,
@@ -351,7 +354,8 @@ fn filter_batch(
 ) -> Result<(Vec<u8>, FilterChangesStats)> {
     let mut stats = FilterChangesStats::default();
     let mut keep = |action: Section, kind: ElementKind, element: &ElementBuf| {
-        let kept = action == Section::Delete || matches(expressions, kind, element);
+        let kept =
+            action == Section::Delete || element.hidden() || matches(expressions, kind, element);
         stats.record(action, kept);
         kept
     };
@@ -390,7 +394,7 @@ fn parse_and_filter_osc(
 }
 
 /// Sink that keeps the create/modify elements matching `expressions`
-/// and forwards every delete unconditionally.
+/// and forwards every deletion unconditionally.
 #[cfg(test)]
 struct FilterSink<'a> {
     filtered: FilteredOsc,
@@ -491,9 +495,14 @@ fn finalize_current(
     let Some(cur) = current.take() else {
         return;
     };
-    // Every delete is kept, body and all; a create or modify only when a
-    // tag matches.
-    let kept = section == Section::Delete || matches_any(expressions, &cur.tags, cur.kind);
+    // Every deletion is kept, body and all; another create or modify only
+    // when a tag matches.
+    let hidden = cur
+        .metadata
+        .as_ref()
+        .is_some_and(crate::osc::write::OwnedMetadata::hidden);
+    let kept =
+        section == Section::Delete || hidden || matches_any(expressions, &cur.tags, cur.kind);
     stats.record(section, kept);
     if !kept {
         return;
@@ -753,6 +762,8 @@ mod tests {
             };
             let meta = if k % 5 == 0 {
                 String::new()
+            } else if k % 11 == 0 {
+                String::from(" version=\"3\" visible=\"false\"")
             } else {
                 format!(" version=\"{}\" user=\"a&amp;{k}\"", k % 7)
             };

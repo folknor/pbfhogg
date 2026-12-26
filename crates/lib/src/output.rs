@@ -88,7 +88,9 @@
 //! Under `Refuse` the guarantee holds against concurrent processes: the
 //! final step is `renameat2(RENAME_NOREPLACE)` or, for files where that is
 //! unavailable, `link(2)`, both of which fail rather than replace. Under
-//! `Replace` the destination is re-inspected immediately before the rename;
+//! `Replace` a file's destination is re-inspected after the staged file has
+//! been synced, immediately before the rename; a directory's, which takes a
+//! walk of its tree, before the staged tree is synced;
 //! another process mutating the destination entry in the instant between
 //! that inspection and the rename is outside the contract (the rename never
 //! follows a link, so nothing is written through one), and so is another
@@ -1184,16 +1186,17 @@ fn refuse_protected_inside(dest: &Path) -> Result<()> {
     }
 }
 
-/// Apply the destination rules to whatever is at `dest` now.
+/// Apply the destination rules to whatever is at `dest` now, and return what
+/// that is: `None` for nothing.
 fn inspect(
     dest: &Path,
     shape: Shape,
     overwrite: Overwrite,
     validator: Option<Validator>,
-) -> Result<()> {
+) -> Result<Option<fs::Metadata>> {
     refuse_reserved(dest)?;
-    match fs::symlink_metadata(dest) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    let there = match fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(Error::from(e).context(format!("cannot inspect output {}", dest.display())));
         }
@@ -1238,12 +1241,13 @@ fn inspect(
                     ))
                 })?;
             }
+            Some(meta)
         }
-    }
+    };
     if let Some(validator) = validator {
         validator(dest)?;
     }
-    Ok(())
+    Ok(there)
 }
 
 // ---------------------------------------------------------------------------
@@ -1442,10 +1446,11 @@ struct Target {
     backup_dir: Option<PathBuf>,
     overwrite: Overwrite,
     validator: Option<Validator>,
-    /// The run's input, when it is read while a directory output that may
-    /// hold it is replaced ([`BoundOutputDir::keep_input`]): replacement
-    /// is refused while it would delete the input, and a backup holding any
-    /// link to it is kept.
+    /// The input this output must not replace. For a file
+    /// ([`BoundOutput::keep_input`]), replacement is refused while the
+    /// destination is the input. For a directory that may hold the input
+    /// ([`BoundOutputDir::keep_input`]), it is refused while it would delete
+    /// the input, and a backup holding any link to it is kept.
     input: Option<crate::read::input::PinnedInput>,
     state: State,
     /// Published by `link(2)`: the staging name is a second link to the
@@ -1665,12 +1670,41 @@ impl Target {
         })
     }
 
-    fn recheck(&self) -> Result<()> {
-        inspect(&self.dest, self.shape, self.overwrite, self.validator)?;
-        self.refuse_holding_input()
+    /// Apply the destination rules again, and return what is there.
+    fn recheck(&self) -> Result<Option<fs::Metadata>> {
+        let there = inspect(&self.dest, self.shape, self.overwrite, self.validator)?;
+        match self.shape {
+            Shape::File => self.refuse_being_input(there.as_ref())?,
+            Shape::Dir => self.refuse_holding_input()?,
+        }
+        Ok(there)
     }
 
-    /// Refuse while replacing the destination would delete the run's input
+    /// Refuse a file destination that is the run's input, `there` being what
+    /// is at the destination. The input is the pinned file, whatever its path
+    /// leads to by now, so its path is not looked at. A second link to it is
+    /// refused too, though the file would survive under the other one: the
+    /// caller named the input as the output.
+    fn refuse_being_input(&self, there: Option<&fs::Metadata>) -> Result<()> {
+        let (Some(input), Some(there)) = (&self.input, there) else {
+            return Ok(());
+        };
+        let same = match (identity_of(there), identity_of(&input.metadata()?)) {
+            (Some(there), Some(input)) => there == input,
+            // A platform without file identities pins a path, not a file.
+            _ => crate::path_guard::same_file(input.path(), &self.dest)?,
+        };
+        if same {
+            return Err(Error::invalid_argument(format!(
+                "output '{}' aliases input '{}'",
+                self.dest.display(),
+                input.path().display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse while replacing a directory would delete the run's input
     /// (see [`crate::path_guard::replacing_dir_deletes`]).
     fn refuse_holding_input(&self) -> Result<()> {
         let Some(input) = &self.input else {
@@ -1868,13 +1902,19 @@ impl Target {
         faults: &Faults,
         metrics: &PublishSync<'_>,
     ) -> Result<()> {
-        let present = match fs::symlink_metadata(&self.dest) {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => {
-                return Err(Error::from(e)
-                    .context(format!("cannot inspect output {}", self.dest.display())));
-            }
+        let present = match self.shape {
+            // The rules again: syncing what was staged can take long, and a
+            // symlink or the run's own input may be there by now.
+            Shape::File => self.recheck()?.is_some(),
+            // Not here: the rules for a directory walk all of it.
+            Shape::Dir => match fs::symlink_metadata(&self.dest) {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(Error::from(e)
+                        .context(format!("cannot inspect output {}", self.dest.display())));
+                }
+            },
         };
         let backup = if present && use_backup {
             Some(self.move_aside(member, faults, metrics)?)
@@ -3226,6 +3266,17 @@ impl BoundOutput {
     #[must_use]
     pub fn invocation(&self) -> &crate::host::Invocation {
         &self.invocation
+    }
+
+    /// Never replace `input`, which the run reads: refused while the file at
+    /// the destination is the pinned one, by whatever name it was pinned. This
+    /// is judged now, before publication, and once more after the staged file
+    /// has been synced, right before the rename.
+    #[cfg(feature = "changes")]
+    pub(crate) fn keep_input(&mut self, input: crate::read::input::PinnedInput) -> Result<()> {
+        let target = &mut self.output.target;
+        target.input = Some(input);
+        target.recheck().map(drop)
     }
 
     /// As [`Output::before_publish`].
@@ -5539,6 +5590,52 @@ mod tests {
             assert_injected(set.publish());
             assert!(!a.exists() && !b.exists());
             assert!(others(dir.path(), &[]).is_empty());
+        }
+
+        /// The rules for a destination hold right before the rename, not
+        /// only before the sync: a symlink put there meanwhile is refused and
+        /// left alone, and the members already installed are rolled back. A
+        /// previous output that cannot be put back is kept and named.
+        #[test]
+        fn a_symlink_that_appears_during_the_sync_is_refused() {
+            for restore_fails in [false, true] {
+                let dir = scratch();
+                let target = dir.path().join("target");
+                fs::write(&target, b"target").unwrap();
+                fs::write(dir.path().join("a.osm.pbf"), b"old a").unwrap();
+                fs::write(dir.path().join("b.osm.pbf"), b"old b").unwrap();
+                let faults: &[PublishFault] = if restore_fails {
+                    &[PublishFault::Restore]
+                } else {
+                    &[]
+                };
+                let token = armed(faults);
+                let (set, a, b) = staged_set(dir.path(), Overwrite::Replace, &token);
+                let (link, to) = (b.clone(), target.clone());
+                token.faults().on_publish_step(move |step| {
+                    if step == PublishStep::StagedSynced {
+                        fs::remove_file(&link).unwrap();
+                        std::os::unix::fs::symlink(&to, &link).unwrap();
+                    }
+                });
+                let err = set.publish().unwrap_err();
+                assert_eq!(fs::read_link(&b).unwrap(), target);
+                assert_eq!(fs::read(&target).unwrap(), b"target");
+                let left = others(dir.path(), &["a.osm.pbf", "b.osm.pbf", "target"]);
+                if restore_fails {
+                    let OutputError::RollbackIncomplete { unresolved, .. } = output_error(&err)
+                    else {
+                        panic!("expected an incomplete rollback, got {err}");
+                    };
+                    assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+                    assert_eq!(left.len(), 1, "{left:?}");
+                    assert!(unresolved[0].contains(left[0].as_str()), "{unresolved:?}");
+                } else {
+                    assert!(matches!(output_error(&err), OutputError::Symlink { .. }));
+                    assert_eq!(fs::read(&a).unwrap(), b"old a");
+                    assert!(left.is_empty(), "{left:?}");
+                }
+            }
         }
 
         /// A failure between moving the old output aside and installing the

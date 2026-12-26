@@ -1,6 +1,9 @@
 //! What a run counts ([`MergeStats`]) and what it returns
 //! ([`ApplyChangesStats`]).
 
+use crate::ElementKind;
+use crate::blob_meta::add_counts;
+
 /// What an [`apply_changes`](super::apply_changes) run did.
 ///
 /// The element counts of a blob the run copied without decoding are the
@@ -114,6 +117,7 @@ impl ApplyChangesStats {
             diff_ways,
             diff_relations,
             deleted,
+            elements: _,
             blobs_passthrough,
             blobs_rewritten,
             blobs_index_hit,
@@ -147,6 +151,7 @@ impl ApplyChangesStats {
     /// Elements in the output: the base's survivors and those written from
     /// the changes.
     pub fn total_elements(&self) -> u64 {
+        // The run refuses counts whose sum does not fit (`MergeStats::elements`).
         self.base_nodes
             + self.base_ways
             + self.base_relations
@@ -240,6 +245,11 @@ pub(super) struct MergeStats {
     pub(super) diff_ways: u64,
     pub(super) diff_relations: u64,
     pub(super) deleted: u64,
+    /// In the drain's totals, the sum of the six counts of written elements
+    /// above. Some of them are claims, so every blob and create run is added
+    /// here first, checked: where the sum fits, each of the six does. A
+    /// worker's counts of one blob are counted, and leave this at 0.
+    elements: u64,
     pub(super) blobs_passthrough: u64,
     pub(super) blobs_rewritten: u64,
     pub(super) blobs_index_hit: u64,
@@ -272,6 +282,7 @@ impl MergeStats {
             diff_ways: 0,
             diff_relations: 0,
             deleted: 0,
+            elements: 0,
             blobs_passthrough: 0,
             blobs_rewritten: 0,
             blobs_index_hit: 0,
@@ -293,8 +304,16 @@ impl MergeStats {
 
     /// Fold one rewritten blob's element counts into the run's. A worker
     /// sets only these; every byte and frame total is the drain's, counted
-    /// from the frames it writes.
-    pub(super) fn merge_from(&mut self, other: &MergeStats) {
+    /// from the frames it writes. Refuses a total that does not fit.
+    pub(super) fn merge_from(&mut self, other: &MergeStats) -> crate::Result<()> {
+        // Counted in one blob, so these cannot overflow among themselves.
+        let written = other.base_nodes
+            + other.base_ways
+            + other.base_relations
+            + other.diff_nodes
+            + other.diff_ways
+            + other.diff_relations;
+        self.elements = add_counts(self.elements, written)?;
         self.base_nodes += other.base_nodes;
         self.base_ways += other.base_ways;
         self.base_relations += other.base_relations;
@@ -302,6 +321,31 @@ impl MergeStats {
         self.diff_ways += other.diff_ways;
         self.diff_relations += other.diff_relations;
         self.deleted += other.deleted;
+        Ok(())
+    }
+
+    /// Credit a base blob copied whole with `count` elements, which may be
+    /// its claim. Refuses a total that does not fit.
+    pub(super) fn record_copied(&mut self, kind: ElementKind, count: u64) -> crate::Result<()> {
+        self.elements = add_counts(self.elements, count)?;
+        match kind {
+            ElementKind::Node => self.base_nodes += count,
+            ElementKind::Way => self.base_ways += count,
+            ElementKind::Relation => self.base_relations += count,
+        }
+        Ok(())
+    }
+
+    /// Credit `count` elements written from the changes alone. Refuses a
+    /// total that does not fit.
+    pub(super) fn record_created(&mut self, kind: ElementKind, count: u64) -> crate::Result<()> {
+        self.elements = add_counts(self.elements, count)?;
+        match kind {
+            ElementKind::Node => self.diff_nodes += count,
+            ElementKind::Way => self.diff_ways += count,
+            ElementKind::Relation => self.diff_relations += count,
+        }
+        Ok(())
     }
 
     /// Account one standalone create frame of `len` bytes.

@@ -1450,6 +1450,33 @@ fn removeid_multi_blob_passthrough() {
     );
 }
 
+/// The claims of the blobs that a removal copies are added up. A sum that does
+/// not fit is refused, not cut off.
+#[test]
+fn removeid_refuses_claims_that_do_not_fit() {
+    use crate::common::adversarial::forge_indexdata_range;
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("input.osm.pbf");
+    let output = dir.path().join("output.osm.pbf");
+    write_multi_block_test_pbf(&input, &generate_nodes(10, 1), &[], &[], 5);
+    let bytes = std::fs::read(&input).expect("read");
+    let forged = forge_indexdata_range(&bytes, 1, 1, 5, Some(u64::MAX));
+    std::fs::write(&input, forged).expect("write");
+    let err = remove_by_id(
+        &input,
+        crate::common::out(&output),
+        &ElementIds::new(),
+        &removal_opts(),
+        &crate::common::test_host(),
+    )
+    .expect_err("the sum does not fit");
+    assert!(
+        matches!(err.kind(), pbfhogg::ErrorKind::InvalidData { .. }),
+        "{err:?}"
+    );
+    assert!(!output.exists());
+}
+
 // ---------------------------------------------------------------------------
 // Kind-claim refusal
 // ---------------------------------------------------------------------------

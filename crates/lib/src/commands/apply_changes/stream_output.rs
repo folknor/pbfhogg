@@ -111,12 +111,7 @@ impl<'a> CreateEncoder<'a> {
                 writer.write_raw_owned(frame)
             },
         )?;
-        match kind {
-            ElementKind::Node => stats.diff_nodes += added,
-            ElementKind::Way => stats.diff_ways += added,
-            ElementKind::Relation => stats.diff_relations += added,
-        }
-        Ok(())
+        stats.record_created(kind, added)
     }
 }
 

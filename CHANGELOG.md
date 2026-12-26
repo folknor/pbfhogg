@@ -137,7 +137,9 @@ What else is different, by module. In `changes`:
   whether it needs one, as `stream_writes_scratch` did, and
   `simplified` is gone from the result.
 - `diff_stats` takes `CompareOptions`: the type filter, locations, parallelism and
-  direct reads. `DiffOptions` has them in `compare`.
+  direct reads. `DiffOptions` has them in `compare`. `type_filter` is a plain
+  `TypeFilter`, by default `TypeFilter::all()`. One that takes no kind is refused,
+  where any two files compared as equal.
 - `derive_changes` takes the scratch directory right after the output, and has
   `increment_version` and `timestamp` as `increment_delete_version` and
   `delete_timestamp` in its options.
@@ -332,8 +334,26 @@ In `geojson`:
 - `pbfhogg::TagExpression`, a parsed tag filter expression.
 - `Element::id` and `Element::kind`.
 
+### Fixed
+
+- `changes::apply_changes` could delete its base. If the file had been renamed since
+  it was pinned, and the output was to replace it under its new name, the call did
+  not notice. It now goes by the file that was pinned, and looks again right before
+  it puts the output in place. An output that only has the old name of the base is no
+  longer refused, and the check no longer looks at what that name leads to.
+- `tags-filter` on a change file keeps every create and modify with
+  `visible="false"`, as it keeps every delete, and so does `changes::filter_changes`.
+  `apply-changes` takes such a change for a deletion. Without it the filtered changes
+  left the object alive.
+- A symlink that appears at the place of an output file while the output is being
+  synced is refused, as at any other time. It was replaced.
+
 ### Changed
 
+- Every command refuses a file whose blobs claim so many elements in their indexdata
+  that the numbers it reports do not fit in 64 bits. `apply-changes` and `diff -c`
+  could report a wrong number, and `sort`, `cat --dedupe` and `getid --invert`
+  reported the largest one. `diff -q` reports none, and refuses the file too.
 - `cat --type node,way,relation` now writes what `cat` without `--type` writes.
   It no longer refuses input without indexdata, and copies the data of such
   blobs where it can instead of encoding all of them anew, so that way

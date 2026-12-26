@@ -182,8 +182,9 @@ pbfhogg tags-filter -o out.osc changes.osc.gz highway=primary
 pbfhogg tags-filter --input-kind osc -o out.osc changes.osc.gz highway=primary
 ```
 
-OSC mode always preserves deletes. PBF-only flags (`-R`, `-i`, `-t`) are
-rejected in OSC mode.
+OSC mode always preserves deletions: every delete, and every create or modify
+with `visible="false"`. PBF-only flags (`-R`, `-i`, `-t`) are rejected in OSC
+mode.
 
 ### export
 

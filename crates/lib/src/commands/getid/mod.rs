@@ -194,7 +194,7 @@ pub struct RemoveByIdStats {
     pub relations_written: u64,
     /// Elements in the blobs that were copied without decoding them, as
     /// their indexdata has it. Nobody counted them: where the indexdata is
-    /// wrong, so is this number. It stops at [`u64::MAX`].
+    /// wrong, so is this number.
     // Kept apart from the counters above on purpose. Folding it in produced
     // one "Wrote N elements" line mixing observation with hearsay, and a
     // lying indexdata moved N with no way for the reader to tell. Reporting
@@ -495,7 +495,8 @@ pub(crate) fn select_by_id_to<'a>(
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob holds another kind of element than its indexdata claims.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
-///   `LocationsOnWays`, but a way that has to be encoded lacks locations.
+///   `LocationsOnWays`, but a way that has to be encoded lacks locations. Or the
+///   copied blobs claim more elements than fit a `u64`.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
 ///   a regular file, or this build lacks the feature that the output backend
 ///   needs.
@@ -688,9 +689,8 @@ impl RemovalTally {
             Removed::Copied { frame, claimed } => {
                 // The count is what the file says about itself, not something
                 // this command observed, so it stays apart from `*_written`.
-                // Saturating: a lying count must not panic or wrap.
-                let total = self.stats.elements_copied_claimed.saturating_add(claimed);
-                self.stats.elements_copied_claimed = total;
+                self.stats.elements_copied_claimed =
+                    crate::blob_meta::add_counts(self.stats.elements_copied_claimed, claimed)?;
                 self.blobs_copied += 1;
                 writer.write_raw_owned(frame)
             }

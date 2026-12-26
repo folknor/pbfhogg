@@ -116,6 +116,12 @@ impl ElementBuf {
         self.meta.version
     }
 
+    /// Whether the element says `visible="false"`. In a create or modify that
+    /// is the object's deleted state.
+    pub(crate) fn hidden(&self) -> bool {
+        self.has_meta && self.meta.hidden()
+    }
+
     /// The element's tags as read, key then value.
     pub(crate) fn tag_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.tag_pairs

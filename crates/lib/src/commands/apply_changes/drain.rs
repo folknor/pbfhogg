@@ -934,11 +934,7 @@ fn dispatch_variant(
             // verified, and counting here would cost the decode the splice
             // exists to skip (reference/indexdata-trust.md). `check --index`
             // verifies.
-            match kind {
-                ElementKind::Node => stats.base_nodes += index.count,
-                ElementKind::Way => stats.base_ways += index.count,
-                ElementKind::Relation => stats.base_relations += index.count,
-            }
+            stats.record_copied(kind, index.count)?;
         }
         DrainItem::OwnedBytes {
             seq: _,
@@ -985,11 +981,7 @@ fn dispatch_variant(
             // passthrough portion even though the output contained the
             // elements correctly. For an indexed blob `count` is the
             // indexdata claim, believed as in the CopyRange arm.
-            match kind {
-                ElementKind::Node => stats.base_nodes += count,
-                ElementKind::Way => stats.base_ways += count,
-                ElementKind::Relation => stats.base_relations += count,
-            }
+            stats.record_copied(kind, count)?;
         }
         DrainItem::Rewritten {
             seq: _,
@@ -1051,7 +1043,7 @@ fn dispatch_variant(
             // Merge per-blob counters (deleted, diff_*, base_*) into
             // the run accumulator. This preserves the legacy stats
             // shape that callers + tests assert on.
-            stats.merge_from(&per_blob_stats);
+            stats.merge_from(&per_blob_stats)?;
 
             // Cursor-rule invariant (see the Correctness invariants
             // section in the plan doc): Rewrite advances the cursor

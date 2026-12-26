@@ -894,6 +894,8 @@ impl BlobOrderGuard {
 pub(crate) struct BlockPairMergeStats {
     /// Blob pairs that matched via compressed-byte equality (no decode).
     pub pairs_byte_equal: u64,
+    /// By the claims of the blobs, so this stops at the largest number: it is
+    /// for the sidecar alone, and `DiffState` checks what the caller gets.
     pub elements_byte_equal: u64,
     /// Overlapping blob pairs that required decoding both sides for element merge.
     pub pairs_overlapping_decoded: u64,
@@ -912,7 +914,9 @@ impl BlockPairMergeStats {
     /// Fold another unit's counters into these.
     pub(crate) fn add(&mut self, other: &Self) {
         self.pairs_byte_equal += other.pairs_byte_equal;
-        self.elements_byte_equal += other.elements_byte_equal;
+        self.elements_byte_equal = self
+            .elements_byte_equal
+            .saturating_add(other.elements_byte_equal);
         self.pairs_overlapping_decoded += other.pairs_overlapping_decoded;
         self.elements_overlapping_decoded += other.elements_overlapping_decoded;
         self.blobs_old_only += other.blobs_old_only;
@@ -1727,7 +1731,8 @@ pub(crate) fn block_pair_merge_phase<S: MergeSink>(
                     }
                     if skip_equal_blobs && blobs_byte_equal(old, &op, new, &np)? {
                         stats.pairs_byte_equal += 1;
-                        stats.elements_byte_equal += op.index.count;
+                        stats.elements_byte_equal =
+                            stats.elements_byte_equal.saturating_add(op.index.count);
                         sink.record(
                             kind,
                             BlockMergeAction::BlobEqual {

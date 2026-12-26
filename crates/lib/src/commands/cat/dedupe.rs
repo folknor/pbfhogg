@@ -65,7 +65,7 @@ pub struct MergeStats {
     pub relations_written: u64,
     /// Elements in the blobs that were copied without decoding them, as
     /// their indexdata has it. Nobody counted them: where the indexdata is
-    /// wrong, so is this number. It stops at [`u64::MAX`].
+    /// wrong, so is this number.
     pub elements_copied_claimed: u64,
     /// Copies of an element that were left out.
     pub duplicates_removed: u64,
@@ -188,7 +188,8 @@ impl MergeStats {
 ///   noticed.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
 ///   cannot be decoded: all inputs declare `LocationsOnWays`, but a way that has
-///   to be encoded lacks locations.
+///   to be encoded lacks locations. Or the copied blobs claim more elements
+///   than fit a `u64`.
 ///
 /// # Example
 ///

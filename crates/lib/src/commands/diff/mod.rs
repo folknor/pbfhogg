@@ -25,6 +25,7 @@ mod view;
 use super::Result;
 use crate::Element;
 use crate::ElementKind;
+use crate::blob_meta::add_counts;
 use crate::coord_fmt::{format_coord, from_decimicro};
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
@@ -50,10 +51,11 @@ use std::io::Write;
 ///
 /// The default compares every kind of element by its content, without way
 /// locations.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CompareOptions {
-    /// Compare only these kinds of element. `None` compares all.
-    pub type_filter: Option<TypeFilter>,
+    /// Compare only these kinds of element, by default all. It has to be one at
+    /// least: see [`validate`](Self::validate).
+    pub type_filter: TypeFilter,
     /// Compare the locations that ways carry too: a way is then also
     /// modified when its locations differ at 1e-7 degrees. Both files must
     /// declare `LocationsOnWays`.
@@ -64,6 +66,37 @@ pub struct CompareOptions {
     /// Read both files with `O_DIRECT`. Refused in a build without the
     /// `linux-direct-io` feature.
     pub direct_reads: bool,
+}
+
+impl Default for CompareOptions {
+    fn default() -> Self {
+        Self {
+            type_filter: TypeFilter::all(),
+            locations: false,
+            parallelism: crate::host::Parallelism::default(),
+            direct_reads: false,
+        }
+    }
+}
+
+impl CompareOptions {
+    /// Check that there is something to compare. [`diff`] and [`diff_stats`] do
+    /// this too, before they open a file.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) if
+    /// [`type_filter`](Self::type_filter) takes no kind of element. Such a
+    /// comparison would find no difference between any two files.
+    pub fn validate(&self) -> Result<()> {
+        if self.type_filter == TypeFilter::none() {
+            return Err(crate::Error::invalid_argument(
+                "the type filter of a comparison takes no kind of element, so any two files \
+                 would compare as equal",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Options of [`diff`].
@@ -132,12 +165,22 @@ impl DiffStats {
         self.created > 0 || self.modified > 0 || self.deleted > 0
     }
 
-    /// Fold another run's (a shard's) counts into these.
-    pub(crate) fn add(&mut self, other: &Self) {
-        self.common += other.common;
-        self.created += other.created;
-        self.modified += other.modified;
-        self.deleted += other.deleted;
+    /// Fold a unit's counts into these. `common` can be a claim, so the sums
+    /// are checked: each count, and what the summaries make of them, the
+    /// elements of either file and the differences.
+    fn add(&mut self, other: &Self) -> Result<()> {
+        let sum = Self {
+            common: add_counts(self.common, other.common)?,
+            created: add_counts(self.created, other.created)?,
+            modified: add_counts(self.modified, other.modified)?,
+            deleted: add_counts(self.deleted, other.deleted)?,
+        };
+        let changed = add_counts(sum.modified, sum.created)?;
+        add_counts(changed, sum.deleted)?;
+        add_counts(changed, sum.common)?;
+        add_counts(add_counts(sum.modified, sum.deleted)?, sum.common)?;
+        *self = sum;
+        Ok(())
     }
 
     /// The command line's summary text.
@@ -214,11 +257,15 @@ impl DiffStats {
 /// - [`Unsorted`](crate::ErrorKind::Unsorted): a file does not declare the
 ///   order, or was found not to hold it.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): a file is not a
-///   regular file, or [`locations`](CompareOptions::locations) is set and a
-///   file does not declare `LocationsOnWays`.
+///   regular file, [`locations`](CompareOptions::locations) is set and a
+///   file does not declare `LocationsOnWays`, or the options fail
+///   [`validate`](CompareOptions::validate).
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): files with indexdata
 ///   repeat one ID over so many blobs, a gigabyte of them, that the
-///   comparison cannot be divided.
+///   comparison cannot be divided. Or, with
+///   [`suppress_common`](DiffOptions::suppress_common), the number of elements in
+///   a file, or of those common to both, does not fit a `u64`, which only false
+///   claims of skipped blobs can bring about.
 /// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of a
 ///   file's blobs have indexdata.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
@@ -271,6 +318,7 @@ pub fn diff<'a, 'b>(
 ) -> Result<DiffStats> {
     let host = &host.enter()?;
     host.invocation.check()?;
+    options.compare.validate()?;
     let [old, new] = pin_pair(old.into(), new.into(), host)?;
     let stats = compare(&old, &new, Some(output), options, host)?;
     // The completion decision: a cancellation observed by now is reported
@@ -326,6 +374,7 @@ pub fn diff_stats<'a, 'b>(
 ) -> Result<DiffStats> {
     let host = &host.enter()?;
     host.invocation.check()?;
+    options.validate()?;
     // Nothing is printed, so byte-equal blobs may be skipped (see above).
     // Every blob that is decoded has its claim checked exact; only the
     // indexed metadata checks that supply printed versions are omitted.
@@ -367,7 +416,7 @@ fn compare<W: Write>(
 ) -> Result<DiffStats> {
     let jobs = options.workers(host);
     let direct_io = options.compare.direct_reads;
-    let filter = TypeFilter::or_all(options.compare.type_filter);
+    let filter = options.compare.type_filter;
     let (old_path, new_path) = (old.path(), new.path());
 
     // Sorted headers, the LocationsOnWays claim and indexdata from one front
@@ -550,7 +599,12 @@ fn diff_block_pair<W: Write>(
 /// or not the inputs carried indexdata.
 struct DiffState<'a> {
     options: &'a DiffOptions,
+    /// What was counted.
     stats: DiffStats,
+    /// What the blobs that were skipped as equal claim to hold. Kept apart from
+    /// `stats.common` until the unit ends: added there, a claim could make the
+    /// count of the next element overflow.
+    common_claimed: u64,
 }
 
 impl<'a> DiffState<'a> {
@@ -558,7 +612,17 @@ impl<'a> DiffState<'a> {
         Self {
             options,
             stats: DiffStats::default(),
+            common_claimed: 0,
         }
+    }
+
+    /// The unit's counts, claims included.
+    fn finish(mut self) -> Result<DiffStats> {
+        self.stats.add(&DiffStats {
+            common: self.common_claimed,
+            ..DiffStats::default()
+        })?;
+        Ok(self.stats)
     }
 
     fn details(&self, text: bool) -> MergeDetails {
@@ -588,7 +652,7 @@ impl<'a> DiffState<'a> {
         let type_char = kind.type_char();
         match action {
             BlockMergeAction::BlobEqual { count, .. } => {
-                self.stats.common += count;
+                self.common_claimed = add_counts(self.common_claimed, count)?;
             }
             // A single-sided run's count is counted from the decoded block;
             // count-only runs skip the element walk that exists only to
@@ -877,7 +941,7 @@ impl units::UnitSink for TextUnitSink<'_> {
                 out.send(pieces.pending.into_boxed_slice().into_vec())?;
             }
         }
-        Ok(self.state.stats)
+        self.state.finish()
     }
 }
 
@@ -930,8 +994,7 @@ impl<'o, W: Write> units::UnitConsumer for TextConsumer<'_, 'o, W> {
     }
 
     fn finish_unit(&mut self, stats: DiffStats) -> Result<()> {
-        self.stats.add(&stats);
-        Ok(())
+        self.stats.add(&stats)
     }
 
     fn on_kind_end(
@@ -1067,7 +1130,7 @@ fn diff_element_stream<W: Write>(
                     skip_kind(old_src, new_src, kind)?;
                 }
             }
-            Ok(sink.state.stats)
+            sink.state.finish()
         },
     )
 }
@@ -1151,7 +1214,7 @@ impl<W: Write> crate::ordered_pool::StreamConsumer<(), RangeText> for DiffSink<'
             };
             self.record(unit.range.kind, action)?;
         }
-        self.state.stats.add(&unit.counts);
+        self.state.stats.add(&unit.counts)?;
         unit.result
     }
 }

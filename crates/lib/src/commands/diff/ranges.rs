@@ -435,6 +435,7 @@ mod tests {
         diff,
     };
     use super::*;
+    use crate::owned::TypeFilter;
 
     #[derive(Default)]
     struct UnitCount([AtomicI64; 3]);
@@ -534,7 +535,7 @@ mod tests {
         new: &Path,
         host: &Host,
         jobs: NonZeroUsize,
-        type_filter: Option<crate::owned::TypeFilter>,
+        type_filter: TypeFilter,
     ) -> (Vec<u8>, Result<super::super::DiffStats>) {
         let mut text = Vec::new();
         let options = DiffOptions {
@@ -601,17 +602,17 @@ mod tests {
         let (host, units) = fixture_host();
         let many = NonZeroUsize::new(4).unwrap();
         for filter in [
-            None,
-            Some(crate::owned::TypeFilter {
+            TypeFilter::all(),
+            TypeFilter {
                 nodes: false,
                 ways: true,
                 relations: true,
-            }),
-            Some(crate::owned::TypeFilter {
+            },
+            TypeFilter {
                 nodes: false,
                 ways: false,
                 relations: true,
-            }),
+            },
         ] {
             let (serial, stats) = test_diff(&old, &new, &host, NonZeroUsize::MIN, filter);
             let (parallel, parallel_stats) = test_diff(&old, &new, &host, many, filter);
@@ -622,7 +623,7 @@ mod tests {
             assert_eq!(left, right);
             for kind in KINDS {
                 let count = units.take(kind);
-                if crate::owned::TypeFilter::or_all(filter).admits(kind) {
+                if filter.admits(kind) {
                     assert!(count > 1, "{kind}: {count} ranges");
                 } else {
                     assert_eq!(count, 0, "{kind}");
@@ -690,8 +691,8 @@ mod tests {
             assert!(parallel.contains(expected), "{parallel}");
             assert!(!out.exists());
 
-            let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, None);
-            let (parallel, right) = test_diff(&old, &new, &host, many, None);
+            let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, TypeFilter::all());
+            let (parallel, right) = test_diff(&old, &new, &host, many, TypeFilter::all());
             assert_eq!(serial, parallel, "text prefix");
             match (left, right) {
                 (Ok(_), Ok(_)) => assert_eq!((bad_offset, backwards), (0, false)),
@@ -740,8 +741,8 @@ mod tests {
             assert!(!out.exists());
             assert!(units.take(kind) > 0, "{kind}");
 
-            let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, None);
-            let (parallel, right) = test_diff(&old, &new, &host, many, None);
+            let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, TypeFilter::all());
+            let (parallel, right) = test_diff(&old, &new, &host, many, TypeFilter::all());
             assert_eq!(serial, parallel);
             assert_eq!(
                 left.unwrap_err().to_string(),
@@ -764,8 +765,14 @@ mod tests {
         write_fixture(&old, &blocks);
         write_fixture(&new, &[padded(&[(1, 0), (2, 0), (3, 0), (4, 0)])]);
         let (host, units) = fixture_host();
-        let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, None);
-        let (parallel, right) = test_diff(&old, &new, &host, NonZeroUsize::new(4).unwrap(), None);
+        let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, TypeFilter::all());
+        let (parallel, right) = test_diff(
+            &old,
+            &new,
+            &host,
+            NonZeroUsize::new(4).unwrap(),
+            TypeFilter::all(),
+        );
         assert_eq!(left.unwrap().deleted, right.unwrap().deleted);
         assert_eq!(serial, parallel);
         assert_eq!(units.take(ElementKind::Node), 1);

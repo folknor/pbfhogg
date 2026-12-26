@@ -1769,8 +1769,9 @@ enum Command {
     /// relations, and node refs of included ways.
     ///
     /// With `--input-kind osc`, filters an OSC change file instead, always
-    /// preserving deletes. Flags that only mean something for a PBF are
-    /// refused in OSC mode.
+    /// preserving deletions, creates and modifies with `visible="false"`
+    /// included. Flags that only mean something for a PBF are refused in OSC
+    /// mode.
     #[command(group(
         clap::ArgGroup::new("tags_filter_expressions")
             .args(["expressions", "expressions_file"])
@@ -4629,7 +4630,7 @@ fn run_diff(
     } = flags;
 
     let compare = pbfhogg::changes::CompareOptions {
-        type_filter,
+        type_filter: TypeFilter::or_all(type_filter),
         locations,
         parallelism,
         direct_reads: direct_io,

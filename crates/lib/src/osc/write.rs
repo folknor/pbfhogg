@@ -210,11 +210,9 @@ impl OwnedMetadata {
         }
     }
 
-    /// The element says `visible="false"`: the decoded text exactly, the
-    /// test the overlay's metadata reader applies, so `False` is visible on
-    /// every route and an empty `visible` is absent (never recorded).
+    /// The element says that it is hidden ([`super::xml_parse::says_hidden`]).
     pub(crate) fn hidden(&self) -> bool {
-        self.has(Self::PRESENT_VISIBLE) && self.visible == "false"
+        self.has(Self::PRESENT_VISIBLE) && super::xml_parse::says_hidden(&self.visible)
     }
 
     fn has(&self, bit: u8) -> bool {

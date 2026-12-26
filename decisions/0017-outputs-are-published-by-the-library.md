@@ -1,6 +1,8 @@
 # ADR-0017: Outputs are checked, staged and published by the library
 
 Date: 2026-10-23
+Amended: 2026-12-26 - a file output can be told of an input it must not
+replace, and a file's destination is inspected again after the sync.
 Status: Accepted (supersedes the user-named-output rules of ADR-0003)
 
 ## Decision
@@ -47,7 +49,11 @@ output any other way.
   refuses, when the input is named and again at the final inspection, while
   replacement would delete the name the caller gave or the file's last link
   (judged by directory and file identity, not path prefix), and keeps rather
-  than removes a backup holding any link to it. Construction then reserves a hidden
+  than removes a backup holding any link to it. A file output can be told
+  of an input it must not replace (`apply_changes` does this with its base):
+  it refuses a destination that is that file, judged by the identity of the
+  pinned file and not by the name it was pinned by, when the input is named
+  and at each inspection. Construction then reserves a hidden
   staging entry, `.pbfhogg-tmp-<pid>-<n>.<name tail>` (the marker is a
   prefix, so suffix-sniffing writers see the destination's suffix), created
   exclusively. By default it is a sibling of the destination, and creating
@@ -274,8 +280,10 @@ output any other way.
   write backends' creates and syncs, the path guard, procfs reads) allow it
   on the single statement or one-call helper, with the reason beside it.
 
-Under `Replace`, another process mutating the destination entry between the
-final inspection and the rename is outside the contract (the rename never
+Under `Replace` a file's destination is inspected once more after the staged
+file has been synced, right before the rename. Another process mutating the
+destination entry between that inspection (for a directory, the one before the
+sync) and the rename is outside the contract (the rename never
 follows a link), and so is another process creating entries inside a
 directory destination while it is published: the walk before every
 recursive removal narrows that window and does not close it. Nothing makes a

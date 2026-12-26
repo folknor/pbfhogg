@@ -352,7 +352,7 @@ fn diff_parallel(
     scratch: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    diff_of_kinds(i, out, scratch, host, None)
+    diff_of_kinds(i, out, scratch, host, pbfhogg::TypeFilter::all())
 }
 
 /// Restricted to one kind the planner waits for the merge workers and starts
@@ -368,7 +368,7 @@ fn diff_relations(
         ways: false,
         relations: true,
     };
-    diff_of_kinds(i, out, scratch, host, Some(relations))
+    diff_of_kinds(i, out, scratch, host, relations)
 }
 
 fn diff_of_kinds(
@@ -376,7 +376,7 @@ fn diff_of_kinds(
     out: &Path,
     scratch: &Path,
     host: &pbfhogg::host::Host,
-    type_filter: Option<pbfhogg::TypeFilter>,
+    type_filter: pbfhogg::TypeFilter,
 ) -> pbfhogg::Result<()> {
     // A text diff writes neither a file output nor scratch.
     let _ = (out, scratch);

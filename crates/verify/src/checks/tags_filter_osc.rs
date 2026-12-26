@@ -13,7 +13,9 @@
 //! output is built from the input listing in lockstep with osmium's: a
 //! create or modify is kept exactly when it is osmium's next line (identical
 //! lines get identical decisions, so taking the first match is exact),
-//! every delete is kept, and osmium's output must be used up. pbfhogg's
+//! every deletion is kept (a delete, and a create or modify that says
+//! `visible="false"`, which an apply takes for one), and osmium's output must be
+//! used up. pbfhogg's
 //! output must then be those changes in input order, each with its input
 //! action, compared record for record with a delete held to its input body,
 //! as pbfhogg and osmium write it. Order is the claim: an apply lets the
@@ -48,6 +50,8 @@ const CASES: &[(&str, &[&str])] = &[
 struct Kept {
     creates: u64,
     modifies: u64,
+    /// Creates and modifies kept as deletions, not in the two counts above.
+    hidden: u64,
     deletes: u64,
     /// Deletes osmium's filter matched too (a delete carrying its old tags).
     matched_deletes: u64,
@@ -77,11 +81,18 @@ fn expected(input: &Path, osmium: &Path, dir: &Path, kept: &mut Kept) -> Result<
         if matched {
             read_next(&mut next)?;
         }
+        // Decided only now: a hidden record that osmium keeps too has used up
+        // its line above.
+        let hidden = change.meta.visible.as_deref() == Some("false");
         let keep = match change.action {
             OscAction::Delete => {
                 kept.deletes += 1;
                 kept.matched_deletes += u64::from(matched);
                 kept.deletes_with_body += u64::from(change.has_body());
+                true
+            }
+            OscAction::Create | OscAction::Modify if hidden => {
+                kept.hidden += 1;
                 true
             }
             OscAction::Create => {
@@ -158,7 +169,7 @@ pub fn run(harness: &mut Harness, osc: &Path) -> Result<Option<String>, Error> {
         let cmp = listing::compare(&dir.join("expected.changes"), &actual.path)?;
         cmp.report(
             harness,
-            &format!("{what} as osmium's selection, deletes kept"),
+            &format!("{what} as osmium's selection, deletions kept"),
         );
         harness.record(&what, Verdict::from_pass(cmp.is_equal()));
 
@@ -180,16 +191,21 @@ pub fn run(harness: &mut Harness, osc: &Path) -> Result<Option<String>, Error> {
         .collect::<Vec<_>>()
         .join(", ");
     Ok(Some(format!(
-        "for {cases}: every delete kept and each create and modify kept exactly when osmium \
-         tags-filter -R keeps it from osmium's reading of the change file, every kept change \
+        "for {cases}: every delete and every create or modify with visible=false kept, and \
+         each other create and modify kept exactly when osmium tags-filter -R keeps it from osmium's reading of the change file, every kept change \
          in input order, comparing action \
          labels, metadata attributes (an empty visible held to be omitted, any other empty \
          one kept) and osmium's decoding \
          record for record, a delete held to its input body, section boundaries not compared, \
-         --jobs 1 as the automatic workers; over the cases {} creates, {} modifies and {} \
-         deletes kept, {} of the deletes matched by osmium's filter and {} bodied deletes \
+         --jobs 1 as the automatic workers; over the cases {} creates, {} modifies, {} \
+         hidden creates or modifies and {} deletes kept, {} of the deletes matched by osmium's filter and {} bodied deletes \
          checked",
-        kept.creates, kept.modifies, kept.deletes, kept.matched_deletes, kept.deletes_with_body
+        kept.creates,
+        kept.modifies,
+        kept.hidden,
+        kept.deletes,
+        kept.matched_deletes,
+        kept.deletes_with_body
     )))
 }
 
@@ -197,6 +213,7 @@ pub fn run(harness: &mut Harness, osc: &Path) -> Result<Option<String>, Error> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::osc::OscAction::{Create, Delete, Modify};
     use crate::osc::{OscKind, OscMeta};
     use crate::verify_change_listing::Change;
 
@@ -204,42 +221,29 @@ mod tests {
     fn osc_filter_expected_keeps_deletes_and_selected_changes_in_input_order() {
         let scratch = pbfhogg_test_scratch::scratch();
         let dir = scratch.path();
+        let change = |action, kind, id, visible: Option<&str>, opl: &str| Change {
+            action,
+            kind,
+            id,
+            meta: OscMeta {
+                visible: visible.map(String::from),
+                ..OscMeta::default()
+            },
+            opl: opl.into(),
+        };
+        let (node, way) = (OscKind::Node, OscKind::Way);
+        let (hidden, visible) = (Some("false"), Some("true"));
         let changes = [
-            Change {
-                action: OscAction::Modify,
-                kind: OscKind::Way,
-                id: 2,
-                meta: OscMeta::default(),
-                opl: "w2 v0 N1 T".into(),
-            },
-            Change {
-                action: OscAction::Delete,
-                kind: OscKind::Node,
-                id: 3,
-                meta: OscMeta::default(),
-                opl: "n3 v0 x y T".into(),
-            },
-            Change {
-                action: OscAction::Create,
-                kind: OscKind::Node,
-                id: 1,
-                meta: OscMeta::default(),
-                opl: "n1 v0 x1 y2 Tamenity=restaurant".into(),
-            },
-            Change {
-                action: OscAction::Modify,
-                kind: OscKind::Node,
-                id: 4,
-                meta: OscMeta::default(),
-                opl: "n4 v0 x1 y2 T".into(),
-            },
-            Change {
-                action: OscAction::Delete,
-                kind: OscKind::Way,
-                id: 5,
-                meta: OscMeta::default(),
-                opl: "w5 v0 N1 Thighway=primary".into(),
-            },
+            change(Modify, way, 2, None, "w2 v0 N1 T"),
+            change(Delete, node, 3, None, "n3 v0 x y T"),
+            change(Create, node, 1, None, "n1 v0 x1 y2 Tamenity=restaurant"),
+            change(Modify, node, 4, None, "n4 v0 x1 y2 T"),
+            change(Delete, way, 5, None, "w5 v0 N1 Thighway=primary"),
+            // Hidden, one that osmium keeps too and one that it does not.
+            change(Modify, node, 6, hidden, "n6 v0 dD x y Tamenity=restaurant"),
+            change(Create, node, 7, hidden, "n7 v0 dD x y T"),
+            change(Modify, node, 8, visible, "n8 v0 dV x1 y2 T"),
+            change(Create, node, 9, None, "n9 v0 x1 y2 Tamenity=restaurant"),
         ];
         let input = dir.join("input.changes");
         std::fs::write(
@@ -251,8 +255,8 @@ mod tests {
         std::fs::write(
             &matches,
             format!(
-                "{}\n{}\n{}\n",
-                changes[0].opl, changes[2].opl, changes[4].opl
+                "{}\n{}\n{}\n{}\n{}\n",
+                changes[0].opl, changes[2].opl, changes[4].opl, changes[5].opl, changes[8].opl
             ),
         )
         .unwrap();
@@ -261,7 +265,7 @@ mod tests {
         let actual = std::fs::read_to_string(dir.join("expected.changes")).unwrap();
         assert_eq!(
             actual,
-            [0, 1, 2, 4]
+            [0, 1, 2, 4, 5, 6, 8]
                 .iter()
                 .map(|i| changes[*i].record())
                 .collect::<String>()
@@ -270,11 +274,12 @@ mod tests {
             (
                 kept.creates,
                 kept.modifies,
+                kept.hidden,
                 kept.deletes,
                 kept.matched_deletes,
                 kept.deletes_with_body
             ),
-            (1, 1, 2, 1, 1)
+            (2, 1, 2, 2, 1, 1)
         );
         std::fs::write(&matches, "n99 v0 T\n").unwrap();
         crate::test_support::refused(

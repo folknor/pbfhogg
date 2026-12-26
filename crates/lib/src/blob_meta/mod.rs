@@ -601,6 +601,24 @@ impl BlobIndex {
     }
 }
 
+/// `total` and `more` elements, of which any may be what blobs claim to hold.
+/// Nothing bounds a claimed count, so a sum that a run reports and that has one
+/// in it is checked: one that does not fit is refused, never wrapped or cut off.
+/// `inspect` and the location join do the same with messages of their own.
+/// Numbers that are reported apart need not fit together, and an estimate that
+/// only sizes or schedules work saturates instead.
+///
+/// For numbers of a whole blob or more, never for one element at a time.
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
+pub(crate) fn add_counts(total: u64, more: u64) -> crate::Result<u64> {
+    total.checked_add(more).ok_or_else(|| {
+        crate::Error::invalid_data(
+            "the numbers of elements, some of them claimed by the indexdata of blobs, add \
+             up to more than 64 bits hold",
+        )
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Blob-type filter
 // ---------------------------------------------------------------------------

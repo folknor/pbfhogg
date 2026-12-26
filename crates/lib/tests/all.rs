@@ -86,6 +86,8 @@ mod apply_changes_create_runs;
 mod apply_changes_overflow;
 #[cfg(all(pbfhogg_test_hooks, feature = "transform"))]
 mod capabilities;
+#[cfg(feature = "changes")]
+mod changes;
 mod corrupt_input;
 #[cfg(feature = "transform")]
 mod degrade;

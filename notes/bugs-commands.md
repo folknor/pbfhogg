@@ -95,42 +95,6 @@ declares it under the `subset` feature alone. The module holds only a
 re-export of `geo::BboxInt` and a test of it, so either reword the doc or
 fold both into extract.
 
-## CMD-124 - apply-changes adds up claimed element counts without a check
-
-Reported by: the spar on the `changes` entry points (2026-12-25); read from
-source, not run.
-
-`commands/apply_changes/drain.rs` adds the count from a passed-through blob's
-indexdata to `base_nodes`, `base_ways` or `base_relations`, and
-`ApplyChangesStats::total_elements` in `stats.rs` adds the three again, both
-unchecked. `BlobIndex` decoding does not bound the count. A base with two node
-blobs claiming `u64::MAX` and 1, untouched by the changes, wraps the total in a
-release build and panics with overflow checks. Only the statistics are wrong,
-not the output, and it takes a damaged or crafted file.
-`way_locations::Stats::merge` refuses the same overflow with `InvalidData`,
-which `reference/indexdata-trust.md` states for add-locations-to-ways.
-
-The same question elsewhere, read from source. `sort`, `merge` and others let a
-claimed count stop at the maximum, where add-locations-to-ways and `inspect`
-refuse. Both are documented; whether one
-rule should hold for all is open. Counted numbers of elements and bytes are
-added without a check in the decode of `inspect`; overflowing them would take
-2^64 elements.
-
-## CMD-125 - Filtering a change file by tags can drop a deletion
-
-Reported by: the spar on the `changes` entry points (2026-12-25); confirmed by
-reading the code.
-
-apply-changes treats a `<create>` or `<modify>` record with `visible="false"`
-as the object's deletion, and `diff --format osc` writes one for an object
-hidden between two snapshots. `filter_batch` in `commands/tags_filter/osc.rs`
-keeps every record of a `<delete>` section, but such a record only if its tags
-match, and a hidden object usually has none. `tags-filter` on the change file
-followed by apply-changes then leaves the object alive, although the filter
-promises to keep all deletes. The docs of `filter_changes` now say what it
-does. Open: whether it should keep such a record as it keeps a delete.
-
 ## CMD-126 - apply-changes comments tie the owned route to --direct-io
 
 Reported by: the implementer of the shared output options (2026-12-25); checked
@@ -193,18 +157,6 @@ Unverified, the same shape in cat: `write_type_passthrough`
 (`commands/cat/mod.rs`) locates decoding and size errors of a blob without
 indexdata, but not those of `process_block` and `flush_local`, so an error in
 metadata or coordinates there may name neither file nor blob.
-
-## CMD-130 - apply_changes compares paths where the base is pinned
-
-Reported by: the spar on the extract entry points (2026-12-25); read from
-source, not run.
-
-`commands/apply_changes/rewrite.rs` refuses an output that is its base by
-`path_guard::same_file` on the path of the `InputSource`. For a base the caller
-pinned earlier, that path may by now name another file: the check then refuses
-a harmless output, or passes one that replaces the pinned file under its new
-name. An unlinked name passes, and a name that cannot be resolved fails the
-call with `Io` although the pin works.
 
 ## CMD-131 - A huge worker count panics or starts that many threads
 
@@ -310,19 +262,6 @@ unverified, not run.
 session gets a second one. It is a mistake of the caller in the order of
 calls, which `InvalidArgument` is documented for. Which kind is meant is not
 established.
-
-## CMD-139 - What diff answers for a type filter of nothing
-
-Reported by: the implementer of the `transform` entry points (2026-12-25);
-unverified, read from source.
-
-`CompareOptions::type_filter` (public through `pbfhogg::changes`) is an
-`Option<TypeFilter>`. With `Some(TypeFilter::none())` nothing is compared, so
-two files that differ would count as equal. The command line cannot ask for
-it. It may deserve a sentence in the docs or a refusal. Also open:
-`ConcatenateOptions::type_filter` is a plain `TypeFilter` with every kind as
-its default, and here `None` and every kind mean the same; the two should
-agree.
 
 ## CMD-140 - time-filter takes one timestamp, osmium up to two
 

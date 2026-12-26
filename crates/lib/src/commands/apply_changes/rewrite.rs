@@ -13,7 +13,7 @@ use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::input_front::InputFront;
 use crate::commands::output_header::{Bbox, OutputFacts, Replication, Ways};
 use crate::commands::pbf_output::writer_from_header_bytes;
-use crate::read::input::InputSource;
+use crate::read::input::{InputSource, PinnedInput};
 
 use super::descriptor::{DrainMessage, Route};
 use super::drain::{self, DrainChannels, DrainConfig, DrainCounters, DrainLocations, LocMapHandle};
@@ -312,9 +312,12 @@ fn wire_locations(
 ///   malformed, the base is a history file, or a blob without indexdata
 ///   mixes kinds of element. Under `locations_on_ways` also: the base does
 ///   not declare `LocationsOnWays`, or a node that a changed way needs lies
-///   outside the world or is in the base at two locations.
+///   outside the world or is in the base at two locations. Or the
+///   number of elements written, with what copied blobs claim to hold, does
+///   not fit a `u64`, which takes false indexdata.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output is
-///   the base, the base is not a regular file, the options fail
+///   the base, under whatever name it was pinned, the base is not a regular
+///   file, the options fail
 ///   [`validate`](ApplyChangesOptions::validate), or this build lacks the
 ///   feature that the output backend needs.
 /// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): an element, or the
@@ -365,14 +368,29 @@ pub fn apply_changes<'a>(
     host: &crate::host::Host,
 ) -> Result<ApplyChangesStats> {
     let host = &host.enter()?;
-    let output = crate::output::bind_unissued(output, &host.invocation)?;
+    let mut output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = apply_changes_to(base, changes, &output, options, host)?;
+    // Option refusals first: none of them needs the input.
+    options.validate()?;
+    // The base is read through several open file descriptions (the front
+    // read, the splice source, the scanner's header walker and the worker
+    // pool's), and each is derived from this one pin, so a file renamed over
+    // the base mid-run cannot be read partly from each: where
+    // `/proc/self/fd` reopens the pin every open reaches the pinned file,
+    // otherwise on Unix a replaced base fails the run (`PinnedInput` says
+    // what it does off Unix). Taken before any other open of it.
+    let base = base.into().pin(host)?;
+    // Publication would replace the base the run read from. What counts is
+    // the pinned file: the name a caller's pin was taken by can lead to
+    // another file by now, or nowhere.
+    output.keep_input(base.clone())?;
+    let result = apply_changes_to(&base, changes, &output, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`apply_changes`] writing to a borrowed output it does not publish.
+/// [`apply_changes`] on valid options, writing to a borrowed output it does
+/// not publish.
 ///
 /// Descriptor-first streaming pipeline: scanner walks blob headers via
 /// `HeaderWalker` and emits `DrainItem::CopyRange` (splice fast-path)
@@ -394,32 +412,13 @@ pub fn apply_changes<'a>(
     clippy::cast_precision_loss
 )]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn apply_changes_to<'a>(
-    base_pbf: impl Into<InputSource<'a>>,
+pub(crate) fn apply_changes_to(
+    base: &PinnedInput,
     osc_file: &Path,
     output_pbf: &crate::output::BoundOutput,
     opts: &ApplyChangesOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<ApplyChangesStats> {
-    // Option refusals first: none of them needs the input.
-    opts.validate()?;
-    let base_source: InputSource<'_> = base_pbf.into();
-    let base_pbf = base_source.path();
-
-    // `apply_changes` is public library API, so direct callers need the same refusal
-    // as CLI callers. Writing goes to a staging file, so the base is never
-    // truncated, but publication would replace the base the run read from.
-    // Identity is the destination's, never the staging file's. A
-    // not-yet-created output cannot be the base, so the CLI's extra
-    // planned-path check is not needed here.
-    if crate::path_guard::same_file(base_pbf, output_pbf.destination())? {
-        return Err(crate::Error::invalid_argument(format!(
-            "apply-changes output '{}' aliases base input '{}'",
-            output_pbf.destination().display(),
-            base_pbf.display()
-        )));
-    }
-
     let &ApplyChangesOptions {
         compression,
         backend,
@@ -442,15 +441,6 @@ pub(crate) fn apply_changes_to<'a>(
     // kind is not known until decompress), which defeats the node-to-way
     // barrier that gates the worker pool until the node-coord loc_map is
     // published. So with `-l` an unindexed base is always refused here.
-    //
-    // The base is read through several open file descriptions (the front
-    // read here, the splice source, the scanner's header walker and the
-    // worker pool's), and each is derived from this one pin, so a file
-    // renamed over the base mid-run cannot be read partly from each: where
-    // `/proc/self/fd` reopens the pin every open reaches the pinned file,
-    // otherwise on Unix a replaced base fails the run (`PinnedInput` says
-    // what it does off Unix). Taken before any other open of it.
-    let base = base_source.pin(host)?;
 
     // One open answers both the indexdata question and the header, in that
     // order, so a forced run's Note and the missing-indexdata refusal still
@@ -462,7 +452,7 @@ pub(crate) fn apply_changes_to<'a>(
     // header alone would time a fragment of it. Values recorded before
     // `a3f1a1bc` exclude the probe and are not comparable with later ones.
     let header_start = crate::counters::Stopwatch::start();
-    let mut front = InputFront::open(&base, direct_io, host)?;
+    let mut front = InputFront::open(base, direct_io, host)?;
     front.require_indexdata(
         allow_unindexed,
         "base PBF has no blob-level indexdata. Without indexdata, every blob must be \
@@ -475,7 +465,7 @@ pub(crate) fn apply_changes_to<'a>(
     // happens either way, so ordering it first costs nothing and keeps a
     // multi-minute OSC parse from preceding a refusal it cannot change.
     let header_bytes = build_header_bytes(front.header()?, locations_on_ways, overrides, host)
-        .map_err(|e| e.locate(crate::error::Location::in_file(base_pbf)))?;
+        .map_err(|e| e.locate(crate::error::Location::in_file(base.path())))?;
     drop(front);
     let header_read_ms = header_start.elapsed_ms();
 
@@ -624,7 +614,7 @@ pub(crate) fn apply_changes_to<'a>(
     // writer's aligned CopyRange read), so a copied range is a direct read.
     let splice_source = if splice {
         Some(crate::read::input::InputFile::for_reads(
-            &base,
+            base,
             direct_io,
             &host.invocation,
         )?)
@@ -705,7 +695,7 @@ pub(crate) fn apply_changes_to<'a>(
     let helpers = Arc::new(crate::read::header_walker::Admission::default());
 
     let scanner_cfg = ScannerConfig {
-        base: &base,
+        base,
         direct_reads: direct_io,
         diff: &diff,
         locations: scanner_locations,
@@ -1482,7 +1472,7 @@ mod tests {
         .expect_err("the base input must not also be the output");
 
         assert!(
-            error.to_string().contains("aliases base input"),
+            error.to_string().contains("aliases input"),
             "unexpected error: {error}"
         );
         assert_eq!(

@@ -595,17 +595,13 @@ fn diff_stats_matches_text_diff_on_every_path() {
         ("identical corrupt", "corrupt.osm.pbf", "corrupt.osm.pbf"),
     ];
     let filters = [
-        None,
-        Some(pbfhogg::TypeFilter {
-            nodes: true,
-            ways: false,
-            relations: false,
-        }),
-        Some(pbfhogg::TypeFilter {
+        pbfhogg::TypeFilter::all(),
+        NODES_ONLY,
+        pbfhogg::TypeFilter {
             nodes: false,
             ways: true,
             relations: true,
-        }),
+        },
     ];
     let counts = |s: pbfhogg::changes::DiffStats| (s.common, s.created, s.modified, s.deleted);
     let mut ok_runs = 0;
@@ -901,7 +897,7 @@ fn diff_counts(
 ) -> (u64, u64, u64, u64) {
     let options = pbfhogg::changes::DiffOptions {
         compare: pbfhogg::changes::CompareOptions {
-            type_filter: Some(type_filter),
+            type_filter,
             parallelism: pbfhogg::Parallelism::from_jobs(jobs),
             ..pbfhogg::changes::CompareOptions::default()
         },
@@ -962,7 +958,7 @@ fn diff_type_filter_skip_still_refuses_an_earlier_kind_out_of_order() {
         for (jobs, verbose) in [(1, false), (1, true), (4, false)] {
             let options = pbfhogg::changes::DiffOptions {
                 compare: pbfhogg::changes::CompareOptions {
-                    type_filter: Some(type_filter),
+                    type_filter,
                     parallelism: pbfhogg::Parallelism::from_jobs(jobs),
                     ..pbfhogg::changes::CompareOptions::default()
                 },
@@ -1044,7 +1040,7 @@ fn unindexed_diff_and_derive_report_later_faults_at_the_cursor() {
             );
             for (old, new) in [(&bad, &good), (&good, &bad)] {
                 let compare = pbfhogg::changes::CompareOptions {
-                    type_filter: Some(NODES_ONLY),
+                    type_filter: NODES_ONLY,
                     parallelism: pbfhogg::Parallelism::from_jobs(3),
                     direct_reads: direct,
                     ..Default::default()

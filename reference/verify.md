@@ -861,7 +861,7 @@ suite because a later comparison cannot make that run complete.
 | `degrade` | osmium OPL decodings, walked in file order | retained elements, removals and swaps, header features, true indexdata, caps, layout predictions and swap positions; way coordinates stripped on an input whose ways carry them, declared or not (`--locations-on-ways`, suite `degrade -l`) |
 | `apply-changes` | verifier-owned change model over the OSC scan, `osmium cat` of the OSC and `osmium getid -H` base records; `osmium apply-changes` | predicted version-regression refusals; every identity the OSC touches holds its last change in file order or nothing after a final delete; untouched identities equal to osmium; osmium held to its own precedence model (a departure is a verifier error, as in merge-changes, and outranks pbfhogg's differences, which it counts); strict output order; optional inline-location consistency |
 | `merge-changes` | independent positional model and `osmium merge-changes -s` | concatenation, positional simplify, first version regression refusal, delete bodies and serial parity |
-| `tags-filter --input-kind osc` | `osmium tags-filter -R` on input OPL | selected creates/modifies, every delete, input order, action/metadata/body records and serial parity |
+| `tags-filter --input-kind osc` | `osmium tags-filter -R` on input OPL | selected creates/modifies, every deletion, input order, action/metadata/body records and serial parity |
 | `diff` | osmium OPL decodings of both inputs, merged | every text record and detail, four summaries/exits, indexed/unindexed and plain/verbose parity, each run's sequential-fallback note as its inputs predict |
 | `diff --format osc` | osmium derive-changes and apply-changes | content-only element equality of roundtrips, pbfhogg's OSC applied by both tools, indexed/unindexed decompressed OSC parity, each derive's sequential-fallback note as its inputs predict |
 | `renumber` | osmium renumber | every object paired at its renumbered ID; every difference is an orphan reference named outside the live range on both sides, one to one |
@@ -1457,10 +1457,13 @@ non-simplifying runs with jobs other than 1.
 OSC tags-filter runs four cases: `highway=primary`, `amenity=restaurant`,
 `w/highway=primary`, and `n/amenity r/type=route`. Osmium filters the full
 input OPL with `-R` for each case. Its expected listing consumes matches
-in lockstep, keeping matching creates/modifies and every delete. The
+in lockstep, keeping matching creates/modifies, every delete and every
+create or modify with `visible="false"`, which uses up its line where osmium
+keeps it too. The
 selected changes stay in input order, each under its input action. PASS
-counts selected changes and bodied deletes, without claiming
-section-boundary identity.
+counts selected changes, hidden ones and bodied deletes, without claiming
+section-boundary identity. An input without a hidden change does not test that
+those are kept; PASS says how many there were.
 
 
 Diff accepts `--format text|osc` (default text), `--osc-seq` or one fixture

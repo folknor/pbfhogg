@@ -673,6 +673,13 @@ pub(crate) fn parse_member_into(
 // Metadata scanning - ONE leniency decision, shared by every sink
 // ---------------------------------------------------------------------------
 
+/// Whether a `visible` attribute with this decoded text marks its element as
+/// hidden. Only the exact text does, for every reader, so `False` is visible on
+/// every route. An empty attribute never gets here: it counts as absent.
+pub(crate) fn says_hidden(visible: &str) -> bool {
+    visible == "false"
+}
+
 /// One of the six OSM element metadata attributes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MetaField {
@@ -2738,7 +2745,7 @@ fn arena_meta(
                 let text = attr
                     .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .map_err(xml_err)?;
-                if text == "false" {
+                if says_hidden(&text) {
                     meta.flags |= META_FLAG_HIDDEN;
                 }
             }

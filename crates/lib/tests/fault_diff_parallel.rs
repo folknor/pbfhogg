@@ -691,11 +691,11 @@ fn a_failed_output_stops_a_planner_still_walking() {
     faults.diff_planner_hold_way.store(3, Ordering::SeqCst);
     let options = pbfhogg::changes::DiffOptions {
         compare: pbfhogg::changes::CompareOptions {
-            type_filter: Some(pbfhogg::TypeFilter {
+            type_filter: pbfhogg::TypeFilter {
                 nodes: true,
                 ways: false,
                 relations: false,
-            }),
+            },
             parallelism: pbfhogg::Parallelism::from_jobs(1),
             ..pbfhogg::changes::CompareOptions::default()
         },
@@ -748,11 +748,11 @@ fn a_new_side_peek_failure_outranks_an_old_side_body_failure() {
         let options = pbfhogg::changes::DiffOptions {
             compare: pbfhogg::changes::CompareOptions {
                 // Ways only: the cursors read by position.
-                type_filter: Some(pbfhogg::TypeFilter {
+                type_filter: pbfhogg::TypeFilter {
                     nodes: false,
                     ways: true,
                     relations: false,
-                }),
+                },
                 parallelism: pbfhogg::Parallelism::from_jobs(1),
                 ..pbfhogg::changes::CompareOptions::default()
             },

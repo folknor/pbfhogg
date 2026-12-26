@@ -647,10 +647,12 @@ reaches the version gates like any delete's; a hidden node needs no
 coordinates); the public overlay parser still stages it as a hidden upsert,
 location required. The re-emitters accept a hidden node without coordinates
 under the delete-section location rule (both or neither, each usable) and
-keep its section and `visible`, so a retained coordinate-less hidden record
+keep its section and `visible`, so a coordinate-less hidden record
 carries the same action, identity, version claim and visibility through
-re-emission.
-osmium apply-changes in snapshot mode likewise writes the winning record only
+re-emission. `tags-filter` keeps every hidden create or modify, as it keeps
+every record in `<delete>`: dropped for want of a matching tag, which a hidden
+object rarely has, it would leave the object alive when the filtered changes
+are applied. osmium apply-changes in snapshot mode likewise writes the winning record only
 when it is visible. An empty `visible=""` is the attribute absent for
 every consumer: it is no visibility claim and does not by itself give an
 element metadata, so a change claims the same thing applied directly and after

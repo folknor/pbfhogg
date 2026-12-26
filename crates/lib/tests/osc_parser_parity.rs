@@ -1206,28 +1206,20 @@ fn re_emitters_accept_a_hidden_node_without_coordinates() {
             !xml.contains("<delete>"),
             "{n}: moved a record to delete: {xml}"
         );
-        if n == "t" {
-            assert!(
-                !xml.contains(r#"id="2""#),
-                "t: kept the untagged node: {xml}"
-            );
-        }
         let create = xml.find("<create>").unwrap();
         let one = xml
             .find(r#"<node id="1" version="1" visible="false""#)
             .unwrap();
         assert!(create < one, "{n}: node 1 left create: {xml}");
-        // tags-filter drops the untagged node 2 by its predicate.
-        if n != "t" {
-            let modify = xml.find("<modify>").unwrap();
-            let two = xml
-                .find(r#"<node id="2" version="3" visible="false""#)
-                .unwrap();
-            assert!(
-                one < modify && modify < two,
-                "{n}: node 2 left modify: {xml}"
-            );
-        }
+        // tags-filter keeps it without a matching tag, as it keeps a delete.
+        let modify = xml.find("<modify>").unwrap();
+        let two = xml
+            .find(r#"<node id="2" version="3" visible="false""#)
+            .unwrap();
+        assert!(
+            one < modify && modify < two,
+            "{n}: node 2 left modify: {xml}"
+        );
     }
     // The public overlay stages the hidden upsert, location included.
     assert!(overlay_verdict(&input).unwrap_err().contains("OSC node 1"));

@@ -93,8 +93,9 @@ fn remove_best_effort(path: &Path, kind: Kind) {
 /// catch a not-yet-created output resolving onto an input do that planning
 /// themselves.
 ///
-/// The one identity test behind every input/output alias refusal, in the
-/// library entry points and the CLI preflight alike.
+/// The identity test of the CLI preflight, which has only paths. A run that
+/// has pinned its input compares the pinned file instead
+/// ([`crate::output`]), since a path can lead elsewhere by then.
 ///
 /// # Errors
 /// Returns any canonicalization or metadata error other than not-found.

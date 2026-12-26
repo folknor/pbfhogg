@@ -2022,7 +2022,8 @@ impl PlanWriter<'_> {
                     )?;
                 }
             }
-            count_passthrough(entry, &mut self.counts);
+            count_passthrough(entry, &mut self.counts)
+                .map_err(|e| self.sources[frame.source].locate_at(frame.file_offset, e))?;
             self.counts.blobs_passthrough += 1;
             self.cursor += 1;
         }
@@ -2164,18 +2165,20 @@ fn write_frame(
 }
 
 /// Count a passthrough blob: observed when pass 1 scanned its payload, a
-/// claim when its count is the blob's own indexdata.
-fn count_passthrough(entry: &BlobEntry, counts: &mut WriteCounts) {
+/// claim when its count is the blob's own indexdata. Claims whose sum does not
+/// fit are refused.
+fn count_passthrough(entry: &BlobEntry, counts: &mut WriteCounts) -> Result<()> {
     if !entry.index_scanned {
-        // Claims nobody checked: two of them can exceed the counter.
-        counts.passthrough_claimed = counts.passthrough_claimed.saturating_add(entry.index.count);
-        return;
+        counts.passthrough_claimed =
+            crate::blob_meta::add_counts(counts.passthrough_claimed, entry.index.count)?;
+        return Ok(());
     }
     match entry.index.kind {
         ElementKind::Node => counts.nodes += entry.index.count,
         ElementKind::Way => counts.ways += entry.index.count,
         ElementKind::Relation => counts.relations += entry.index.count,
     }
+    Ok(())
 }
 
 /// Re-read and decode an overlap-run entry's frame, a read or decode
@@ -2500,18 +2503,24 @@ mod tests {
         let mut claimed = entry(ElementKind::Node, 1, 10);
         claimed.index_scanned = false;
         claimed.index.count = 1_000_000;
-        count_passthrough(&claimed, &mut counts);
+        count_passthrough(&claimed, &mut counts).expect("fits");
         assert_eq!(counts.nodes, 0, "an indexdata claim is not an observation");
         assert_eq!(counts.passthrough_claimed, 1_000_000);
 
         let mut scanned = entry(ElementKind::Way, 1, 10);
         scanned.index.count = 7;
-        count_passthrough(&scanned, &mut counts);
+        count_passthrough(&scanned, &mut counts).expect("fits");
         assert_eq!(counts.ways, 7, "a pass-1 scan count is observed");
         assert_eq!(counts.passthrough_claimed, 1_000_000);
 
-        claimed.index.count = u64::MAX;
-        count_passthrough(&claimed, &mut counts);
-        assert_eq!(counts.passthrough_claimed, u64::MAX, "claims stop there");
+        claimed.index.count = u64::MAX - 1_000_000;
+        count_passthrough(&claimed, &mut counts).expect("fits exactly");
+        assert_eq!(counts.passthrough_claimed, u64::MAX);
+        claimed.index.count = 1;
+        let refused = count_passthrough(&claimed, &mut counts).expect_err("one too many");
+        assert!(
+            matches!(refused.kind(), crate::ErrorKind::InvalidData { .. }),
+            "{refused:?}"
+        );
     }
 }

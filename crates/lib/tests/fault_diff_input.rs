@@ -69,12 +69,12 @@ impl Route {
         2
     }
 
-    fn type_filter(self) -> Option<TypeFilter> {
-        self.nodes_only.then_some(TypeFilter {
+    fn type_filter(self) -> TypeFilter {
+        TypeFilter {
             nodes: true,
-            ways: false,
-            relations: false,
-        })
+            ways: !self.nodes_only,
+            relations: !self.nodes_only,
+        }
     }
 }
 

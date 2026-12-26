@@ -626,15 +626,31 @@ which the writer closes at the end. Untagged nodes/ways and nodes/ways
 with invalid geometry (including any emitted position outside the
 geographic domain) are skipped and counted, not errored.
 
-`--resolve-way-locations` uses the indexed sparse ALTW worker pool
-and the same formatter and ordered writer. Workers pass their checked
-way payloads in memory after the ALTW splice and any split. Each result
-queues one capped text chunk or its source blocks for the consumer to
-format and write in batches. Node and relation checks, plus missing
-reference accounting on all ways, come from sparse ALTW. Unless missing
+`--resolve-way-locations` (`crates/lib/src/commands/export/located.rs`) takes the
+same formatter and ordered consumer, and looks the locations up in the node store of
+sparse `add-locations-to-ways` (`crates/lib/src/commands/way_locations/`). What it does
+not export should not fail it, so of anything but the ways that their tags
+choose it asks only that it can be decoded and that its indexdata is right:
+
+1. The store holds every node if that fits in memory, by the header estimate. Else
+   a pass over the way blobs (`ALTW_PASS0_*`) decodes them and collects the nodes of
+   the chosen ways, and the store they need is judged by that exact count. The header
+   estimate never refuses the run.
+2. One header walk makes the node and relation schedules. The relation blobs are
+   inflated and only framed, to hold them to the kind they claim
+   (`EXPORT_RELATION_KINDS_*`): a way in one would be missing from the output without
+   an error. The node blobs fill the store (`ALTW_PASS1_*`), held to their exact claims.
+3. The way pass is ordinary export's read. A worker first looks up all nodes of all
+   chosen ways of its block, then formats them from that list. So whether a node is
+   missing, and how many are, depends neither on the box nor on where the
+   formatting stops, and a block that goes back to the consumer takes its locations
+   along and is not looked up again.
+
+Nothing is written before the first two are done. Unless missing
 nodes are ignored, the consumer writes nothing from the first input blob with a
-missing location on, while the join goes on to count them all. The command
-publishes the file once both the join and the formatter have succeeded.
+missing node on, while the read goes on to count them all. A way that cannot be
+printed also ends the output there, and is reported only if no node is missing. The
+command publishes the file once the read has succeeded.
 
 ### apply-changes (merge)
 

@@ -79,7 +79,7 @@ pub(super) fn collect_relation_member_ids_indexed(
         let claim = meta.claim();
         let mut walk =
             crate::blob_meta::ClaimWalk::new(Some(&claim), super::blob_meta::EXTERNAL_ORDER);
-        crate::commands::way_locations::relation_member_ids(
+        crate::commands::altw::join::relation_member_ids(
             &block,
             want_nodes,
             want_ways,

@@ -12,9 +12,9 @@ use crate::write::OutputBackend;
 use crate::writer::EncodedFrame;
 
 use super::super::Result;
+use crate::commands::altw::join::JoinStats;
+use crate::commands::altw::join::inject_metrics::{InjectMetrics, PinTally};
 use crate::commands::pbf_output::{flush_local, writer_from_header};
-use crate::commands::way_locations::JoinStats;
-use crate::commands::way_locations::inject_metrics::{InjectMetrics, PinTally};
 use crate::counters::record_max;
 use crate::error::Error;
 use crate::idset::IdSet;
@@ -431,10 +431,8 @@ pub(super) fn stage4_assembly(
         };
 
         let is_way_blob = matches!(meta.kind, crate::ElementKind::Way);
-        let is_passthrough = crate::commands::way_locations::blob_is_passthrough(
-            Some(meta.kind),
-            keep_untagged_nodes,
-        );
+        let is_passthrough =
+            crate::commands::altw::join::blob_is_passthrough(Some(meta.kind), keep_untagged_nodes);
 
         #[allow(clippy::cast_possible_truncation)]
         let frame_size = (meta.data_offset - meta.frame_offset) as usize + meta.data_size;
@@ -477,7 +475,7 @@ pub(super) fn stage4_assembly(
         output,
         compression,
         header,
-        &crate::commands::way_locations::altw_output_facts(inject_prepass),
+        &crate::commands::altw::join::altw_output_facts(inject_prepass),
         &options.header,
         options.backend.unwrap_or(OutputBackend::Buffered),
         host,
@@ -778,13 +776,13 @@ pub(super) fn stage4_assembly(
                             index,
                             tagdata: None,
                             way_members: inject_prepass.then(|| {
-                                crate::commands::way_locations::reframe::way_members_payload(
+                                crate::commands::altw::reframe::way_members_payload(
                                     way_count,
                                     &way_reframe_scratch.member_ways,
                                 )
                             }),
                         });
-                        let (blocks, field5_bytes) = crate::commands::way_locations::fit_output(
+                        let (blocks, field5_bytes) = crate::commands::altw::join::fit_output(
                             std::mem::take(output_blocks),
                             limits,
                         )
@@ -829,7 +827,7 @@ pub(super) fn stage4_assembly(
                         .refuse_foreign_kind(Some(desc.kind))
                         .map_err(at_frame)?;
                     let mut tally = crate::blob_meta::AscendingTally::default();
-                    let mut block_stats = crate::commands::way_locations::rebuild_kept_nodes(
+                    let mut block_stats = crate::commands::altw::join::rebuild_kept_nodes(
                         &block,
                         bb,
                         output_blocks,
@@ -855,7 +853,7 @@ pub(super) fn stage4_assembly(
                     c.nonway_blobs_processed.fetch_add(1, Relaxed);
                     c.blobs.fetch_add(1, Relaxed);
 
-                    let (blocks, _) = crate::commands::way_locations::fit_output(
+                    let (blocks, _) = crate::commands::altw::join::fit_output(
                         std::mem::take(output_blocks),
                         limits,
                     )
@@ -1164,7 +1162,7 @@ fn reframe_way_blob_with_locations(
     // and offsets exactly as that one does, refusing a node it would copy
     // under a non-default framing.
     let t_block = crate::counters::Stopwatch::start();
-    let (st_offset, st_len) = crate::commands::way_locations::reframe::parse_way_block_top(
+    let (st_offset, st_len) = crate::commands::altw::reframe::parse_way_block_top(
         decompressed,
         &mut scratch.group_ranges,
         &mut scratch.scalar_fields,

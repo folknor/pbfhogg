@@ -2,21 +2,24 @@
 
 mod decode_all;
 mod external;
-
-use std::convert::Infallible;
+mod join;
+mod passthrough;
+mod reframe;
 
 use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::input_front::InputFront;
 use crate::commands::way_locations::{
-    JoinOptions, JoinStats, NodeCounts, OverBudget, SparseNodes, StoreChoice, StoreLimit,
-    StoreRequest, Target, choose_store, count_nodes, estimate_exceeds, page_cache_budget_bytes,
-    run_join, scans_relations, write_indexed,
+    NodeCounts, OverBudget, SparseNodes, StoreChoice, StoreRequest, choose_store, count_nodes,
+    page_cache_budget_bytes,
 };
 use crate::error::{Error, Result};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::tunables::{AUTO_ANON_HEADROOM_BYTES, AUTO_STORE_BUDGET_PCT};
 use crate::write::OutputBackend;
 use crate::writer::Compression;
+
+use self::join::{AllWayRefs, JoinOptions, JoinStats, run_join, scans_relations, write_indexed};
+use self::passthrough::Target;
 
 /// How [`add_locations_to_ways`] finds the location of each node of a way.
 ///
@@ -70,6 +73,9 @@ pub enum LocationIndex {
 pub struct AddLocationsToWaysOptions {
     /// Write every node. Without it, a node that has no tags and is not itself a
     /// member of a relation is dropped, whether a way refers to it or not.
+    ///
+    /// Input with history needs it: see
+    /// [`add_locations_to_ways`](add_locations_to_ways#files-with-history).
     pub keep_untagged_nodes: bool,
     /// How the locations are found.
     pub index: LocationIndex,
@@ -350,6 +356,18 @@ impl std::fmt::Display for ResolvedBackend {
 /// wrong, nodes that belong in the output can be missing from it without an
 /// error; see [`reindex`](crate::transform::reindex).
 ///
+/// # Files with history
+///
+/// Input whose header declares `HistoricalInformation` is taken only with
+/// [`keep_untagged_nodes`](AddLocationsToWaysOptions::keep_untagged_nodes).
+/// Without it, versions of a node would be dropped one by one: a node that lost
+/// its tags and was then deleted would be left with the version that has them,
+/// and come back in a snapshot of the output.
+///
+/// All versions of a way get the same location for a node. If a node of a way has
+/// several versions, deleted ones included, their locations must be the same, or
+/// the call fails. That a node existed at the time of the way is not checked.
+///
 /// # Output
 ///
 /// The elements stay in the order of the input. The output has a header of its
@@ -387,7 +405,10 @@ impl std::fmt::Display for ResolvedBackend {
 ///   off.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
 ///   regular file, this build lacks the feature that the output backend needs,
-///   the [options cannot be combined](AddLocationsToWaysOptions::validate), or
+///   the [options cannot be combined](AddLocationsToWaysOptions::validate), the
+///   input has history and
+///   [`keep_untagged_nodes`](AddLocationsToWaysOptions::keep_untagged_nodes) is
+///   off, or
 ///   the host grants too few file descriptors for [`LocationIndex::External`].
 /// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has no
 ///   indexdata, and
@@ -469,10 +490,13 @@ fn add_locations_to_ways_to<'a>(
     // Every precondition that depends on the input (sorted, indexed, the
     // header) is answered by this one front read, whichever backend runs.
     // The header walks that follow are separate and deliberate (see
-    // `way_locations::passthrough::build_schedule`). The reference-selected
+    // `passthrough::build_schedule`). The reference-selected
     // sparse store and the external join check scratch space once their first
     // pass has the counts needed to size it.
     let mut front = InputFront::open(input, options.direct_reads, host)?;
+    let header = front.header()?;
+    refuse_partial_history(header, options)?;
+    let locations_on_ways = header.has_locations_on_ways();
     // Auto-select: sparse unless the input qualifies for external AND a
     // known page-cache budget is exceeded by the estimated store (see
     // LocationIndex::Auto).
@@ -519,14 +543,13 @@ fn add_locations_to_ways_to<'a>(
     }
 
     let request = StoreRequest {
-        direct_reads: options.direct_reads,
         indexed: indexdata_present,
         inject_prepass: options.inject_prepass,
         budget: route.budget,
         counts: route.counts,
-        limit: route.limit,
+        limited: route.limited,
     };
-    let (nodes, shared) = match choose_store(input, &request, host)? {
+    let (nodes, shared) = match choose_store(input, &request, &AllWayRefs, host)? {
         StoreChoice::Ready(nodes, shared) => (nodes, shared),
         StoreChoice::OverBudget(over) => {
             note_rerouted(&over, host);
@@ -540,6 +563,7 @@ fn add_locations_to_ways_to<'a>(
         inject_prepass: options.inject_prepass,
         ignore_missing_nodes: options.ignore_missing_nodes,
         direct_reads: options.direct_reads,
+        locations_on_ways,
     };
     let stats = run_join(
         input,
@@ -547,13 +571,13 @@ fn add_locations_to_ways_to<'a>(
         shared.as_ref(),
         |sets| {
             if indexdata_present {
-                let target = Target::<Infallible>::Pbf {
+                let target = Target {
                     output,
                     compression: options.compression,
                     backend: options.backend,
                     header: &options.header,
                 };
-                return write_indexed(input, target, nodes, sets, &join, host, scratch);
+                return write_indexed(input, &target, nodes, sets, &join, host, scratch);
             }
             // `validate` refuses `allow_unindexed` with `inject_prepass`,
             // so an unindexed input to inject into was refused above, and the
@@ -584,6 +608,22 @@ fn add_locations_to_ways_to<'a>(
     ))
 }
 
+/// Refuse to drop the untagged versions of a node alone, which would undo the
+/// edits they stand for. To keep a node whole if any version of it is kept would
+/// take a pass over all of them first.
+fn refuse_partial_history(
+    header: &crate::HeaderBlock,
+    options: &AddLocationsToWaysOptions,
+) -> Result<()> {
+    if header.has_historical_information() && !options.keep_untagged_nodes {
+        return Err(Error::invalid_argument(
+            "the input PBF declares HistoricalInformation, so every node has to be kept: to drop \
+             the versions of a node that have no tags could bring a deleted node back",
+        ));
+    }
+    Ok(())
+}
+
 /// The external join, chosen up front or by the post-pass-0 recheck. It
 /// applies the missing-location gate itself, as soon as stage 2 has counted.
 fn run_external(
@@ -609,7 +649,7 @@ fn note_rerouted(over: &OverBudget, host: &crate::host::Entered<'_>) {
          negative-ID sets exceeds {AUTO_STORE_BUDGET_PCT} % of the {:.1} GB \
          page-cache budget",
         over.store_bytes as f64 / 1e9,
-        over.referenced.unwrap_or_default(),
+        over.store_bytes / 8,
         over.extra_anon_bytes as f64 / 1e9,
         over.budget_bytes as f64 / 1e9,
     );
@@ -705,7 +745,7 @@ fn auto_select_backend(
             SparseRoute {
                 budget: Some(budget),
                 counts: Some(counts),
-                limit: StoreLimit::None,
+                limited: false,
             },
         ));
     }
@@ -749,7 +789,7 @@ fn auto_select_backend(
         SparseRoute {
             budget: Some(budget),
             counts: Some(counts),
-            limit: StoreLimit::Exact,
+            limited: true,
         },
     ))
 }
@@ -782,9 +822,9 @@ struct SparseRoute {
     /// anything still depends on it.
     budget: Option<u64>,
     counts: Option<NodeCounts>,
-    /// [`StoreLimit::Exact`] where auto could have chosen external: the exact
-    /// store is judged against the same budget once pass 0 has counted it.
-    limit: StoreLimit,
+    /// Where auto could have chosen external: the exact store is judged
+    /// against the same budget once pass 0 has counted it.
+    limited: bool,
 }
 
 impl SparseRoute {
@@ -792,7 +832,7 @@ impl SparseRoute {
         Self {
             budget: None,
             counts: None,
-            limit: StoreLimit::None,
+            limited: false,
         }
     }
 
@@ -807,6 +847,17 @@ impl SparseRoute {
             ..Self::unlimited()
         }
     }
+}
+
+/// Whether the estimated store exceeds [`AUTO_STORE_BUDGET_PCT`] of a known
+/// page-cache budget. An estimate that is not available never does.
+///
+/// Widened, so that neither an extreme estimate, which sums claims, nor an
+/// extreme budget can turn the verdict.
+fn estimate_exceeds(store_bytes: Option<u64>, budget_bytes: u64) -> bool {
+    store_bytes.is_some_and(|store| {
+        u128::from(store) * 100 > u128::from(budget_bytes) * u128::from(AUTO_STORE_BUDGET_PCT)
+    })
 }
 
 /// Pure routing decision for an input both backends can handle (sorted +

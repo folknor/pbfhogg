@@ -1,6 +1,6 @@
+use crate::WayNodeLocation;
 use crate::coord_fmt::format_coord;
 use crate::geo::Bbox;
-use crate::{Way, WayNodeLocation};
 
 pub(super) const AREA_KEYS: &[&str] = &[
     "building", "landuse", "natural", "leisure", "amenity", "boundary", "waterway",
@@ -184,16 +184,20 @@ impl Positions {
 
     /// Collects coordinate text and reference endpoints in one source walk.
     /// Save decoded positions until the first bbox hit so excluded ways
-    /// never need coordinate formatting.
-    pub(super) fn fill_way(&mut self, way: &Way<'_>, bbox: Option<&Bbox>) -> WayScan {
+    /// never need coordinate formatting. `nodes` is the location and the
+    /// reference of each node of the way, or nothing if the way has no locations:
+    /// then there is no geometry to classify.
+    pub(super) fn fill_way(
+        &mut self,
+        nodes: impl Iterator<Item = (WayNodeLocation, i64)>,
+        bbox: Option<&Bbox>,
+    ) -> WayScan {
         self.clear();
         self.before_bbox_hit.clear();
         let mut hits_bbox = bbox.is_none();
         let mut first_ref = None;
         let mut last_ref = None;
-        // Block validation guarantees that a way with locations has one
-        // per ref. Without locations there is no geometry to classify.
-        for (location, reference) in way.node_locations().zip(way.refs()) {
+        for (location, reference) in nodes {
             first_ref.get_or_insert(reference);
             last_ref = Some(reference);
             let lat = location.lat();

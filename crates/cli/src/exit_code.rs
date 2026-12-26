@@ -172,6 +172,9 @@ pub struct Advice {
     pub allow_version_regression: bool,
     /// Whether `--ignore-missing-nodes` is on offer.
     pub ignore_missing_nodes: bool,
+    /// What to do instead where the missing nodes are those of ways that have
+    /// locations in the input already, which the run does not use.
+    pub ways_located: Option<&'static str>,
     /// Whether the run maintains locations through a merge
     /// (`apply-changes --locations-on-ways`), where unresolved node
     /// locations most often mean a base that lost its untagged nodes.
@@ -238,6 +241,15 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
                  contents, and `pbfhogg cat --reindex {input} -o reindexed.osm.pbf` {REINDEX_ADVICE}"
             ))
         }
+        // To ignore the missing nodes would put (0, 0) in the place of
+        // locations that are there.
+        ErrorKind::MissingNodeLocations {
+            counted:
+                pbfhogg::Unresolved::WayNodeReferences {
+                    locations_on_ways: true,
+                },
+            ..
+        } => advice.ways_located.map(str::to_owned),
         ErrorKind::MissingNodeLocations { .. }
             if advice.merge_locations || advice.ignore_missing_nodes =>
         {

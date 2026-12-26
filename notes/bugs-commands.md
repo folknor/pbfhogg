@@ -268,7 +268,7 @@ points (2026-12-25); read from source.
   `extract/multi.rs`, `reference/pipeline.md`,
   `reference/pipelined-reader-paths.md` and
   `reference/performance/tags-filter.md`. Comments in `scan/classify.rs` and
-  `way_locations/mod.rs` name `tags_filter::collect_way_node_dependencies`,
+  `altw/join.rs` name `tags_filter::collect_way_node_dependencies`,
   which is in `tags_filter::pbf`.
 - The module comment of `crates/lib/tests/common/pinned_cell.rs` has a
   stranded half sentence, "The command's", before the paragraph about caller
@@ -332,7 +332,7 @@ points (2026-12-25); read from source.
   (`way_locations/mod.rs`): the first sizes the sets from the node blobs'
   claimed highest ID, the second says from the file length alone, which is what
   the function takes.
-- `way_locations/reframe.rs` still speaks of a "dense" pass 2 and of errors
+- `altw/reframe.rs` still speaks of a "dense" pass 2 and of errors
   "returned as `String`" to `process_slot_batch`. The dense index is gone and
   the function returns `crate::Result`.
 - Unverified: the doc of `enforce_missing_locations_policy`
@@ -416,63 +416,19 @@ indexdata claims. An empty blob claiming ways before a node blob makes
 `distrust_blob_indexes` avoids it. By `reference/indexdata-trust.md` only a
 hand-made file has such a blob; that was not checked.
 
-## CMD-152 - Two export hints send the user the wrong way
+## CMD-156 - One feature with many long tags can fill the memory of an export
 
-Reported by: the implementer of the `geojson` entry points (2026-12-26); read
-from source, not run.
+Reported by: the spar partner of the `geojson` entry points and of the located
+export (2026-12-26); read from source, not run.
 
-- `export` of a file without way locations hints only "use --type node to
-  export nodes only" (`export_error` in `crates/cli/src/lib.rs`), also to
-  someone who asked for `--type way`. The other way out, `--type way
-  --resolve-way-locations -o FILE` on a sorted input with indexdata, is not
-  named.
-- Harmful: when `export --resolve-way-locations` misses nodes, the hint is to
-  pass `--ignore-missing-nodes` (`crates/cli/src/exit_code.rs`). For a file
-  that already has locations on its ways and has lost its untagged nodes, that
-  replaces good locations by (0, 0). The right advice there is to leave out
-  `--resolve-way-locations`. `docs/cli/commands.md` warns of it, the hint does
-  not.
-
-## CMD-153 - export says too little when it fails late or on metadata
-
-Reported by: the implementer of the `geojson` entry points (2026-12-26); read
-from source, not run.
-
-- If the output of `export` is in place but its directory could not be synced
-  (`OutputError::Unsynced`), `run_export` returns before printing the summary,
-  and so without the number of missing locations that the published file holds
-  as (0, 0). With `--resolve-way-locations` this is older; plain `export`
-  printed its summary before publication until `f17442fe`.
-- In `export --metadata`, an error about a user name that cannot be resolved
-  does not name the element, where one about a time does (`write_properties`
-  in `commands/export/properties.rs`).
-
-## CMD-154 - Location lookup on a file with history can give a way the wrong place
-
-Reported by: the implementer of the `geojson` entry points and its spar
-partner (2026-12-26); read from source, not run. An open question.
-
-Neither `locate_and_export_ways` (`export --resolve-way-locations`) nor
-`add_locations_to_ways` matches the versions of a node by time. They fail if two
-versions differ in place after cutting to 7 decimals, and otherwise give a way a
-location that may be from another time or from a deleted version. The export's
-docs say so; those of `add_locations_to_ways` were not seen to. Open: whether
-both should refuse files with history. One answer should cover both.
-
-## CMD-156 - Unverified risks of the export operations
-
-Reported by: the spar partner of the `geojson` entry points (2026-12-26).
-None was run or measured.
-
-- A run on a FIFO whose writer has stalled may not end after a failed write,
-  since a blocked read is not interrupted. The FIFO test covers success only.
-- Memory for one very large way: the cap on a worker's text does not cover the
-  positions, those kept before the first hit of the box, the cache of escaped
-  strings or the PBF form of the way.
-- An `io::Error` from the caller's writer that carries a `pbfhogg::Error` comes
-  back as that error's own kind (the conversion from `io::Error` in
-  `error.rs`), so it can look like a fault of the input. No caller that does
-  this is known.
+A feature is formatted whole before any of it is written. Its tags name strings
+of the block's table, so many keys can share one long value: 100,000 different
+keys with one value of 8 MiB fit an ordinary blob and make a feature of hundreds
+of GB. The cap on a worker's text does not help, since the block then goes to the
+consumer, which formats it without one (`FeatureConsumer::format_and_write` in
+`commands/export/mod.rs`). Only a hand-made file does this. A fix would hand
+the text of the tags on in pieces on that path, once everything that can still
+refuse the feature has been asked.
 
 ## CMD-157 - inspect --show rounds coordinates that every other output cuts
 
@@ -703,7 +659,7 @@ Reported by: the implementer of the count-overflow fix, with its spar partner
 - `apply_changes`, `remove_by_id` and `diff` name neither the file nor the
   place of the blob, where `sort` and `merge` name both. `check --index` finds
   the false claims.
-- `JoinStats::merge` (`commands/way_locations/mod.rs`) adds missing locations
+- `JoinStats::merge` (`commands/altw/join.rs`) adds missing locations
   and blob counts through the same checked additions as claimed counts, and
   would say "indexdata count claims too large" for them. They cannot overflow
   in practice.

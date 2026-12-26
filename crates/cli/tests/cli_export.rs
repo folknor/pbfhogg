@@ -477,16 +477,24 @@ fn metadata_types_and_locations_gate() {
         .arg(raw.as_os_str())
         .arg("--type")
         .arg("way")
-        .assert_refused("input PBF is missing required feature: LocationsOnWays");
+        .assert_refused("input PBF is missing required feature: LocationsOnWays")
+        // Nodes were not asked for, so they are no way out.
+        .assert_stderr_contains(
+            "way geometry needs an input carrying inline way-node coordinates; \
+             if the input is sorted and has indexdata, --type way --resolve-way-locations \
+             with -o looks them up in it",
+        )
+        .assert_stderr_lacks("--type node");
     CliInvoker::new(&invocation_scratch)
         .arg("export")
         .arg(raw.as_os_str())
         .assert_failed()
-        // The library half of the message must stay flag-free; the
-        // `--type node` half is added by the CLI, not by `ErrorKind`.
+        // The library half of the message must stay flag-free; the flags are
+        // added by the CLI, not by `ErrorKind`.
         .assert_stderr_contains(
             "way geometry needs an input carrying inline way-node coordinates; \
-             use --type node to export nodes only",
+             use --type node to export nodes only, or, if the input is sorted and has \
+             indexdata, --type way --resolve-way-locations",
         );
     CliInvoker::new(&invocation_scratch)
         .arg("export")
@@ -667,8 +675,9 @@ fn write_locate_fixture(path: &Path, lat: i32, missing: bool, timestamp: i64) {
     write_block(&mut writer, &mut builder);
 
     if missing {
-        // Missing in both a filtered-out way and a selected way, in a
-        // later blob. Repeating the ID still counts each unresolved position.
+        // Missing in two ways, of which a filter for highways leaves the
+        // first out, in a later blob. Repeating the ID still counts each
+        // unresolved position.
         builder.add_way(13, [("railway", "rail")], &[1, 99, 99], None);
         builder.add_way(14, [("highway", "service")], &[1, 99], None);
         write_block(&mut writer, &mut builder);
@@ -725,7 +734,7 @@ fn resolved_way_export_matches_sparse_altw_then_export() {
 }
 
 #[test]
-fn resolved_way_export_applies_altw_missing_policy_before_export_refusals() {
+fn resolved_way_export_refuses_missing_nodes_like_altw_and_before_its_own_refusals() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     let temp = crate::common::test_scratch();
     let input = temp.path().join("input.pbf");
@@ -751,7 +760,6 @@ fn resolved_way_export_applies_altw_missing_policy_before_export_refusals() {
     let fused = export()
         .args(["--overwrite", "--metadata"])
         .arg(&input)
-        .args(["--", "w/highway"])
         .assert_refused(refusal);
     assert_eq!(std::fs::read(&direct).unwrap(), b"previous output");
     // ALTW additionally offers its external index on this sorted input.
@@ -783,7 +791,7 @@ fn resolved_way_export_applies_altw_missing_policy_before_export_refusals() {
         .arg(&input)
         .args(["--", "w/highway"])
         .assert_success()
-        .assert_stderr_contains("3 missing locations");
+        .assert_stderr_contains("1 missing locations taken as (0, 0)");
     let bytes = std::fs::read(&direct).unwrap();
     assert_eq!(bytes, staged.stdout);
     assert_eq!(
@@ -793,7 +801,7 @@ fn resolved_way_export_applies_altw_missing_policy_before_export_refusals() {
 }
 
 #[test]
-fn resolved_way_export_refuses_invalid_join_coordinates_even_for_unselected_ways() {
+fn resolved_way_export_refuses_a_node_off_the_globe_for_selected_ways_only() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     let temp = crate::common::test_scratch();
     let input = temp.path().join("input.pbf");
@@ -806,13 +814,102 @@ fn resolved_way_export_refuses_invalid_join_coordinates_even_for_unselected_ways
         .arg(&located)
         .arg(&input)
         .assert_refused(refusal);
-    CliInvoker::new(&invocation_scratch)
-        .args(["export", "--type", "way", "--resolve-way-locations", "-o"])
-        .arg(&direct)
-        .arg(&input)
-        .args(["--", "w/railway"])
-        .assert_refused(refusal);
+    let export = |expression| {
+        CliInvoker::new(&invocation_scratch)
+            .args(["export", "--type", "way", "--resolve-way-locations", "-o"])
+            .arg(&direct)
+            .arg(&input)
+            .args(["--", expression])
+    };
+    export("w/highway").assert_refused(refusal);
     assert!(!direct.exists() && !located.exists());
+    export("w/railway").assert_success();
+    assert_eq!(std::fs::read(&direct).unwrap(), b"");
+}
+
+/// A file whose ways have their locations, and that has lost the nodes: to
+/// ignore the missing ones would replace good locations, so that is not the
+/// advice, in the export or in add-locations-to-ways.
+#[test]
+fn missing_nodes_of_located_ways_are_not_advised_away() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let temp = crate::common::test_scratch();
+    let input = temp.path().join("input.pbf");
+    let located = temp.path().join("located.pbf");
+    let out = temp.path().join("out.json");
+    write_locate_fixture(&input, 10, false, 1_700_000_000);
+    let altw = |input: &Path, output: &Path| {
+        CliInvoker::new(&invocation_scratch)
+            .args(["add-locations-to-ways", "-o"])
+            .arg(output)
+            .arg(input)
+    };
+    altw(&input, &located).assert_success();
+    let export = |input: &Path| {
+        CliInvoker::new(&invocation_scratch)
+            .args(["export", "--type", "way", "--resolve-way-locations", "-o"])
+            .arg(&out)
+            .arg(input)
+    };
+    export(&located)
+        .assert_refused("could not be resolved to a node location")
+        .assert_stderr_contains("leave out --resolve-way-locations")
+        .assert_stderr_lacks("pass --ignore-missing-nodes");
+    altw(&located, &temp.path().join("again.pbf"))
+        .assert_refused("could not be resolved to a node location")
+        .assert_stderr_contains("if the ways do have them, as the header says")
+        .assert_stderr_lacks("pass --ignore-missing-nodes");
+
+    // Where the ways have none, it is the way to go on.
+    write_locate_fixture(&input, 10, true, 1_700_000_000);
+    export(&input)
+        .assert_refused("could not be resolved to a node location")
+        .assert_stderr_contains("pass --ignore-missing-nodes")
+        .assert_stderr_lacks("leave out --resolve-way-locations");
+}
+
+/// An export whose directory cannot be synced has its output in place, and says
+/// what is in it before it fails.
+#[cfg(pbfhogg_test_hooks)]
+#[test]
+fn an_unsynced_export_prints_its_summary() {
+    use pbfhogg::test_hooks::PublishFault;
+
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let temp = crate::common::test_scratch();
+    let input = temp.path().join("input.pbf");
+    write_locate_fixture(&input, 10, true, 1_700_000_000);
+    let run = |out: &Path, args: &[&str], fault| {
+        CliInvoker::new(&invocation_scratch)
+            .publish_faults(&[fault])
+            .args(["export", "-o"])
+            .arg(out)
+            .args(args.iter().copied())
+            .arg(&input)
+            .assert_failed()
+    };
+    let nodes = ["--type", "node"];
+    let ways = [
+        "--type",
+        "way",
+        "--resolve-way-locations",
+        "--ignore-missing-nodes",
+    ];
+    for (name, args) in [("nodes", &nodes[..]), ("ways", &ways[..])] {
+        let out = temp.path().join(name);
+        let result = run(&out, args, PublishFault::DirSync);
+        assert!(out.exists());
+        result.assert_stderr_contains("Exported ");
+        if name == "ways" {
+            result.assert_stderr_contains("3 missing locations taken as (0, 0)");
+        }
+
+        // Without an output there is nothing to sum up.
+        let out = temp.path().join(format!("{name}-none"));
+        let result = run(&out, args, PublishFault::BeforeInstall);
+        assert!(!out.exists());
+        result.assert_stderr_lacks("Exported ");
+    }
 }
 
 #[test]

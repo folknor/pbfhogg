@@ -402,12 +402,7 @@ pub(crate) use read::{file_reader, frame};
     feature = "geojson"
 ))]
 pub use tag_expr::TagExpression;
-#[cfg(any(
-    feature = "changes",
-    feature = "subset",
-    feature = "transform",
-    feature = "geojson"
-))]
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 pub(crate) use write::file_writer;
 pub use write::{OutputBackend, block_builder, compression::Compression, writer};
 

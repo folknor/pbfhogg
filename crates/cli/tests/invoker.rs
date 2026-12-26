@@ -809,6 +809,16 @@ impl CliOutput {
         self
     }
 
+    /// Assert stderr does not contain the given substring.
+    pub fn assert_stderr_lacks(&self, needle: &str) -> &Self {
+        let haystack = self.stderr_str();
+        assert!(
+            !haystack.contains(needle),
+            "stderr contained {needle:?}; stderr was:\n{haystack}",
+        );
+        self
+    }
+
     /// Assert stdout contains the given substring.
     pub fn assert_stdout_contains(&self, needle: &str) -> &Self {
         let haystack = self.stdout_str();

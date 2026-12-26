@@ -152,7 +152,7 @@ pub(crate) const DUP_STRING_TABLE: &str =
 /// rule [`take_message`] applies to `Info` and `DenseInfo`. Shared by every
 /// walk that selects a block's table: the decoder ([`scan_block_fields`]),
 /// the indexdata scanner (`blob_meta::scan`), both add-locations-to-ways way
-/// reframers (`commands/way_locations/reframe.rs`) and renumber's wire splice, so all
+/// reframers (`commands/altw/reframe.rs`) and renumber's wire splice, so all
 /// of them treat repeated occurrences alike (the rewriters additionally
 /// require the field to be present; the decoder reads an absent table as
 /// empty).
@@ -778,7 +778,7 @@ pub(crate) struct WireWay<'a> {
 impl<'a> WireWay<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self> {
         let mut cursor = Cursor::new(data);
-        let mut id: i64 = 0;
+        let mut id: Option<i64> = None;
         let mut keys_data: &[u8] = &[];
         let mut vals_data: &[u8] = &[];
         let mut refs_data: &[u8] = &[];
@@ -789,7 +789,7 @@ impl<'a> WireWay<'a> {
 
         while let Some((field, wire_type)) = cursor.read_tag()? {
             match (field, wire_type) {
-                (1, WIRE_VARINT) => id = cursor.read_varint_i64()?,
+                (1, WIRE_VARINT) => id = Some(cursor.read_varint_i64()?),
                 (2, WIRE_LEN | WIRE_VARINT) => {
                     take_packed(&mut cursor, wire_type, &mut keys_data, DUP_WAY_KEYS)?;
                 }
@@ -812,7 +812,8 @@ impl<'a> WireWay<'a> {
         }
 
         Ok(Self {
-            id,
+            // A required field. Read as 0, it would be some other way's.
+            id: id.ok_or_else(|| new_wire_error("Way.id is missing"))?,
             keys_data,
             vals_data,
             refs_data,
@@ -1201,9 +1202,9 @@ mod tests {
         for (value, refusal) in cases {
             for field in [2_u8, 3] {
                 for packed in [false, true] {
-                    // One Way carrying `value` in `field` and 0 in the other
-                    // of keys/vals, so the two arrays stay parallel.
-                    let mut message = Vec::new();
+                    // One Way, ID 1, carrying `value` in `field` and 0 in the
+                    // other of keys/vals, so the two arrays stay parallel.
+                    let mut message = vec![0x08, 0x01];
                     for f in [2_u8, 3] {
                         let bytes: &[u8] = if f == field { value } else { &[0] };
                         message.push((f << 3) | if packed { 2 } else { 0 });
@@ -1590,7 +1591,7 @@ mod tests {
             let node = WireNode::parse(&bytes).unwrap();
             assert_eq!(node.info_data, Some(info.as_slice()));
         }
-        let lone_empty = [tag(4, WIRE_LEN), 0x00];
+        let lone_empty = [tag(1, WIRE_VARINT), 0x01, tag(4, WIRE_LEN), 0x00];
         assert_eq!(
             WireWay::parse(&lone_empty).unwrap().info_data,
             Some(&[][..])

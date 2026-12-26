@@ -1857,11 +1857,11 @@ enum Command {
         /// Include OSM metadata properties.
         #[arg(long = "metadata")]
         metadata: bool,
-        /// Resolve locations with sparse add-locations-to-ways on sorted indexed input.
+        /// Look the locations of the ways up in the input, which must be sorted and indexed.
         /// Requires --type way and an output file.
         #[arg(long, requires_all = ["type_filter", "output"])]
         resolve_way_locations: bool,
-        /// Allow missing way-node references, filling their coordinates with (0, 0).
+        /// Accept ways with nodes that the input does not have, and take these to be at (0, 0).
         #[arg(long, requires = "resolve_way_locations")]
         ignore_missing_nodes: bool,
         /// Scratch directory for the sparse node index. Defaults to the output's directory.
@@ -2784,6 +2784,17 @@ fn advice(command: &Command, matches: &clap::ArgMatches) -> exit_code::Advice {
         element_cap,
         allow_version_regression: switch_on_offer(leaf, "allow_version_regression"),
         ignore_missing_nodes: switch_on_offer(leaf, "ignore_missing_nodes"),
+        ways_located: match command {
+            Command::Export { .. } => Some(
+                "; leave out --resolve-way-locations to export the ways with the \
+                     locations they have, and without those that have none",
+            ),
+            Command::AddLocationsToWays { .. } => Some(
+                "; if the ways do have them, as the header says, this input needs no \
+                 add-locations-to-ways",
+            ),
+            _ => None,
+        },
         merge_locations: leaf
             .try_get_one::<bool>("locations_on_ways")
             .ok()
@@ -4412,14 +4423,25 @@ fn run_tags_filter_osc(
 
 /// The library reports a missing header feature without naming any CLI
 /// flag - a `Display` impl in a library has no idea which front end is
-/// reading it. Naming `--type node` is this binary's job, so the advice
-/// is attached here, where the flag actually exists.
-fn export_error(err: pbfhogg::Error) -> Box<dyn std::error::Error> {
+/// reading it. Naming flags is this binary's job, so the advice
+/// is attached here, where they actually exist: `--type node` only to a run
+/// that asked for nodes.
+fn export_error(err: pbfhogg::Error, kinds: ExportKinds) -> Box<dyn std::error::Error> {
     if matches!(
         err.kind(),
         pbfhogg::ErrorKind::MissingFeature(f) if *f == pbfhogg::HeaderBlock::LOCATIONS_ON_WAYS
     ) {
-        return Box::new(Hinted::new(err, "; use --type node to export nodes only"));
+        let hint = match kinds {
+            ExportKinds::Ways => {
+                "; if the input is sorted and has indexdata, --type way \
+                 --resolve-way-locations with -o looks them up in it"
+            }
+            ExportKinds::NodesAndWays | ExportKinds::Nodes => {
+                "; use --type node to export nodes only, or, if the input is sorted and has \
+                 indexdata, --type way --resolve-way-locations with -o to look them up in it"
+            }
+        };
+        return Box::new(Hinted::new(err, hint));
     }
     Box::new(err)
 }
@@ -4460,18 +4482,23 @@ fn run_export(
     options: &ExportOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = if let Some(output) = output {
-        export_to_file(output, host, |out| {
-            pbfhogg::geojson::export(file, out, options, host)
-        })
+    let summary = |stats: &pbfhogg::geojson::ExportStats| {
+        stats.write_summary(&mut host.diagnostics.summary_writer("export_to.summary"))
+    };
+    if let Some(output) = output {
+        export_to_file(
+            output,
+            host,
+            |out| pbfhogg::geojson::export(file, out, options, host),
+            summary,
+        )
     } else {
         // `export` flushes its writer when it finishes, so a failed final
         // flush surfaces as an error rather than vanishing in a drop.
         pbfhogg::geojson::export(file, &mut output::buffered(), options, host)
+            .and_then(|stats| Ok(summary(&stats)?))
     }
-    .map_err(export_error)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("export_to.summary"))?;
-    Ok(())
+    .map_err(|err| export_error(err, options.kinds))
 }
 
 fn run_locate_and_export_ways(
@@ -4481,28 +4508,46 @@ fn run_locate_and_export_ways(
     options: &LocateAndExportWaysOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = export_to_file(output, host, |out| {
-        pbfhogg::geojson::locate_and_export_ways(file, out, scratch, options, host)
-    })?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("export_to.summary"))?;
+    export_to_file(
+        output,
+        host,
+        |out| pbfhogg::geojson::locate_and_export_ways(file, out, scratch, options, host),
+        |stats| stats.write_summary(&mut host.diagnostics.summary_writer("export_to.summary")),
+    )?;
     Ok(())
 }
 
-/// Run an export into a staged file and publish it. The input/output alias
-/// refusal already ran in `validate_input_output_aliases`, against the
-/// destination.
+/// Run an export into a staged file, publish it, and print what is in it once
+/// it is in place, also where the publication then failed to sync the directory:
+/// how many locations were made up is said nowhere else. The input/output alias
+/// refusal already ran, against the destination, when the command's paths were
+/// checked.
 fn export_to_file<T>(
     output: pbfhogg::Output,
     host: &pbfhogg::host::Host,
     export: impl FnOnce(&mut pbfhogg::output::OutputWriter) -> pbfhogg::Result<T>,
-) -> pbfhogg::Result<T> {
+    summary: impl FnOnce(&T) -> std::io::Result<()>,
+) -> pbfhogg::Result<()> {
     let output = output.bind(&host.invocation)?;
     let mut writer = output.writer()?;
     let stats = export(&mut writer)?;
     // The checked flush that lets the output be published.
     writer.finish()?;
-    output.publish()?;
-    Ok(stats)
+    let published = output.publish();
+    match &published {
+        Ok(()) => summary(&stats)?,
+        Err(err)
+            if matches!(
+                err.kind(),
+                pbfhogg::ErrorKind::Output(pbfhogg::OutputError::Unsynced { .. })
+            ) =>
+        {
+            // The publication's failure is the one to report.
+            drop(summary(&stats));
+        }
+        Err(_) => {}
+    }
+    published
 }
 
 /// getid's and getparents' IDs: the positional ones already parsed (they
@@ -5024,7 +5069,18 @@ fn run_add_locations_to_ways(
     options: &AddLocationsToWaysOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::transform::add_locations_to_ways(file, output, scratch, options, host)?;
+    let stats = pbfhogg::transform::add_locations_to_ways(file, output, scratch, options, host)
+        .map_err(|err| -> Box<dyn std::error::Error> {
+            let history = matches!(
+                err.kind(),
+                pbfhogg::ErrorKind::InvalidArgument { msg, .. }
+                    if msg.contains(pbfhogg::HeaderBlock::HISTORICAL_INFORMATION)
+            );
+            if history {
+                return Box::new(Hinted::new(err, "; pass --keep-untagged-nodes"));
+            }
+            Box::new(err)
+        })?;
     stats.write_summary(&mut host.diagnostics.summary_writer("altw.summary"))?;
     // Any of them: three claims need not have a sum.
     host::note_unverified_claims(

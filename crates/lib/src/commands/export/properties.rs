@@ -211,7 +211,11 @@ where
         }
         if let Some(user) = &meta.user {
             push_name(buf, &mut first, "@user", cap)?;
-            escaped.push(buf, user.as_ref().map_err(crate::Error::clone)?, cap)?;
+            let user = user.as_ref().map_err(|err| {
+                err.clone()
+                    .context(format!("{object_type} {id}: user name"))
+            })?;
+            escaped.push(buf, user, cap)?;
         }
         if let Some(value) = meta.visible {
             push_name(buf, &mut first, "@visible", cap)?;

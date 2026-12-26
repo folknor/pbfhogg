@@ -34,6 +34,10 @@ Geocode indexes built with 0.7 can still be read.
   misspelled key, or an `output_header` from a config for osmium, gave outputs other
   than asked for without a word. A `description` is accepted, and so is an
   `output_format` of `pbf` or `osm.pbf`.
+- `add-locations-to-ways` refuses a file with history unless `--keep-untagged-nodes`
+  is given, and so does `transform::add_locations_to_ways`. It dropped the versions of
+  a node that have no tags, so that a deleted node could be back in a snapshot
+  of the output.
 
 **Library: features**
 
@@ -101,6 +105,8 @@ Geocode indexes built with 0.7 can still be read.
 - `write::WriteOptions` and the module `write::options` are gone. `backend` is now an
   `Option<OutputBackend>`, and `OutputBackend` has no default, `from_flags` or
   `parallel_by_default` any more.
+- `Unresolved::WayNodeReferences` has a field, which says whether the input declares
+  locations on its ways. A `match` needs `{ .. }` there.
 - Most result structs are `#[non_exhaustive]`, so that fields can be added without
   notice. Outside pbfhogg a struct literal cannot make one, and a pattern that takes
   one apart needs `..`. So are `StopReason` and the enums of violations: a `match` on
@@ -288,7 +294,8 @@ In `geojson`:
   writer, where it took an `Output` or `BoundOutput` and published it: a call that
   fails can have written part of the ways. To get a file that appears only if the run
   succeeds, write to an `Output` as the example does. Unless missing nodes are
-  ignored, no feature with one is written before the call fails. Its result has no
+  ignored, no feature with one is written before the call fails. What it does not
+  export no longer counts: see Fixed. Its result has no
   numbers of nodes, and has the number of missing locations, which was only in the
   diagnostics.
 
@@ -347,6 +354,21 @@ In `geojson`:
   not notice. It now goes by the file that was pinned, and looks again right before
   it puts the output in place. An output that only has the old name of the base is no
   longer refused, and the check no longer looks at what that name leads to.
+- `export --resolve-way-locations` no longer fails over most of what it does not
+  export: a way that the expressions or properties leave out and that misses a node
+  or has one in two places or off the globe, a tagged node whose time cannot be
+  written to a PBF, a wrong count in the indexdata of ways or relations, or a way
+  too large for a PBF with locations. Missing nodes are counted for the chosen
+  ways alone, those outside the box included. A run is refused for its memory
+  only by the number of nodes that the chosen ways have, not by that of all nodes
+  in the file.
+- `export` names all the ways to go on when a file has no locations on its ways,
+  and does not send somebody who asked for ways to an export of nodes. If nodes are
+  missing in a file whose ways have locations already, `export` and
+  `add-locations-to-ways` no longer advise to put (0, 0) in the place of these.
+- `export` prints its summary, with the number of missing locations, also if the
+  directory of its output cannot be synced once the file is in place.
+- An error of `export --metadata` about a user name names the element.
 - `tags-filter` on a change file keeps every create and modify with
   `visible="false"`, as it keeps every delete, and so does `changes::filter_changes`.
   `apply-changes` takes such a change for a deletion. Without it the filtered changes
@@ -370,6 +392,9 @@ In `geojson`:
   that the numbers it reports do not fit in 64 bits. `apply-changes` and `diff -c`
   could report a wrong number, and `sort`, `cat --dedupe` and `getid --invert`
   reported the largest one. `diff -q` reports none, and refuses the file too.
+- A way without an ID is refused wherever ways are decoded. It was read as way 0.
+- `export --resolve-way-locations` is faster if it exports only some of the ways, and
+  refuses a way that carries some locations but not one for each of its nodes.
 - `cat --type node,way,relation` now writes what `cat` without `--type` writes.
   It no longer refuses input without indexdata, and copies the data of such
   blobs where it can instead of encoding all of them anew, so that way

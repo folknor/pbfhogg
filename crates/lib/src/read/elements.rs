@@ -572,6 +572,20 @@ pub struct WayNodeLocation {
 }
 
 impl WayNodeLocation {
+    /// The location of these decimicrodegrees, as a block of default framing
+    /// would hold it.
+    #[cfg(feature = "geojson")]
+    #[inline]
+    pub(crate) fn from_decimicro((lat, lon): (i32, i32)) -> Self {
+        Self {
+            lat: i64::from(lat),
+            lon: i64::from(lon),
+            granularity: 100,
+            lat_offset: 0,
+            lon_offset: 0,
+        }
+    }
+
     #[inline]
     fn lat_parts(&self) -> (i64, i64, i64) {
         (self.lat_offset, self.granularity, self.lat)

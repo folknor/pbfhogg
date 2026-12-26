@@ -21,8 +21,8 @@
 //! `reference/performance/add-locations-to-ways.md` for measurements.
 
 use super::AddLocationsToWaysOptions;
+use crate::commands::altw::join::{JoinStats, scans_relations};
 use crate::commands::input_front::InputFront;
-use crate::commands::way_locations::{JoinStats, scans_relations};
 use crate::error::Result;
 use crate::read::input::PinnedInput;
 
@@ -1348,6 +1348,7 @@ pub(super) fn external_join_in(
     crate::commands::way_locations::enforce_missing_locations_policy(
         missing_locations,
         options.ignore_missing_nodes,
+        header.has_locations_on_ways(),
     )?;
 
     // Free the per-blob mapping - it was a stage 2 input only.
@@ -1448,7 +1449,7 @@ pub(super) fn external_join_in(
         .as_ref()
         .and_then(|scan| scan.member_way_ids.as_ref());
     let slot_bucket_ref_ref = &slot_bucket_manifest;
-    let inject_metrics = crate::commands::way_locations::inject_metrics::InjectMetrics::default();
+    let inject_metrics = crate::commands::altw::join::inject_metrics::InjectMetrics::default();
     let inject_metrics_ref = &inject_metrics;
 
     // Both stage threads return the typed crate::Error unchanged, so a

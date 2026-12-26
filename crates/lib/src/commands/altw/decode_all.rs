@@ -4,108 +4,45 @@
 use crate::ElementReader;
 use crate::block_builder::BlockBuilder;
 use crate::commands::pbf_output::{flush_local, writer_from_header};
-use crate::commands::way_locations::sparse::{Pass1Counters, SparseArrayIndex, StoreBuild};
-use crate::commands::way_locations::{
-    JoinStats, NodeIndex, altw_output_facts, fit_output, process_block,
-};
+use crate::commands::way_locations::SparseNodes;
+use crate::commands::way_locations::store::{NodeStore, read_node_store};
 use crate::error::Result;
 use crate::idset::IdSet;
 use crate::read::input::PinnedInput;
 use crate::write::OutputBackend;
 
 use super::AddLocationsToWaysOptions;
+use super::join::{JoinStats, NodeIndex, altw_output_facts, fit_output, process_block};
 
-/// Build the rank-indexed flat sparse array index from node blobs, as a pass
-/// of its own. Only the decode-all fallback (unindexed input under `--force`)
-/// runs it: the indexed path fills the same store inside its node output pass
+/// Read the locations of the referenced nodes in a pass of its own. Only this
+/// fallback (unindexed input under `--force`) does so for a PBF: the indexed
+/// path fills the same store inside its node output pass
 /// (`passthrough::write_output_passthrough`), so each node blob is
 /// decompressed once for both.
-///
-/// Steps:
-///   1. `referenced.into_ranked()` builds the rank index (~100 MB at
-///      planet) and freezes the set.
-///   2. Pre-allocate a `total * 8`-byte temp file via `set_len`,
-///      mmap it `MmapMut`.
-///   3. `parallel_scan_blobs_raw` over node blobs: workers extract
-///      `(id, lat, lon)` tuples via `scan::node::extract_node_tuples`
-///      (wire-only, no `PrimitiveBlock`). Each worker stores 8 bytes
-///      into the mmap at `referenced.numeric_rank_if_set(id) << 3` for every
-///      referenced id, via `AtomicU64::swap(Relaxed)`. Workers do
-///      not coordinate beyond the shared `&RankedIdSet` and
-///      `SharedSparseWriter`.
-///      Duplicate node IDs can touch the same rank more than once; the
-///      swap keeps those writes race-free and refuses a pair that
-///      disagrees, so no coordinate is picked by worker timing.
-///   4. Wrap the mmap into `SparseArrayIndex`, return.
-///
-/// This scan uses the buffered handle opened by the schedule's
-/// `HeaderWalker::open`, regardless of the direct-read option. The worker pool reads
-/// through `ReadBuf`, which handles alignment for direct inputs.
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::too_many_lines
-)]
 fn build_node_index(
     input: &PinnedInput,
     scratch: &crate::scratch::RunScratch,
     referenced: IdSet,
     host: &crate::host::Entered<'_>,
-) -> Result<SparseArrayIndex> {
-    let mut store = StoreBuild::create(scratch, referenced, host)?;
-    let counters = Pass1Counters::new();
-    let sink = store.sink(&counters);
-
-    // Every node blob is decoded here, so each one's claim is held to what
-    // it holds: no foreign kind (the scanner reads only nodes, so a way or
-    // relation under a node claim is one no pass would see), and the exact
-    // range and count (a passed-through node blob's count is the run's
-    // statistics, and its header is copied into the output). Order is not
-    // checked: the rank-indexed store takes nodes in any order, and the
-    // output carries the input's sorted claim unchecked by decision (see
-    // `altw_output_facts`), so no order verdict is wanted here either.
+) -> Result<NodeStore> {
     let (schedule, claims, shared_input) =
         crate::scan::classify::build_classify_schedule_with_claims(
             input,
             Some(crate::ElementKind::Node),
             host,
         )?;
-    let claims_ref = &claims;
-    let sink = &sink;
-    type Scratch = (Vec<crate::scan::node::NodeTuple>, Vec<(usize, usize)>);
-    crate::scan::classify::parallel_scan_blobs_raw(
+    read_node_store(
         &shared_input,
         &schedule,
-        None,
-        || -> Scratch { (Vec::new(), Vec::new()) },
-        |position, decompressed, (tuples, group_starts), gate| {
-            // The blob is decoded into tuples first and the store written
-            // after, not fed from the scanner's callback: a shared slot
-            // write must wait for `gate.admit`, which needs the whole blob's
-            // kinds, so the tuple buffer is what keeps admission ahead of
-            // every shared write. Each node is ranked from scratch with
-            // `numeric_rank_if_set`; a per-blob merge cursor over
-            // `iter_numeric_from` seeded with `numeric_rank` was measured
-            // neutral (japan, pass 1 597 and 592 ms against 608 and 597 ms
-            // at 406d8e1f, bygg; see the add-locations-to-ways performance
-            // record): pass 1 is decode-bound and rank arithmetic is not
-            // what it waits on.
-            tuples.clear();
-            let kinds = crate::scan::node::extract_node_tuples(decompressed, tuples, group_starts)?;
-            let admitted = gate.admit(kinds)?;
-            sink.store_blob(tuples, claims_ref[position].as_ref())?;
-            Ok((admitted, ()))
-        },
-        |_seq, ()| {},
+        |position| claims[position].as_ref(),
+        SparseNodes::Referenced(referenced),
+        scratch,
         host,
-    )?;
-
-    Ok(store.finish(&counters, host))
+    )
 }
 
 /// Fill the store from `referenced`, then rewrite the whole input with it
-/// (`way_locations::run_join`'s `write`).
+/// (`run_join`'s `write`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_output(
     input: &PinnedInput,
@@ -137,7 +74,7 @@ pub(super) fn write_output(
 fn write_output_decode_all(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
-    index: &SparseArrayIndex,
+    index: &NodeStore,
     relation_member_node_ids: Option<&IdSet>,
     options: &AddLocationsToWaysOptions,
     host: &crate::host::Entered<'_>,
@@ -157,6 +94,7 @@ fn write_output_decode_all(
 
     let mut decoded_blocks = 0_u64;
     let limits = &crate::commands::split::Limits::new(writer.compression());
+    let source = &std::sync::Arc::from(input.path());
     // Blocks cross to the writer's framing jobs. Framing them inside the
     // transform instead, on the decode pool, measured on bygg Germany at
     // 5d4e90ef: identical bytes, pass 2 median about 1% slower (noise)
@@ -175,7 +113,7 @@ fn write_output_decode_all(
                 &block,
                 &mut bb,
                 &mut output,
-                &NodeIndex::Sparse(index),
+                &NodeIndex::of(index, source),
                 options.keep_untagged_nodes,
                 relation_member_node_ids,
                 &mut refs_buf,

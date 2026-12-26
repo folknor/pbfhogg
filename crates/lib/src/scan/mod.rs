@@ -8,6 +8,8 @@
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod classify;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
+pub(crate) mod kinds;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod node;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod way;

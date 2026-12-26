@@ -2,7 +2,8 @@
 -- route runs ALTW and export as two children. The direct route resolves way
 -- locations inside export with one child. Files and join scratch belong to
 -- the iteration. The result is the whole block wall.
--- Filters and properties apply to export; both routes join all way refs.
+-- Filters and properties apply to export. The staged route joins all way
+-- refs, the direct one those of the ways that filters and properties choose.
 -- No cache preparation. A failed child stops the iteration.
 --
 --   brokkr bench --dry-run locate-export --dataset denmark

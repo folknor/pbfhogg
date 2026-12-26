@@ -61,51 +61,12 @@ pub(crate) fn scan_way_refs(
                 let way_data = gcursor.read_len_delimited()?;
                 parse_way_refs(way_data, refs_buf, &mut callback)?;
             } else {
-                skip_recording_kind(&mut gcursor, field, wire_type, &mut kinds)?;
+                super::kinds::skip_recording_kind(&mut gcursor, field, wire_type, &mut kinds)?;
             }
         }
     }
 
     Ok(kinds)
-}
-
-/// Skip one non-way group field, recording the kind it holds under the
-/// crate's `ElementKindSet` rule: a plain node, a dense message with at least one
-/// ID, a relation. Anything else (changeset groups, unknown fields, a
-/// mistyped tag) adds nothing. Reads the dense message only to see whether
-/// it carries an ID, which only a foreign-kind blob reaches.
-pub(crate) fn skip_recording_kind(
-    gcursor: &mut crate::read::wire::Cursor<'_>,
-    field: u32,
-    wire_type: u32,
-    kinds: &mut ElementKindSet,
-) -> Result<()> {
-    use crate::read::wire::{WIRE_LEN, WireDenseNodes};
-
-    if wire_type != WIRE_LEN {
-        gcursor.skip_field(wire_type)?;
-        return Ok(());
-    }
-    match field {
-        1 => {
-            kinds.add(ElementKind::Node);
-            gcursor.skip_field(wire_type)?;
-        }
-        2 => {
-            if !WireDenseNodes::parse(gcursor.read_len_delimited()?)?
-                .id_data
-                .is_empty()
-            {
-                kinds.add(ElementKind::Node);
-            }
-        }
-        4 => {
-            kinds.add(ElementKind::Relation);
-            gcursor.skip_field(wire_type)?;
-        }
-        _ => gcursor.skip_field(wire_type)?,
-    }
-    Ok(())
 }
 
 /// Delta-decode a packed `Way.refs` payload into `refs_buf`.
@@ -372,6 +333,9 @@ mod tests {
             let got = scan_way_refs(&block, &mut Vec::new(), &mut Vec::new(), |_, _| {})
                 .unwrap_or_else(|err| panic!("{what}: scan_way_refs: {err}"));
             assert_eq!(got, want, "{what}: scan_way_refs");
+            let got = crate::scan::kinds::scan_kinds(&block)
+                .unwrap_or_else(|err| panic!("{what}: scan_kinds: {err}"));
+            assert_eq!(got, want, "{what}: scan_kinds");
         }
 
         let foreign = block_of(&[group_of(&[(3, &way), (4, &relation)])]);
@@ -380,6 +344,18 @@ mod tests {
             kinds.foreign_to(ElementKind::Way),
             Some(ElementKind::Relation)
         );
+    }
+
+    /// Every reader takes the ID of a way as given, so a way without one is
+    /// refused, not read as way 0.
+    #[test]
+    fn a_way_without_an_id_is_refused() {
+        let block = block_of(&[group_of(&[(3, &[0x42, 0x01, 0x02])])]);
+        let err = scan_way_refs(&block, &mut Vec::new(), &mut Vec::new(), |_, _| {})
+            .expect_err("the scanner refuses it");
+        assert!(err.to_string().contains("Way.id"), "{err}");
+        let err = crate::PrimitiveBlock::from_vec(block).expect_err("the decoder refuses it");
+        assert!(err.to_string().contains("Way.id"), "{err}");
     }
 
     #[test]

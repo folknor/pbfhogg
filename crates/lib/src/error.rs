@@ -843,12 +843,10 @@ pub enum ErrorKind {
     /// `pbfhogg::transform::add_locations_to_ways` has a way to do it without
     /// such a table.
     SparseExportOverBudget {
-        /// The size of the table. If the run was refused before the nodes that ways
-        /// refer to had been counted, this is an estimate that counts every node in
-        /// the indexdata instead, and can be far too high.
+        /// The size of the table: 8 bytes for each different node of the ways to
+        /// export.
         store_bytes: u128,
-        /// What negative node IDs need beside the table. 0 if `store_bytes` is an
-        /// estimate, whether the input has any or not.
+        /// What negative node IDs need beside the table.
         extra_anon_bytes: u128,
         /// The memory that was reckoned to be left for the file cache. The table may
         /// take only a part of it.
@@ -952,8 +950,15 @@ pub struct KindContradiction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unresolved {
     /// Way node references, each use of a node in each way counted once
-    /// (add-locations-to-ways): the vertices that would be `(0, 0)`.
-    WayNodeReferences,
+    /// (add-locations-to-ways, and the export that looks locations up): the
+    /// vertices that would be `(0, 0)`.
+    WayNodeReferences {
+        /// Whether the header of the input declares that its ways carry
+        /// locations (`LocationsOnWays`), which the operation does not use. The
+        /// nodes were then most likely dropped once the ways had them, and a
+        /// placeholder would take the place of a location that is there.
+        locations_on_ways: bool,
+    },
     /// Distinct node IDs referenced by the ways a change creates or
     /// modifies (apply-changes with locations on ways), a node the change
     /// deletes included. Surviving base ways are not resolved, so their
@@ -965,15 +970,25 @@ impl Unresolved {
     /// The [`ErrorKind::MissingNodeLocations`] message for this unit.
     fn describe(self, f: &mut fmt::Formatter, count: u64) -> fmt::Result {
         match self {
-            Unresolved::WayNodeReferences => write!(
-                f,
-                "{count} way node references (each use of a node in each way counted) \
-                 could not be resolved to a node location. Those vertices can only be \
-                 written as (0, 0), which is a real coordinate off the coast of Ghana and \
-                 cannot be told apart from genuine data by any reader, so no output was \
-                 published. Supply an input that holds those nodes, or allow the \
-                 placeholder coordinates"
-            ),
+            Unresolved::WayNodeReferences { locations_on_ways } => {
+                write!(
+                    f,
+                    "{count} way node references (each use of a node in each way counted) \
+                     could not be resolved to a node location. "
+                )?;
+                f.write_str(if locations_on_ways {
+                    "The input declares that its ways carry locations, which are not used \
+                     here: they would be replaced by (0, 0) where the node is missing, so no \
+                     output was published. Use the locations that are there, or supply an \
+                     input that holds those nodes"
+                } else {
+                    "Those vertices can only be \
+                     written as (0, 0), which is a real coordinate off the coast of Ghana and \
+                     cannot be told apart from genuine data by any reader, so no output was \
+                     published. Supply an input that holds those nodes, or allow the \
+                     placeholder coordinates"
+                })
+            }
             Unresolved::ChangedWayNodes => write!(
                 f,
                 "locations could not be resolved for {count} distinct nodes referenced by \

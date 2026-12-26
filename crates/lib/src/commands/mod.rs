@@ -72,38 +72,18 @@ pub(crate) mod descriptors;
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod framed_blocks;
-#[cfg(any(
-    feature = "changes",
-    feature = "subset",
-    feature = "transform",
-    feature = "geojson"
-))]
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod header_overrides;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod input_front;
-#[cfg(any(
-    feature = "changes",
-    feature = "subset",
-    feature = "transform",
-    feature = "geojson"
-))]
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod output_header;
-#[cfg(any(
-    feature = "changes",
-    feature = "subset",
-    feature = "transform",
-    feature = "geojson"
-))]
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod pbf_output;
-#[cfg(any(
-    feature = "changes",
-    feature = "subset",
-    feature = "transform",
-    feature = "geojson"
-))]
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 pub(crate) mod split;
 #[cfg(any(feature = "subset", feature = "inspect"))]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
@@ -113,4 +93,10 @@ pub(crate) mod way_locations;
 
 // Alias for crate::Result kept for short `super::Result` imports inside command
 // implementations.
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect"
+))]
 pub(crate) type Result<T> = crate::Result<T>;

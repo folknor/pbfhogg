@@ -3,8 +3,8 @@
 //! The decode workers format each data block's features into a chunk of
 //! complete feature bodies; the ordered consumer on the calling thread
 //! writes them in file order. A failed write stops the read, and so does a
-//! refused element in [`export`]. `locate_and_export_ways` runs its join to the
-//! end before it reports one.
+//! refused element in [`export`]. `locate_and_export_ways` looks up the nodes
+//! of every way it chooses before it reports one.
 
 mod geometry;
 pub(crate) mod located;
@@ -259,9 +259,81 @@ impl Chunk {
 enum Formatted {
     Chunk(Chunk),
     /// Its text would pass [`EXPORT_WORKER_CHUNK_CAP`]: the consumer formats
-    /// it again and writes it a batch at a time, reusing escaped strings.
-    /// The worker's feature bytes and counts are discarded.
-    Oversize(PrimitiveBlock, EscapedStrings),
+    /// it again and writes it a batch at a time, reusing escaped strings and
+    /// the locations that were looked up. The worker's feature bytes and
+    /// counts are discarded.
+    Oversize(PrimitiveBlock, EscapedStrings, Option<Resolved>),
+}
+
+/// The locations looked up for the ways of one block that [`choose_way`]
+/// chooses, in their order.
+#[derive(Default)]
+struct Resolved {
+    /// Latitude and longitude of every reference, way after way.
+    nodes: Vec<(i32, i32)>,
+    /// Where each way's locations end in `nodes`.
+    ends: Vec<usize>,
+}
+
+/// Hands each chosen way of a block its own part of a [`Resolved`], whatever
+/// becomes of the way: one that the box leaves out, or whose geometry ends
+/// early, takes no more and no less.
+struct ResolvedWays<'r> {
+    nodes: &'r [(i32, i32)],
+    ends: std::slice::Iter<'r, usize>,
+    /// Where the next way's locations start.
+    start: usize,
+}
+
+impl<'r> ResolvedWays<'r> {
+    fn new(resolved: &'r Resolved) -> Self {
+        Self {
+            nodes: &resolved.nodes,
+            ends: resolved.ends.iter(),
+            start: 0,
+        }
+    }
+
+    fn next_way(&mut self) -> crate::Result<&'r [(i32, i32)]> {
+        self.ends
+            .next()
+            .and_then(|&end| self.nodes.get(std::mem::replace(&mut self.start, end)..end))
+            .ok_or_else(|| crate::Error::internal("export formats a way it did not locate"))
+    }
+
+    /// Every way was formatted.
+    fn finish(&self) -> crate::Result<()> {
+        if self.ends.len() == 0 {
+            return Ok(());
+        }
+        Err(crate::Error::internal(
+            "export located a way it does not format",
+        ))
+    }
+}
+
+/// What the tags of a way decide about it. The box and the geometry, which
+/// need its locations, come after.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WayChoice {
+    /// No tag to write.
+    NoProperty,
+    /// No tag that the expressions match.
+    Unmatched,
+    Chosen,
+}
+
+/// The one judgement of a way by its tags: `locate_and_export_ways` asks for
+/// the nodes of the ways it chooses and no others.
+fn choose_way(way: &crate::Way<'_>, opts: &Request<'_>) -> WayChoice {
+    let tags = way.tags();
+    if !tags.clone().any(|(key, _)| emits_tag(key, opts)) {
+        WayChoice::NoProperty
+    } else if matches_expressions(opts.expressions, &tags, &way_kind()) {
+        WayChoice::Chosen
+    } else {
+        WayChoice::Unmatched
+    }
 }
 
 /// The decode-worker side of export: passes over a data blob whose
@@ -305,18 +377,26 @@ impl DecodeTransform for ExportBlocks<'_> {
         Some(
             decode
                 .block()
-                .map(|block| format_for_worker(block, &self.request, self.cap)),
+                .map(|block| format_for_worker(block, &self.request, None, self.cap)),
         )
     }
 }
 
-fn format_for_worker(block: PrimitiveBlock, opts: &Request<'_>, cap: usize) -> Formatted {
+/// `resolved` holds the locations looked up for the ways of `block`, or
+/// `None` where the ways carry their own.
+fn format_for_worker(
+    block: PrimitiveBlock,
+    opts: &Request<'_>,
+    resolved: Option<Resolved>,
+    cap: usize,
+) -> Formatted {
     let mut chunk = Chunk::default();
     let mut positions = Positions::default();
     let mut escaped = EscapedStrings::default();
     match format_block(
         &block,
         opts,
+        resolved.as_ref(),
         &mut positions,
         &mut escaped,
         &mut chunk,
@@ -324,7 +404,7 @@ fn format_for_worker(block: PrimitiveBlock, opts: &Request<'_>, cap: usize) -> F
         &mut |_| true,
     ) {
         Ok(()) => Formatted::Chunk(chunk),
-        Err(Overflow) => Formatted::Oversize(block, escaped),
+        Err(Overflow) => Formatted::Oversize(block, escaped, resolved),
     }
 }
 
@@ -336,9 +416,11 @@ struct Overflow;
 /// write the chunk's complete features and clear it; it returns `false` to
 /// stop the block. A refusal truncates the chunk to its complete features
 /// and is recorded in `chunk.error`.
+#[allow(clippy::too_many_arguments)]
 fn format_block(
     block: &PrimitiveBlock,
     opts: &Request<'_>,
+    resolved: Option<&Resolved>,
     positions: &mut Positions,
     escaped: &mut EscapedStrings,
     chunk: &mut Chunk,
@@ -346,10 +428,20 @@ fn format_block(
     drained: &mut dyn FnMut(&mut Chunk) -> bool,
 ) -> Result<(), Overflow> {
     let mut seen = SeenKeys::default();
+    let mut resolved = resolved.map(ResolvedWays::new);
     let mut untagged = 0;
     let format = |element| {
         let start = chunk.bytes.len();
-        match format_element(&element, opts, positions, &mut seen, escaped, chunk, cap) {
+        let mut feature = Feature {
+            opts,
+            resolved: resolved.as_mut(),
+            positions: &mut *positions,
+            seen: &mut seen,
+            escaped: &mut *escaped,
+            chunk: &mut *chunk,
+            cap,
+        };
+        match feature.element(&element) {
             Ok(false) => Ok(()),
             Ok(true) => {
                 chunk.ends.push(chunk.bytes.len());
@@ -376,7 +468,13 @@ fn format_block(
     let halted = block.visit_elements(opts.metadata, keep, format);
     chunk.stats.nodes_without_tag_properties += untagged;
     match halted {
-        Ok(()) | Err(Halt::Done) => Ok(()),
+        Ok(()) => {
+            if let Some(Err(error)) = resolved.map(|resolved| resolved.finish()) {
+                chunk.error = Some(error);
+            }
+            Ok(())
+        }
+        Err(Halt::Done) => Ok(()),
         Err(Halt::Overflow) => Err(Overflow),
     }
 }
@@ -388,61 +486,6 @@ enum Halt {
     Overflow,
 }
 
-/// Selects and formats one element, counting it. `Ok(true)` when a feature
-/// body was appended.
-fn format_element<'a>(
-    element: &Element<'a>,
-    opts: &Request<'_>,
-    positions: &mut Positions,
-    seen: &mut SeenKeys<'a>,
-    escaped: &mut EscapedStrings,
-    chunk: &mut Chunk,
-    cap: usize,
-) -> Result<bool, Stop> {
-    let mut feature = Feature {
-        opts,
-        positions,
-        seen,
-        escaped,
-        chunk,
-        cap,
-    };
-    match element {
-        Element::Node(node) if opts.kinds.nodes() => {
-            let point = || Point {
-                lon: Ordinate {
-                    nano: node.nano_lon_exact(),
-                    deg: node.lon(),
-                },
-                lat: Ordinate {
-                    nano: node.nano_lat_exact(),
-                    deg: node.lat(),
-                },
-            };
-            feature.node(node.id(), node.tags(), point, || {
-                Some(MetaClaims::from_info(&node.info()))
-            })
-        }
-        Element::DenseNode(node) if opts.kinds.nodes() => {
-            let point = || Point {
-                lon: Ordinate {
-                    nano: node.nano_lon_exact(),
-                    deg: node.lon(),
-                },
-                lat: Ordinate {
-                    nano: node.nano_lat_exact(),
-                    deg: node.lat(),
-                },
-            };
-            feature.node(node.id(), node.tags(), point, || {
-                node.info().map(crate::DenseNodeInfo::claims)
-            })
-        }
-        Element::Way(way) if opts.kinds.ways() => feature.way(way),
-        _ => Ok(false),
-    }
-}
-
 /// A node's position, as its accessors report it.
 #[derive(Clone, Copy)]
 struct Point {
@@ -451,8 +494,10 @@ struct Point {
 }
 
 /// One element's formatting, over the block's shared state.
-struct Feature<'f, 'a> {
+struct Feature<'f, 'a, 'r> {
     opts: &'f Request<'f>,
+    /// The looked-up locations, or `None` where the ways carry their own.
+    resolved: Option<&'f mut ResolvedWays<'r>>,
     positions: &'f mut Positions,
     seen: &'f mut SeenKeys<'a>,
     escaped: &'f mut EscapedStrings,
@@ -460,7 +505,47 @@ struct Feature<'f, 'a> {
     cap: usize,
 }
 
-impl<'a> Feature<'_, 'a> {
+impl<'a> Feature<'_, 'a, '_> {
+    /// Selects and formats one element, counting it. `Ok(true)` when a feature
+    /// body was appended.
+    fn element(&mut self, element: &Element<'a>) -> Result<bool, Stop> {
+        let opts = self.opts;
+        match element {
+            Element::Node(node) if opts.kinds.nodes() => {
+                let point = || Point {
+                    lon: Ordinate {
+                        nano: node.nano_lon_exact(),
+                        deg: node.lon(),
+                    },
+                    lat: Ordinate {
+                        nano: node.nano_lat_exact(),
+                        deg: node.lat(),
+                    },
+                };
+                self.node(node.id(), node.tags(), point, || {
+                    Some(MetaClaims::from_info(&node.info()))
+                })
+            }
+            Element::DenseNode(node) if opts.kinds.nodes() => {
+                let point = || Point {
+                    lon: Ordinate {
+                        nano: node.nano_lon_exact(),
+                        deg: node.lon(),
+                    },
+                    lat: Ordinate {
+                        nano: node.nano_lat_exact(),
+                        deg: node.lat(),
+                    },
+                };
+                self.node(node.id(), node.tags(), point, || {
+                    node.info().map(crate::DenseNodeInfo::claims)
+                })
+            }
+            Element::Way(way) if opts.kinds.ways() => self.way(way),
+            _ => Ok(false),
+        }
+    }
+
     /// A tagged node selected by `--bbox` and the expressions becomes a
     /// Point; an untagged one, or one outside the geographic domain, is
     /// counted. `point` is computed only for a tagged node that a selection
@@ -520,15 +605,26 @@ impl<'a> Feature<'_, 'a> {
     /// geometry, is counted.
     fn way(&mut self, way: &crate::Way<'a>) -> Result<bool, Stop> {
         let opts = self.opts;
+        match choose_way(way, opts) {
+            WayChoice::NoProperty => {
+                self.chunk.stats.ways_without_tag_properties += 1;
+                return Ok(false);
+            }
+            WayChoice::Unmatched => return Ok(false),
+            WayChoice::Chosen => {}
+        }
         let tags = way.tags();
-        if !tags.clone().any(|(key, _)| emits_tag(key, opts)) {
-            self.chunk.stats.ways_without_tag_properties += 1;
-            return Ok(false);
-        }
-        if !matches_expressions(opts.expressions, &tags, &way_kind()) {
-            return Ok(false);
-        }
-        let scan = self.positions.fill_way(way, opts.bbox);
+        let scan = if let Some(resolved) = &mut self.resolved {
+            let locations = resolved.next_way()?.iter().copied();
+            let locations = locations.map(crate::WayNodeLocation::from_decimicro);
+            self.positions
+                .fill_way(locations.zip(way.refs()), opts.bbox)
+        } else {
+            // Block validation guarantees that a way with locations has one
+            // per ref.
+            self.positions
+                .fill_way(way.node_locations().zip(way.refs()), opts.bbox)
+        };
         if !scan.hits_bbox {
             return Ok(false);
         }
@@ -607,7 +703,9 @@ where
 /// # Input
 ///
 /// The input needs no indexdata, and its elements can be in any order. It is gone
-/// through once, so it can be the path of a pipe.
+/// through once, so it can be the path of a pipe. A read of the pipe that is waiting for
+/// data is not interrupted: if writing the output fails, or the invocation is
+/// cancelled, the call returns only once the pipe has given more or been closed.
 ///
 /// The locations of the ways are taken as they are, and not compared with the
 /// nodes. If the file was made with the `ignore_missing_nodes` of
@@ -722,9 +820,9 @@ fn export_capped<'a, W: Write>(
     consumer.finish(host)
 }
 
-/// Ordered output shared by the file reader and the ALTW join. Element
-/// refusals are returned separately from sink failures so a join can finish
-/// its own checks before reporting a refusal from the export step.
+/// Ordered output shared by both operations. Element refusals are returned
+/// separately from sink failures, so that `locate_and_export_ways` can finish
+/// its lookups before it reports one.
 struct FeatureConsumer<'o, W> {
     opts: Request<'o>,
     writer: FeatureWriter<W>,
@@ -747,9 +845,9 @@ impl<'o, W: Write> FeatureConsumer<'o, W> {
     fn consume(&mut self, formatted: Formatted) -> crate::Result<Option<crate::Error>> {
         match formatted {
             Formatted::Chunk(chunk) => self.drain(chunk),
-            Formatted::Oversize(block, mut escaped) => {
+            Formatted::Oversize(block, mut escaped, resolved) => {
                 self.oversize += 1;
-                self.format_and_write(&block, &mut escaped)
+                self.format_and_write(&block, resolved.as_ref(), &mut escaped)
             }
         }
     }
@@ -757,6 +855,7 @@ impl<'o, W: Write> FeatureConsumer<'o, W> {
     fn format_and_write(
         &mut self,
         block: &PrimitiveBlock,
+        resolved: Option<&Resolved>,
         escaped: &mut EscapedStrings,
     ) -> crate::Result<Option<crate::Error>> {
         let mut chunk = Chunk::default();
@@ -764,6 +863,7 @@ impl<'o, W: Write> FeatureConsumer<'o, W> {
         let fits = format_block(
             block,
             &self.opts,
+            resolved,
             &mut self.positions,
             escaped,
             &mut chunk,
@@ -1000,6 +1100,7 @@ mod tests {
             let done = format_block(
                 &block,
                 &opts.request(),
+                None,
                 &mut Positions::default(),
                 &mut EscapedStrings::default(),
                 &mut chunk,
@@ -1048,6 +1149,7 @@ mod tests {
             let done = format_block(
                 &block,
                 &opts.request(),
+                None,
                 &mut Positions::default(),
                 &mut EscapedStrings::default(),
                 &mut chunk,
@@ -1067,6 +1169,34 @@ mod tests {
         assert_eq!(run(true, None), (vec![two], 2));
         assert_eq!(run(false, Some(&["@user"])), (vec![three], 2));
         assert_eq!(run(true, Some(&["@user"])), (vec![], 3));
+    }
+
+    /// A user name that the block does not have is refused under `--metadata`,
+    /// naming the element, as a time that cannot be printed is.
+    #[test]
+    fn an_unknown_user_names_its_element() {
+        use crate::read::wire_fixtures::{Group, block, plain_node};
+
+        let nodes = Group {
+            nodes: vec![plain_node(7, 1, 1, &[(1, 2)], Some([1, 1, 1, 1, 9]))],
+            ..Group::default()
+        };
+        let block = PrimitiveBlock::from_vec(block(&["", "k", "v"], &[nodes])).expect("decode");
+        let opts = options(ExportFormat::NewlineDelimited, true);
+        let mut chunk = Chunk::default();
+        let done = format_block(
+            &block,
+            &opts.request(),
+            None,
+            &mut Positions::default(),
+            &mut EscapedStrings::default(),
+            &mut chunk,
+            usize::MAX,
+            &mut |_| true,
+        );
+        assert!(done.is_ok());
+        let error = chunk.error.expect("the user is refused");
+        assert!(error.to_string().contains("node 7: user name"), "{error}");
     }
 
     #[test]
@@ -1093,6 +1223,7 @@ mod tests {
             format_block(
                 &block,
                 &opts.request(),
+                None,
                 &mut Positions::default(),
                 &mut EscapedStrings::default(),
                 &mut chunk,

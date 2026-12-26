@@ -35,20 +35,10 @@ pub mod file_writer;
 mod framing;
 #[cfg(all(
     test,
-    any(
-        feature = "changes",
-        feature = "subset",
-        feature = "transform",
-        feature = "geojson"
-    )
+    any(feature = "changes", feature = "subset", feature = "transform")
 ))]
 pub(crate) use framing::encode_blob_header_into;
-#[cfg(any(
-    feature = "changes",
-    feature = "subset",
-    feature = "transform",
-    feature = "geojson"
-))]
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 pub(crate) use framing::{check_data_frame, encoded_body_len, worst_case_body_len};
 pub mod header_builder;
 #[cfg(feature = "changes")]

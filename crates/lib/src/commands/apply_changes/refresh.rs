@@ -496,7 +496,7 @@ pub(super) struct Detection {
 /// The blob is one its claim says holds ways and nothing the diff touches,
 /// and a clean one leaves under that claim, so the walk checks it: every
 /// way's ID goes to `walk`, and a group field of another kind (by the
-/// shared kind rule, `scan::way::skip_recording_kind`) refuses the blob.
+/// shared kind rule, `scan::kinds::skip_recording_kind`) refuses the blob.
 /// A clean return has walked every way, and the caller ends the walk; a
 /// stale one stops at the first stale way, and the rewrite that follows
 /// parses the blob and checks it whole.
@@ -551,7 +551,7 @@ pub(super) fn detect_stale_wire(
                 }
                 detection.deleted_refs += eval.deleted_refs;
             } else {
-                crate::scan::way::skip_recording_kind(&mut group, field, wire_type, &mut kinds)?;
+                crate::scan::kinds::skip_recording_kind(&mut group, field, wire_type, &mut kinds)?;
                 if let Some(found) = kinds.foreign_to(crate::ElementKind::Way) {
                     return Err(crate::error::new_kind_contradiction(
                         crate::ElementKind::Way,

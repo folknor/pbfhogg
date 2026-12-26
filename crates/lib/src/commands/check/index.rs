@@ -1221,7 +1221,7 @@ mod tests {
             st.extend_from_slice(s);
         }
         // Way with keys [1], Relation with keys [2].
-        let way = [0x12u8, 0x01, 0x01];
+        let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
         let rel = [0x12u8, 0x01, 0x02];
         let mut group = Vec::new();
         group.push(0x1A);
@@ -1291,7 +1291,7 @@ mod tests {
             st.push(u8::try_from(s.len()).unwrap());
             st.extend_from_slice(s);
         }
-        let way = [0x12u8, 0x01, 0x01];
+        let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
         let mut group = Vec::new();
         group.push(0x1A);
         group.push(u8::try_from(way.len()).unwrap());

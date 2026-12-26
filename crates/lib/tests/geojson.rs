@@ -250,7 +250,7 @@ fn a_false_claim_hides_ways_unless_it_is_distrusted() {
     let input = plain_pbf(dir.path(), &[(10, &[1, 2], PATH)]);
     forge(&input, &|index| index[1] = 2);
     let error = locate(dir.path(), &input, &mut Vec::new(), &Default::default())
-        .expect_err("the join checks the claim");
+        .expect_err("the claim is false");
     assert!(
         matches!(error.kind(), ErrorKind::IndexdataMismatch { .. }),
         "{error:?}"
@@ -311,8 +311,8 @@ fn ways_get_the_locations_of_their_nodes() {
 }
 
 /// The number of missing locations is known only at the end, but no feature with
-/// one is written before that, and none after the first. That covers missing
-/// nodes of ways that are not exported.
+/// one is written before that, and none after the first. Way 31 is not
+/// chosen, so its missing node does not count.
 #[test]
 fn no_missing_location_reaches_the_writer_unless_they_are_ignored() {
     let dir = test_scratch();
@@ -372,7 +372,7 @@ fn no_missing_location_reaches_the_writer_unless_they_are_ignored() {
             assert!(
                 matches!(
                     error.kind(),
-                    ErrorKind::MissingNodeLocations { count: 3, .. }
+                    ErrorKind::MissingNodeLocations { count: 2, .. }
                 ),
                 "{error:?}"
             );
@@ -390,10 +390,131 @@ fn no_missing_location_reaches_the_writer_unless_they_are_ignored() {
         options.ignore_missing_nodes = true;
         let mut output = Shared::default();
         let stats = locate(dir.path(), &input, &mut output, &options).expect("export");
-        assert_eq!((stats.ways_written, stats.missing_locations), (6, 3));
+        assert_eq!((stats.ways_written, stats.missing_locations), (6, 2));
         let all = [&good[..], &rest[..]].concat().join(between);
         assert_eq!(output.text(), format!("{start}{all}{end}"));
     }
+}
+
+/// What the export does not write cannot fail it, whichever table the memory
+/// allows: a node that no way refers to and whose time has no PBF form, a
+/// relation blob with a false count, and nodes of ways that are not chosen, be
+/// they missing, in two places or off the globe.
+#[allow(clippy::too_many_lines)] // one input, told once
+#[test]
+fn what_is_not_exported_does_not_fail_the_export() {
+    use crate::common::{FixtureFraming, encode_fixture_blocks, frame_fixture_blocks};
+
+    let dir = test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let node = |id, lat, tags: Tags, timestamp: Option<i64>| TestNode {
+        id,
+        lat,
+        lon: 0,
+        tags: tags.to_vec(),
+        meta: timestamp.map(|timestamp| crate::common::TestMeta {
+            timestamp,
+            ..Default::default()
+        }),
+    };
+    let nodes = [
+        node(1, 0, &[], None),
+        node(2, 10_000_000, &[], None),
+        // In units of two seconds, not a number of seconds that fits.
+        node(5, 0, &[("place", "city")], Some(i64::MAX)),
+        node(6, 1, &[], None),
+        node(6, 2, &[], None),
+        node(7, 910_000_000, &[], None),
+    ];
+    let way = |id, refs: &[i64], tags: Tags| TestWay {
+        id,
+        refs: refs.to_vec(),
+        tags: tags.to_vec(),
+        meta: None,
+    };
+    let area: Tags = &[("building", "yes")];
+    let unchosen = [
+        way(20, &[1, 99], area),
+        way(21, &[1, 6], area),
+        way(22, &[1, 7], area),
+        way(23, &[98], &[]),
+    ];
+    let relation = crate::common::TestRelation {
+        id: 1,
+        members: vec![],
+        tags: vec![],
+        meta: None,
+    };
+    let options = LocateAndExportWaysOptions {
+        expressions: vec!["w/highway".parse().expect("expression")],
+        bbox: Some(Bbox::try_new(-1.0, -1.0, 1.0, 1.0).expect("box")),
+        ..Default::default()
+    };
+    let mut wrong = Vec::new();
+    for memory_available in [Some(8 << 30), None] {
+        let mut host = test_host();
+        host.resources = std::sync::Arc::new(pbfhogg::host::Fixed {
+            memory_available,
+            ..crate::common::fixed_resources()
+        });
+        let run = || {
+            let mut output = Vec::new();
+            let scratch = scratch_in(dir.path());
+            locate_and_export_ways(&input, &mut output, scratch, &options, &host)
+                .map(|stats| (stats, String::from_utf8(output).expect("UTF-8")))
+        };
+        // The time of node 5, the count of the relations, each way, all of them.
+        for cause in [
+            "node 5", "count", "way 20", "way 21", "way 22", "way 23", "all",
+        ] {
+            let has = |name: &str| cause == name || cause == "all";
+            let mut nodes = nodes.to_vec();
+            nodes.retain(|node| node.id != 5 || has("node 5"));
+            let mut ways = vec![way(10, &[1, 2], PATH)];
+            ways.extend(
+                unchosen
+                    .iter()
+                    .filter(|w| has(&format!("way {}", w.id)))
+                    .cloned(),
+            );
+            let relations = [relation.clone()];
+            let mut blocks = encode_fixture_blocks(&nodes, &ways, &relations, Some(100));
+            if has("node 5") {
+                // PrimitiveBlock.date_granularity, a varint: 2000 ms.
+                blocks[0].extend_from_slice(&[0x90, 0x01, 0xd0, 0x0f]);
+            }
+            frame_fixture_blocks(&input, &blocks, FixtureFraming::INDEXED);
+            if has("count") {
+                let bytes = std::fs::read(&input).expect("read");
+                let bytes =
+                    crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 3, |index| {
+                        assert_eq!(index[1], 2, "the last blob claims relations");
+                        index[18] += 1;
+                    });
+                std::fs::write(&input, bytes).expect("write");
+            }
+            match run() {
+                Ok((stats, text)) => {
+                    assert_eq!((stats.ways_written, stats.missing_locations), (1, 0));
+                    assert!(text.contains("[[0,0],[0,1]]"), "{text}");
+                }
+                Err(error) => wrong.push(format!("{cause}, {memory_available:?}: {error}")),
+            }
+        }
+
+        // Each of the nodes does fail an export of the way that needs it.
+        for (way, want) in unchosen
+            .iter()
+            .zip(["way node references", "different", "domain"])
+        {
+            let mut way = way.clone();
+            way.tags = PATH.to_vec();
+            write_multi_block_test_pbf(&input, &nodes, &[way], &[], 100);
+            let error = run().expect_err("the way needs the node");
+            assert!(error.to_string().contains(want), "{error}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Input that is refused by its header or its first blob leaves the writer
@@ -512,4 +633,57 @@ fn a_failed_flush_is_an_error() {
         locate(dir.path(), &input, &mut output, &Default::default()).expect_err("the flush fails");
     assert!(matches!(error.kind(), ErrorKind::Io(_)), "{error:?}");
     assert_eq!(output.0.last(), Some(&b'\n'));
+}
+
+/// A write that fails does not interrupt a read that the pipe of the input
+/// leaves waiting. The run ends as soon as that read returns, with the error of
+/// the write.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_ends_the_run_once_the_pipe_gives_way() {
+    use std::sync::mpsc;
+
+    struct Failing(mpsc::Sender<()>);
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0.send(()).ok();
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let _bound = pbfhogg_test_scratch::HangBound::arm(
+        pbfhogg::TEST_HANG_BOUND,
+        pbfhogg::TEST_HANG_REPORT_GRACE,
+        "the export or the feeder of its pipe did not end",
+    );
+    let dir = test_scratch();
+    let bytes = std::fs::read(located_pbf(dir.path())).expect("read");
+    let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
+    let (failed, seen) = mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        let (fifo, bytes) = (&fifo, &bytes);
+        scope.spawn(move || {
+            let mut pipe = std::fs::OpenOptions::new()
+                .write(true)
+                .open(fifo)
+                .expect("open the pipe");
+            // All but the end of the last blob: the read waits for that.
+            pipe.write_all(&bytes[..bytes.len() - 1]).expect("feed");
+            seen.recv().expect("the write of the node failed");
+        });
+        export(
+            fifo,
+            &mut Failing(failed),
+            &ExportOptions::default(),
+            &test_host(),
+        )
+    });
+    let error = result.expect_err("the write failed");
+    assert!(
+        matches!(error.kind(), ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::StorageFull),
+        "{error:?}"
+    );
 }

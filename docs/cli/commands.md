@@ -2066,8 +2066,8 @@ become properties: an element whose every tag is a reserved name or outside
 the `--properties` whitelist counts as untagged, as in `osmium export`.
 Relation features are not emitted.
 Way export reads inline locations declared by the input's `LocationsOnWays`
-header feature. With `--resolve-way-locations`, the sparse join supplies
-node coordinates from the input. Locations that the ways have already are then not used, so do
+header feature. With `--resolve-way-locations`, the locations are looked up in the
+nodes of the input. Locations that the ways have already are then not used, so do
 not use it on a file that has lost nodes of its ways: it fails for them, and with
 `--ignore-missing-nodes` it replaces good locations by `(0, 0)`. Node-only export needs no locations on ways.
 
@@ -2089,9 +2089,9 @@ pbfhogg export [OPTIONS] <FILE> [EXPRESSIONS]...
 | `--properties <KEYS>` | Comma-separated whitelist of tag property keys |
 | `-b, --bbox <BBOX>` | `min_lon,min_lat,max_lon,max_lat`, inclusive, with each edge and each position at the decimicrodegree it rounds to, as for `extract` (with `--resolve-way-locations`, at the one its position is cut to); ways match by vertex containment only, so crossing or enclosing geometry without an inside vertex is omitted |
 | `--metadata` | Add available `@version`, `@timestamp`, `@changeset`, `@uid`, `@user`, and `@visible` properties |
-| `--resolve-way-locations` | Resolve way-node coordinates with sparse `add-locations-to-ways` inside export. Requires `--type way`, `-o`, a `Sort.Type_then_ID` header and indexdata on every data blob |
-| `--ignore-missing-nodes` | With `--resolve-way-locations`, fill missing coordinates with `(0, 0)` and report their count |
-| `--tmp-dir <DIR>` | With `--resolve-way-locations`, use this existing writable directory for join [scratch](#scratch-files). Defaults to the output's directory |
+| `--resolve-way-locations` | Look the locations of the ways up in the nodes of the input. Requires `--type way`, `-o`, a `Sort.Type_then_ID` header and indexdata on every data blob |
+| `--ignore-missing-nodes` | With `--resolve-way-locations`, take nodes that the input does not have to be at `(0, 0)`, also for `--bbox`, and report how many references there were to such nodes |
+| `--tmp-dir <DIR>` | With `--resolve-way-locations`, use this existing writable directory for the table of locations ([scratch](#scratch-files)). Defaults to the output's directory |
 
 Every feature includes `@id` and `@type`. Metadata timestamps are RFC 3339 UTC
 strings: a whole second prints as `YYYY-MM-DDTHH:MM:SSZ`, and a sub-second
@@ -2099,7 +2099,8 @@ timestamp (possible only under a non-default `date_granularity`) prints the
 second holding it followed by its exact milliseconds as `.SSS` (-1 ms is
 `1969-12-31T23:59:59.999Z`). Under `--metadata`, a timestamp whose
 scaling by the block's `date_granularity` overflows 64-bit milliseconds, or
-whose second lies outside years 0000 to 9999, is refused, naming the element. A tag named `@id` or `@type` is omitted, and under
+whose second lies outside years 0000 to 9999, is refused, naming the element, and so is
+a user name that the block does not have. A tag named `@id` or `@type` is omitted, and under
 `--metadata` so is a tag named `@version`, `@timestamp`, `@changeset`, `@uid`,
 `@user` or `@visible`, whether or not the element carries that field (so a
 tag never passes for metadata). No other key is reserved, `@`-prefixed ones
@@ -2121,26 +2122,37 @@ decoding a blob whose indexdata claims relations, or under `--type` the kind not
 selected, and refuses a decoded blob holding a kind its claim does not name
 (see the kind claim in
 [indexdata-trust](https://github.com/folknor/pbfhogg/blob/main/reference/indexdata-trust.md)).
+A read that waits for data from a pipe is not interrupted: after a failed write the
+run ends once the pipe has given more or been closed.
 
-With `--resolve-way-locations`, export uses the same sparse join and
-PBF output checks as `add-locations-to-ways --index-type sparse` with its
-default node retention and compression. It hands the checked way blocks
-to the GeoJSON formatter in memory. If the sparse store estimate or the
-exact reference-selected store and its extra memory costs exceed the
-threshold used by automatic ALTW routing, export refuses before allocating
-the store. Run `add-locations-to-ways` first, then export the resulting
-PBF without `--resolve-way-locations`. All way references count, including
-those on untagged ways and ways outside the export selection. Unresolved
-references refuse the run with exit `2` unless `--ignore-missing-nodes`
-is given. Referenced nodes outside the join's geographic domain and
-conflicting duplicate node coordinates still refuse the run, as does
-a way that exceeds ALTW's PBF output limits. Coordinates are cut to seven decimals before
+With `--resolve-way-locations`, export looks up the nodes of the ways that the
+expressions and `--properties` choose, and formats the ways as ordinary export does.
+Other ways and their nodes can fail it only if they cannot be decoded or if the
+indexdata of their blobs is wrong. The
+locations are kept in the same kind of table as with
+`add-locations-to-ways --index-type sparse`: of all nodes if that fits in memory,
+and otherwise of the chosen ways' nodes alone. If the smaller
+table and its extra memory costs exceed the threshold that `--index-type auto` uses
+there, export refuses before it makes the table. Fewer ways need a smaller one, so an
+expression can help, but `--bbox` cannot. Otherwise run `add-locations-to-ways` first, then
+export the resulting PBF without `--resolve-way-locations`.
+
+A chosen way with a node that the input does not have refuses the run with exit `2`,
+also if `--bbox` would leave the way out, unless `--ignore-missing-nodes`
+is given. A node of a chosen way that lies outside the geographic domain, or occurs more
+than once at different coordinates, refuses the run in any case. So does a way,
+chosen or not, that carries some inline locations but not one for each of its
+nodes, as in every command that decodes it whole; `add-locations-to-ways` replaces them.
+
+Coordinates are cut to seven decimals before
 anything compares them. So a history file can be exported only if all versions of a
-way's node have the same location at that precision, and a way then gets it
-whatever its own time is. The GeoJSON summary counts
+chosen way's node have the same location at that precision, and a way then gets it
+whatever its own time is. Cut the file to one point in time first, with
+[`time-filter`](#time-filter). The GeoJSON summary counts
 invalid geometry among the selected ways, such as zero-area rings.
 Either GeoJSON format can be used. The destination is published only
-after the join and export succeed.
+after the lookup and the export succeed. The summary is printed once it is in place,
+also if its directory then could not be synced, which exits `2`.
 
 ### diff
 
@@ -2328,6 +2340,14 @@ A node a way references that occurs more than once at different coordinates
 fails the run with exit 2 and nothing published, under every index strategy
 and with `--ignore-missing-nodes` too; no record is picked as the winner.
 Identical repeats are accepted. See DEVIATIONS.md.
+
+An input that declares history (`HistoricalInformation`) needs
+`--keep-untagged-nodes`. Without it the versions of a node would be dropped one by
+one: a node that lost its tags and was then deleted would be left with the version
+that has them, and come back in a `time-filter` snapshot of the output. Ways are not
+matched with their nodes by time. Every version of a way gets the one location that all
+versions of the node have, deleted ones included; if they differ, the run fails as
+above. To locate the ways of one point in time, run `time-filter` first.
 
 - **auto** (default) - Runs sparse unless the input is sorted and indexed, the page-cache budget can be read from the host, and the estimated sparse store exceeds 80 % of that budget; then it runs external. Where available memory cannot be read (every non-Linux host, containers without a visible cgroup v2 mount) or is at most the 3 GiB the sparse run reserves for itself, it runs sparse. A `Note:` on stderr names the choice and why. An input whose indexdata the external index would refuse (blob ranges out of sorted order), or whose node IDs need its wide record (past about 2^38 from zero), runs sparse, and the note says so. When auto runs sparse against a known budget, the exact store is judged again once the first pass has counted the referenced nodes (referenced IDs the file lacks take slots too, and sets of negative IDs take memory), and if it exceeds the same share auto switches to external, with a second `Note:`. A file with no ways stays sparse. Otherwise the estimate counts every node, so a sorted file of mostly standalone nodes can be routed to external, whose scratch demand is far higher; pass `--index-type sparse` there. Rule and limits in [pipeline.md](https://github.com/folknor/pbfhogg/blob/main/reference/pipeline.md#add-locations-to-ways).
 - **sparse** - One table of node locations: a flat memory-mapped array of 8 bytes per referenced node, in scratch storage, or, for an indexed input without `--inject-prepass` where known memory leaves room for it, a table of all nodes in memory. Works on sorted and unsorted input, and joins negative node IDs like any other. How it is laid out is in [pipeline.md](https://github.com/folknor/pbfhogg/blob/main/reference/pipeline.md#add-locations-to-ways). Working-set behavior depends on the available page cache; see [performance/add-locations-to-ways.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/add-locations-to-ways.md) for measurements.

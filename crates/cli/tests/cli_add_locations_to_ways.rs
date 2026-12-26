@@ -525,6 +525,68 @@ fn keep_untagged_nodes() {
     assert_eq!(read_node_ids(&output), vec![1, 2, 3]);
 }
 
+/// A bench that loses its tags and is then deleted. Dropping only the versions
+/// without tags would bring it back in a snapshot of the output, so a file
+/// with history needs `--keep-untagged-nodes`, whichever index is asked for.
+#[test]
+fn history_is_taken_only_with_every_node_version() {
+    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
+    use pbfhogg::writer::{Compression, PbfWriter};
+
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("history.osm.pbf");
+    let mut writer = PbfWriter::new(
+        std::fs::File::create(&input).expect("create"),
+        Compression::None,
+    );
+    let header = HeaderBuilder::new().sorted().historical().build();
+    writer
+        .write_header(&header.expect("header"))
+        .expect("write");
+    let meta = |version, visible| Metadata {
+        version,
+        timestamp: i64::from(version),
+        changeset: 1,
+        uid: 1,
+        user: "u",
+        visible,
+    };
+    let mut builder = BlockBuilder::new();
+    builder.add_node(7, 10, 20, [("amenity", "bench")], Some(&meta(1, true)));
+    builder.add_node(7, 10, 20, [], Some(&meta(2, true)));
+    builder.add_node(7, 10, 20, [], Some(&meta(3, false)));
+    let nodes = builder.take().expect("take").expect("block").to_vec();
+    writer.write_primitive_block(&nodes).expect("nodes");
+    builder.add_way(20, [("highway", "path")], &[7, 7], Some(&meta(1, true)));
+    let ways = builder.take().expect("take").expect("block").to_vec();
+    writer.write_primitive_block(&ways).expect("ways");
+    writer.flush().expect("flush");
+    drop(writer);
+
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    for index in ["sparse", "external", "auto"] {
+        let output = dir.path().join(format!("{index}.osm.pbf"));
+        let altw = |keep: &[&str]| {
+            CliInvoker::new(&invocation_scratch)
+                .args(["add-locations-to-ways", "--index-type", index, "-o"])
+                .arg(&output)
+                .args(keep.iter().copied())
+                .arg(&input)
+        };
+        altw(&[])
+            .assert_refused("HistoricalInformation")
+            .assert_stderr_contains("pass --keep-untagged-nodes");
+        assert!(!output.exists(), "{index}");
+        altw(&["--keep-untagged-nodes"]).assert_success();
+        assert_eq!(read_node_ids(&output), [7, 7, 7], "{index}");
+        assert_eq!(
+            read_way_locations(&output),
+            [(20, vec![(10, 20), (10, 20)])],
+            "{index}"
+        );
+    }
+}
+
 /// Unresolvable refs are refused by default and filled with `(0, 0)` only
 /// when the caller says so.
 ///

@@ -43,7 +43,7 @@ pub(crate) use scan::versions_ascend;
 #[cfg(any(feature = "transform", test))]
 pub(crate) use scan::{IdOrder, try_scan_block_claims, try_scan_block_tags};
 pub(crate) use tag_index::{TagIndex, encode_tag_index};
-#[cfg(any(feature = "subset", feature = "transform", feature = "geojson"))]
+#[cfg(any(feature = "subset", feature = "transform"))]
 pub(crate) use tally::IdTally;
 #[cfg(any(feature = "changes", feature = "transform"))]
 pub(crate) use tally::{AscendingTally, hold_claim};

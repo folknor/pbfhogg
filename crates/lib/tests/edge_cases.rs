@@ -515,7 +515,9 @@ fn altw_refusal_counts_each_unresolved_reference() {
                         err.kind(),
                         pbfhogg::ErrorKind::MissingNodeLocations {
                             count: 3,
-                            counted: pbfhogg::Unresolved::WayNodeReferences,
+                            counted: pbfhogg::Unresolved::WayNodeReferences {
+                                locations_on_ways: false,
+                            },
                         }
                     ),
                     "{index_type:?}: expected three unresolved references, got: {err:?}"

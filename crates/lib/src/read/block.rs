@@ -4621,6 +4621,7 @@ mod selected_tag_tests {
             field_bytes(&mut metadata, 4, &[0xff]);
             let tags = {
                 let mut data = Vec::new();
+                field_varint(&mut data, 1, zigzag(1));
                 field_bytes(&mut data, 2, &packed([2, 1]));
                 field_bytes(&mut data, 3, &packed([u64::MAX, 3]));
                 data

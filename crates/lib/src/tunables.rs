@@ -1564,6 +1564,15 @@ pub(crate) const REGION_SUBDIVISION_MAX_WORK: usize = 2_097_152;
 /// formats and writes it a batch at a time, so the decode-ahead window holds
 /// at most about this much formatted text per block. The run's
 /// `export_oversize_blocks` counter says how many blocks took that path.
+///
+/// The cap is on the text alone. Beside it a worker holds the positions of the
+/// longest way so far, those before a way's first one in the box, and the escaped
+/// strings of the block. A block goes to the consumer with these strings, and in
+/// `locate_and_export_ways` with a location of 8 bytes for each reference of its
+/// chosen ways: 256 MiB if a block of the largest size holds nothing but
+/// references of one byte. And one feature is always formatted whole, on
+/// the consumer without a cap. Its tags can repeat one long value of the string
+/// table under many keys.
 pub(crate) const EXPORT_WORKER_CHUNK_CAP: usize = 64 << 20;
 
 /// Bytes of complete features the consumer formats before writing them,

@@ -1,5 +1,37 @@
 # export
 
+## Located export with a read path of its own (bygg, 2026-12-26, against `7147bf95`)
+
+The located export no longer runs the join of `add-locations-to-ways`: it builds no
+nodes, no way blocks and no PBF header, and looks up only the ways that their tags
+choose. The variant is `df98b8d1`, the state of the commit that landed before these
+numbers were added to it. `--rounds 6`; Berlin is
+`--bbox=13.0,52.3,13.8,52.7 --expression=w/highway`, and the last row is the
+ordinary export, which shares the formatter and now checks every way for an ID.
+
+| Command | Base | Variant | Faster in | Paired | Invocation |
+|---|---:|---:|---:|---:|---|
+| `locate-export --dataset germany --type way --route direct`, Berlin, `name,highway` | 4,699 ms | 2,820 ms | 6 of 6 | -1,857 ms | `6cf8752c` |
+| `locate-export --dataset denmark --type way --route direct`, every tagged way | 1,196 ms | 1,117 ms | 5 of 6 | -88 ms | `4384b5c9` |
+| `geojson-export --dataset germany --type way`, Berlin | 1,451 ms | 1,444 ms | 4 of 6 | -7 ms | `9195d05b` |
+
+Kept: the gain is in what is not built. The ordinary export is level.
+
+Europe with the Berlin selection, one cell each: the base refused it after 1.1 s,
+since the estimate over all nodes was too large for a budget of 26.5 GB
+(`683c5573`). The variant counts the nodes of the chosen ways first, needs a table of
+6.3 GB for 782 million of them, and takes 26.0 s at a peak of 1.8 GiB of anonymous
+memory (`d8635478`). Of this the count took 5.9 s, the relation blobs 0.1 s, the
+nodes 6.6 s and the ways 10.9 s.
+
+Before the change landed, with `--iterations 3` from the dirty tree: the Germany row
+at 4.1 s (`42edcf5f`) and 2.6 s (`7b075220`). Every way of Germany says nothing: walls of
+one arm went from 7.8 s to 56.7 s (`2e0ebe9d`) and the other took 33.7 s to 47.4 s
+(`87d9046a`), with the drive's write cache used up.
+
+On Denmark the direct route gives the bytes of the staged one, for the Copenhagen
+selection below and for every way with `--metadata`.
+
 ## Library entry points in `pbfhogg::geojson` (bygg, 2026-12-26, against `5092e9c8`)
 
 The formatter reads its options from a borrowed request, and the located
@@ -53,6 +85,8 @@ to 976 ms by counting untagged nodes (`7179bf0e`) and to 865 ms by also leaving 
 metadata that `--metadata` did not ask for (`0bdc5577`).
 
 ## Direct sparse ALTW sink (bygg, 2026-11-29, worktree at `b3c7f14d`)
+
+The route described here is gone: see "Located export with a read path of its own".
 
 `export --type way --resolve-way-locations -o FILE` consumes the ordered
 way payloads from the indexed sparse join. The handoff follows the ALTW

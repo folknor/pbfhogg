@@ -74,6 +74,20 @@ survive a pipeline. Absence has to be reported as absence. `--ignore-missing-nod
 still produces exactly the old output for callers who want it, and the summary
 line is unchanged.
 
+## add-locations-to-ways: history needs every node version
+
+**osmium behavior:** Takes a history file like any other, and drops every node
+version without tags unless `--keep-untagged-nodes` is passed, or
+`--keep-member-nodes` and a relation has the node.
+
+**pbfhogg behavior:** Refuses an input that declares `HistoricalInformation`
+unless `--keep-untagged-nodes` is passed.
+
+**Rationale:** The versions of a node are one object. If a node lost its tags in one
+version and was deleted in the next, dropping both leaves the version with the tags
+as the last one, so a snapshot of the output has a node that was deleted. The output
+is well-formed and nothing in it tells.
+
 ## add-locations-to-ways and apply-changes: a node at two coordinates is refused
 
 **osmium behavior:** No policy. `add-locations-to-ways` stores every node
@@ -86,7 +100,9 @@ order, the sparse one returns whichever the unstable sort leaves first).
 that occurs more than once at different decoded coordinates (decimicrodegrees)
 fails the run with invalid data, under every `--index-type`; nothing is
 published. `--ignore-missing-nodes` does not waive it. Identical duplicates
-are accepted, and duplicates of a node no way needs are not examined. For
+are accepted, and duplicates of a node no way needs are not examined.
+`export --resolve-way-locations` does the same for the nodes of the ways that
+its expressions and properties choose. For
 `apply-changes`, only the base records looked up for the ways the OSC creates
 or modifies are compared, and a node the OSC upserts takes its coordinate from
 the OSC, so a conflicting base pair under it is not examined. Every examined
@@ -1588,6 +1604,14 @@ corners, and treats a coordinate equal to `i64::MAX` as absent, while
 pbfhogg keeps the four stored values exactly. `degrade`'s header-only
 passthrough does not decode the header, so `--strip-bbox` there removes a
 malformed bbox without refusing it.
+
+## PBF decoding: a way without an ID is refused
+
+`Way.id` is a required field, and a way message without one is refused wherever
+ways are decoded. libosmium reads it as way 0, which protobuf's own parser would not
+hand over. Such a way would otherwise be exported, indexed and looked up as
+another object. The same omission in a plain node or a relation is still read
+as 0.
 
 ## PBF decoding: a group holding several element fields is read in kind order
 

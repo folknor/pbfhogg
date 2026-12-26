@@ -4575,12 +4575,7 @@ mod tests {
 
     /// A PBF writer's lease only finishes on a successful flush: a writer
     /// that was written to and never flushed cannot be published past.
-    #[cfg(any(
-        feature = "changes",
-        feature = "subset",
-        feature = "transform",
-        feature = "geojson"
-    ))]
+    #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
     #[test]
     fn a_pbf_writer_that_was_not_flushed_blocks_publication() {
         let run = crate::host::Host::for_tests();

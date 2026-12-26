@@ -92,7 +92,10 @@
 //! Both operations return [`Error`](crate::Error), and list the
 //! [`ErrorKind`](crate::ErrorKind)s that are their own. The others are:
 //!
-//! - [`Io`](crate::ErrorKind::Io): reading or writing failed.
+//! - [`Io`](crate::ErrorKind::Io): reading or writing failed. If the writer's
+//!   [`std::io::Error`] is itself made from an [`Error`](crate::Error), as those of
+//!   an [`OutputWriter`](crate::output::OutputWriter) can be, the call returns that
+//!   one, of whatever kind it is.
 //! - The kinds for a PBF that cannot be decoded, such as
 //!   [`Blob`](crate::ErrorKind::Blob),
 //!   [`WireFormat`](crate::ErrorKind::WireFormat),

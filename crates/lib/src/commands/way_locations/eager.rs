@@ -1,4 +1,4 @@
-//! All-node coordinate store for indexed sparse ALTW.
+//! All-node coordinate store, for indexed input.
 //!
 //! A worker publishes one immutable ID-range segment per node blob. Only the
 //! directory is assembled after the workers join. The coordinate slots hold
@@ -6,7 +6,6 @@
 //! duplicate checks happen on lookup, since only way references made those
 //! checks observable in the reference-selected store.
 
-use std::cell::OnceCell;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -47,7 +46,7 @@ struct RankWord {
     before: usize,
 }
 
-pub(super) struct Segment {
+pub(in crate::commands) struct Segment {
     min_id: i64,
     max_id: i64,
     blob_index: u64,
@@ -168,7 +167,7 @@ fn sparse_keys(tuples: &[NodeTuple], min_id: i64, span: u64) -> Keys {
     Keys::Bitmap(words.into_boxed_slice())
 }
 
-pub(super) struct Index {
+pub(in crate::commands) struct Index {
     segments: Vec<Segment>,
     directory: Vec<Range<usize>>,
     min_id: i64,
@@ -222,7 +221,12 @@ impl Index {
         &self.segments[self.directory[bucket].clone()]
     }
 
-    fn get(&self, id: i64) -> std::result::Result<Option<Coord>, &[Segment]> {
+    /// The node's one location, or the segments that hold what refuses it,
+    /// for [`refused_node`].
+    pub(in crate::commands) fn get(
+        &self,
+        id: i64,
+    ) -> std::result::Result<Option<Coord>, &[Segment]> {
         let candidates = self.candidates(id);
         let mut found = None;
         for segment in candidates {
@@ -243,7 +247,11 @@ impl Index {
 /// numeric order is only for lookup. As with a ranked insert, test each
 /// record's domain before comparing it to the existing coordinate.
 #[cold]
-fn refused_node(id: i64, candidates: &[Segment], source: &Arc<Path>) -> Error {
+pub(in crate::commands) fn refused_node(
+    id: i64,
+    candidates: &[Segment],
+    source: &Arc<Path>,
+) -> Error {
     let records = || {
         candidates.iter().filter_map(move |segment| {
             let coords = segment.records(id);
@@ -304,40 +312,6 @@ fn build_directory(
             low..high
         })
         .collect()
-}
-
-/// One way blob's view of the dictionary. The shared reframe looks up
-/// locations through an Option, so retain the first refusal until that
-/// reframe returns. A refused blob never reaches the writer.
-pub(in crate::commands) struct Lookup<'a> {
-    index: &'a Index,
-    source: &'a Arc<Path>,
-    error: OnceCell<Error>,
-}
-
-impl<'a> Lookup<'a> {
-    pub(super) fn new(index: &'a Index, source: &'a Arc<Path>) -> Self {
-        Self {
-            index,
-            source,
-            error: OnceCell::new(),
-        }
-    }
-
-    pub(super) fn get(&self, id: i64) -> Option<Coord> {
-        match self.index.get(id) {
-            Ok(coords) => coords,
-            Err(candidates) => {
-                self.error
-                    .get_or_init(|| refused_node(id, candidates, self.source));
-                None
-            }
-        }
-    }
-
-    pub(super) fn check(&mut self) -> Result<()> {
-        self.error.take().map_or(Ok(()), Err)
-    }
 }
 
 #[cfg(test)]

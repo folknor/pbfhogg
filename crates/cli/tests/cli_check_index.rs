@@ -604,7 +604,7 @@ fn mixed_kind_block() -> Vec<u8> {
         st.push(u8::try_from(s.len()).expect("short string"));
         st.extend_from_slice(s);
     }
-    let way = [0x12u8, 0x01, 0x01];
+    let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
     let rel = [0x12u8, 0x01, 0x02];
     let mut group = Vec::new();
     group.push(0x1A);

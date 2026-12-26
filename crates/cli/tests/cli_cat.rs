@@ -1678,9 +1678,10 @@ mod backends {
         write_raw_block_pbf(&second, true, &[], &blocks);
         let mut bytes = std::fs::read(&first).unwrap();
         let frames = crate::common::adversarial::locate_blobs(&bytes);
-        // Preserve an unknown varint field in both the inline indexed
-        // prefix and an indexed frame returned by the frame pool.
-        for frame in [&frames[3], &frames[1]] {
+        // Preserve an unknown varint field in the inline indexed prefix, in
+        // an unindexed frame that gets indexdata, and in an indexed frame
+        // returned by the frame pool.
+        for frame in [&frames[3], &frames[2], &frames[1]] {
             let header_len = u32::try_from(frame.header_end - frame.header_start).unwrap();
             bytes[frame.frame_start..frame.header_start]
                 .copy_from_slice(&(header_len + 2).to_be_bytes());
@@ -2880,8 +2881,6 @@ fn passthrough_reencode_refuses_to_drop_a_declared_way_enrichment() {
         bb.take().expect("take").expect("block").to_vec()
     };
 
-    // WayMembers-v1 is declared only when every blob is copied whole, so the
-    // first data blob is indexed.
     let members = dir.path().join("way-members.osm.pbf");
     write_raw_block_pbf(
         &members,
@@ -2892,8 +2891,7 @@ fn passthrough_reencode_refuses_to_drop_a_declared_way_enrichment() {
             (false, mixed(pb::way(10, &[1, 2], None, &meta))),
         ],
     );
-    // SharedNodePins-v1 survives a reframe, so an unindexed first blob keeps
-    // it declared.
+    // Neither does it matter if the first data blob is unindexed.
     let pins = dir.path().join("pins.osm.pbf");
     write_raw_block_pbf(
         &pins,
@@ -2931,6 +2929,192 @@ fn passthrough_reencode_refuses_to_drop_a_declared_way_enrichment() {
         assert!(
             !output.exists(),
             "{feature}: a refused cat published output"
+        );
+
+        // The advice names the one command that takes the file, and what it
+        // costs, which the run says too.
+        assert!(
+            stderr.contains("pbfhogg sort --distrust-metadata")
+                && stderr.contains("WayMembers-v1 and pbfhogg.SharedNodePins-v1")
+                && !stderr.contains("--reindex"),
+            "{feature}: {stderr}"
+        );
+        let sorted = dir.path().join("sorted.osm.pbf");
+        CliInvoker::new(&invocation_scratch)
+            .args(["sort", "--distrust-metadata", "-O", "-o"])
+            .arg(&sorted)
+            .arg(input)
+            .assert_success()
+            .assert_stderr_contains(&format!("the input declares {feature}"));
+        let header = crate::common::read_header(&sorted);
+        assert!(!header.has_way_members_v1() && !header.has_shared_node_pins_v1());
+    }
+}
+
+/// A blob of several kinds that also needs `--repair`: sort cannot read it, and
+/// the repair cannot keep the pins. The advice of the second names the way out.
+#[test]
+fn a_repair_that_cannot_keep_the_pins_names_what_takes_the_file() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let meta = pb::info(1, 8);
+    let mut way = pb::way(10, &[1, 2], None, &meta);
+    pb::bytes(&mut way, 4, &meta);
+    pb::bytes(&mut way, 20, &[1]);
+    let block = pb::block(&[vec![(2, pb::dense(&[(1, 1), (2, 1)], 8))], vec![(3, way)]]);
+    write_raw_block_pbf(
+        &input,
+        false,
+        &["pbfhogg.SharedNodePins-v1"],
+        &[(false, block)],
+    );
+    let run = |args: &[&str]| {
+        CliInvoker::new(&invocation_scratch)
+            .args(args)
+            .arg("-o")
+            .arg(&output)
+            .arg(&input)
+    };
+    run(&["cat", "--repair"])
+        .assert_refused("cannot be described by one index")
+        .assert_stderr_contains("pbfhogg cat --repair --clean uid ");
+    run(&["sort", "--distrust-metadata"]).assert_refused("appears twice with data");
+    assert!(!output.exists());
+    run(&["cat", "--repair", "--clean", "uid"]).assert_success();
+    CliInvoker::new(&invocation_scratch)
+        .args(["check", "--index", "--ids"])
+        .arg(&output)
+        .assert_success();
+}
+
+/// What a blob header holds already leaves less room for what `cat` adds. The
+/// list of tag keys goes first, with a warning, and without room for the
+/// indexdata the run is refused. `cat --reindex` does the same.
+#[test]
+fn a_full_blob_header_loses_its_tag_keys_and_then_refuses() {
+    use crate::common::adversarial::{append_to_blob_header, locate_blobs};
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let mut bb = pbfhogg::write::BlockBuilder::new();
+    bb.add_node(1, 0, 0, [("name", "a")], None);
+    let nodes = bb.take().expect("take").expect("block").to_vec();
+    write_raw_block_pbf(&input, false, &[], &[(false, nodes)]);
+    let bytes = std::fs::read(&input).expect("read");
+    let write_padded = |pad: usize| {
+        let mut field = Vec::new();
+        pb::bytes(&mut field, 15, &vec![7; pad]);
+        std::fs::write(&input, append_to_blob_header(&bytes, 1, &field)).expect("write");
+    };
+    for reindex in [&[][..], &["--reindex"]] {
+        let cat = || {
+            CliInvoker::new(&invocation_scratch)
+                .arg("cat")
+                .args(reindex)
+                .args(["-O", "-o"])
+                .arg(&output)
+                .arg(&input)
+        };
+        let header_len = || {
+            let bytes = std::fs::read(&output).expect("read");
+            let frame = locate_blobs(&bytes)[1];
+            frame.header_end - frame.header_start
+        };
+        let warning = "1 output blobs lost their tag skip-index";
+        write_padded(60_000);
+        cat().assert_success().assert_stderr_lacks(warning);
+        assert_eq!(data_blob_header_field(&output, 4), vec![true]);
+        // Fill the header up to the last byte below 64 KiB, tag keys included.
+        // It has no room for them once the pad has one byte more.
+        let full = 60_000 + 65_535 - header_len();
+        write_padded(full);
+        cat().assert_success().assert_stderr_lacks(warning);
+        assert_eq!(header_len(), 65_535);
+        write_padded(full + 1);
+        cat().assert_success().assert_stderr_contains(warning);
+        assert_eq!(data_blob_header_field(&output, 4), vec![false]);
+        assert_eq!(data_blob_header_field(&output, 2), vec![true]);
+        assert_eq!(data_blob_header_field(&output, 15), vec![true]);
+        // The same for the indexdata alone.
+        let full = full + 1 + 65_535 - header_len();
+        write_padded(full);
+        cat().assert_success().assert_stderr_contains(warning);
+        assert_eq!(header_len(), 65_535);
+        let kept = std::fs::read(&output).expect("read");
+        write_padded(full + 1);
+        cat().assert_refused("must be smaller than 65536");
+        assert_eq!(std::fs::read(&output).expect("read"), kept);
+    }
+}
+
+/// `cat` does not check what a copied header declares: a way blob without its
+/// way members gets indexdata and keeps lacking them, whether it is the first
+/// blob without indexdata or not, and the declaration is the input's. The full
+/// digest is what refuses such a file.
+#[test]
+fn cat_carries_a_declaration_it_does_not_check() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let block = |way: bool| {
+        let mut bb = pbfhogg::write::BlockBuilder::new();
+        if way {
+            bb.add_way(10, [("highway", "path")], &[1, 1], None);
+        } else {
+            bb.add_node(1, 0, 0, [], None);
+        }
+        bb.take().expect("take").expect("block").to_vec()
+    };
+    for (nodes_indexed, ways_indexed) in [(true, false), (false, true), (false, false)] {
+        write_raw_block_pbf(
+            &input,
+            false,
+            &["pbfhogg.WayMembers-v1"],
+            &[(nodes_indexed, block(false)), (ways_indexed, block(true))],
+        );
+        CliInvoker::new(&invocation_scratch)
+            .args(["cat", "-O", "-o"])
+            .arg(&output)
+            .arg(&input)
+            .assert_success();
+        assert!(crate::common::read_header(&output).has_way_members_v1());
+        assert_eq!(data_blob_header_field(&output, 5), vec![false, false]);
+        assert_eq!(data_blob_header_field(&output, 2), vec![true, true]);
+        CliInvoker::new(&invocation_scratch)
+            .args(["digest", "--form", "full"])
+            .arg(&output)
+            .assert_refused("WayMembers-v1");
+    }
+}
+
+/// `cat` keeps a blob header field it does not know when it adds indexdata, as
+/// `--reindex` does.
+#[test]
+fn cat_keeps_an_unknown_blob_header_field_when_it_adds_indexdata() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let mut bb = pbfhogg::write::BlockBuilder::new();
+    bb.add_node(1, 0, 0, [("name", "a")], None);
+    let nodes = bb.take().expect("take").expect("block").to_vec();
+    write_raw_block_pbf(&input, false, &[], &[(false, nodes)]);
+    let bytes = std::fs::read(&input).expect("read");
+    std::fs::write(&input, with_unknown_header_field(&bytes, 1)).expect("write");
+    CliInvoker::new(&invocation_scratch)
+        .args(["cat", "-o"])
+        .arg(&output)
+        .arg(&input)
+        .assert_success();
+    for field in [2, 4, 15] {
+        assert_eq!(
+            data_blob_header_field(&output, field),
+            vec![true],
+            "{field}"
         );
     }
 }
@@ -3192,7 +3376,16 @@ fn reindex_refuses_an_unindexable_block_and_the_lossy_modes() {
     let out = run_reindex(&input, &output);
     assert_eq!(out.status.code(), Some(2), "{}", out.stderr_str());
     out.assert_stderr_contains("cannot be described by one index");
+    out.assert_stderr_contains(&format!(
+        "pbfhogg sort --distrust-metadata {} -o sorted.osm.pbf",
+        input.display()
+    ));
     assert!(!output.exists());
+    CliInvoker::new(&invocation_scratch)
+        .args(["sort", "--distrust-metadata", "-o"])
+        .arg(dir.path().join("sorted.osm.pbf"))
+        .arg(&input)
+        .assert_success();
 
     let honest = dir.path().join("honest.osm.pbf");
     crate::common::write_test_pbf_sorted(&honest, &[], &[], &[]);

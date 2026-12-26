@@ -383,6 +383,7 @@ fn choose_nodes(
         "resolving way locations during export requires blob-level indexdata",
         host,
     )?;
+    let history = front.header()?.has_historical_information();
     drop(front);
     let store = StoreRequest {
         indexed,
@@ -393,13 +394,13 @@ fn choose_nodes(
     };
     match choose_store(input, &store, &ChosenWayRefs(request), host)? {
         StoreChoice::Ready(nodes, _) => Ok(nodes),
-        StoreChoice::OverBudget(over) => Err(crate::error::new_error(
-            crate::ErrorKind::SparseExportOverBudget {
-                store_bytes: over.store_bytes,
-                extra_anon_bytes: over.extra_anon_bytes,
-                budget_bytes: over.budget_bytes,
-            },
-        )),
+        StoreChoice::OverBudget(over) => Err(crate::error::new_sparse_export_over_budget(
+            over.store_bytes,
+            over.extra_anon_bytes,
+            over.budget_bytes,
+            history,
+        )
+        .locate(crate::error::Location::in_file(input.path()))),
     }
 }
 
@@ -561,10 +562,12 @@ mod tests {
     /// A blob of `nodes`, each at latitude `10 * id` and longitude `id`, then
     /// one of ways for each of `ways`.
     fn write(path: &Path, nodes: &[i32], ways: &[&[Way<'_>]]) {
+        write_under(HeaderBuilder::new().sorted(), path, nodes, ways);
+    }
+
+    fn write_under(header: HeaderBuilder<'_>, path: &Path, nodes: &[i32], ways: &[&[Way<'_>]]) {
         let mut writer = PbfWriter::to_path_sync(path, Compression::None).unwrap();
-        writer
-            .write_header(&HeaderBuilder::new().sorted().build().unwrap())
-            .unwrap();
+        writer.write_header(&header.build().unwrap()).unwrap();
         let mut builder = BlockBuilder::new();
         for &id in nodes {
             builder.add_node(i64::from(id), 10 * id, id, [], None);
@@ -622,6 +625,26 @@ mod tests {
             assert_eq!(all_nodes, -1);
             assert!(output.is_empty(), "nothing is written before the refusal");
         }
+
+        // The error says what the way around the table has to know: which file,
+        // and whether it has history.
+        for declared in [false, true] {
+            let mut header = HeaderBuilder::new().sorted();
+            if declared {
+                header = header.historical();
+            }
+            write_under(header, &input, &[1], &[&[(100, PATH, &[1, 2, 3, 4])]]);
+            let error = run(1).0.err().unwrap();
+            assert_eq!(error.source_path(), Some(input.as_path()));
+            assert!(
+                matches!(
+                    error.kind(),
+                    crate::ErrorKind::SparseExportOverBudget { history, .. } if *history == declared
+                ),
+                "{error}"
+            );
+        }
+        write(&input, &[1], &[&[(100, PATH, &[1, 2, 3, 4])]]);
 
         // All 20 nodes would take 160 bytes, but the way needs four. The
         // others belong to a way without a tag.

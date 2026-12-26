@@ -2834,6 +2834,14 @@ fn advice(command: &Command, matches: &clap::ArgMatches) -> exit_code::Advice {
             .flatten()
             .is_some_and(|on| *on),
         distrust: distrust_advice(command, leaf),
+        repairing: matches!(command, Command::Cat { repair: true, clean, .. } if clean.is_empty()),
+        export_ignores_missing_nodes: matches!(
+            command,
+            Command::Export {
+                ignore_missing_nodes: true,
+                ..
+            }
+        ),
         history: match command {
             Command::AddLocationsToWays { .. } => Some("; pass --keep-untagged-nodes"),
             Command::TagsFilter { .. } => Some(
@@ -5793,7 +5801,100 @@ mod short_flag_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod advice_tests {
-    use super::{Cli, cli_command, element_cap_advice};
+    use super::{Cli, advice, cli_command, element_cap_advice};
+
+    /// An export too large for the memory names a first command that parses and
+    /// has the switches the file asks for: history needs its nodes kept, and what the export was told
+    /// of missing nodes holds for the lookup of all.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // fixture files in test scratch, not operator input
+    fn an_export_over_budget_names_a_first_command_with_the_right_switches() {
+        use pbfhogg::host::{
+            Diagnostics, Executor, Fixed, Host, Invocation, NoProcessActions, PageCachePolicy,
+        };
+        use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
+
+        let dir = pbfhogg_test_scratch::scratch();
+        let input = dir.path().join("in.osm.pbf");
+        for (history, ignore) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut header = HeaderBuilder::new().sorted();
+            if history {
+                header = header.historical();
+            }
+            let mut writer = PbfWriter::new(
+                std::fs::File::create(&input).expect("create"),
+                pbfhogg::Compression::None,
+            );
+            writer
+                .write_header(&header.build().expect("header"))
+                .expect("write header");
+            let mut block = BlockBuilder::new();
+            block.add_node(1, 0, 0, [], None);
+            let nodes = block.take().expect("block").expect("nonempty").to_vec();
+            writer.write_primitive_block(&nodes).expect("nodes");
+            block.add_way(1, [("highway", "path")], &[1, 1], None);
+            let ways = block.take().expect("block").expect("nonempty").to_vec();
+            writer.write_primitive_block(&ways).expect("ways");
+            writer.flush().expect("flush");
+            drop(writer);
+
+            let host = Host {
+                diagnostics: Diagnostics::discard(),
+                process: std::sync::Arc::new(NoProcessActions),
+                resources: std::sync::Arc::new(Fixed {
+                    parallelism: std::num::NonZeroUsize::new(2),
+                    // One byte more than what is never judged.
+                    memory_available: Some((3 << 30) + 1),
+                }),
+                page_cache: PageCachePolicy::Keep,
+                executor: Executor::Pool(std::sync::Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(2)
+                        .build()
+                        .expect("test executor pool"),
+                )),
+                invocation: Invocation::new(),
+            };
+            let error = pbfhogg::geojson::locate_and_export_ways(
+                input.as_path(),
+                &mut Vec::new(),
+                pbfhogg::scratch::RunScratch::create(dir.path(), &host).expect("scratch"),
+                &pbfhogg::geojson::LocateAndExportWaysOptions::default(),
+                &host,
+            )
+            .expect_err("no table fits");
+
+            let mut argv = vec!["pbfhogg", "export", "-t", "way", "--resolve-way-locations"];
+            argv.extend(["in.osm.pbf", "-o", "out"]);
+            if ignore {
+                argv.push("--ignore-missing-nodes");
+            }
+            let matches = cli_command().try_get_matches_from(argv).expect("parses");
+            let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).expect("parses");
+            let hint = super::output_hint(&error, &advice(&cli.command, &matches))
+                .expect("the refusal has advice");
+
+            let command = hint
+                .lines()
+                .find_map(|line| line.strip_prefix("  "))
+                .expect("a command on a line of its own");
+            assert!(command.contains(&input.display().to_string()), "{command}");
+            let words: Vec<&str> = command.split(' ').collect();
+            assert_eq!(
+                words.contains(&"--keep-untagged-nodes"),
+                history,
+                "{command}"
+            );
+            assert_eq!(
+                words.contains(&"--ignore-missing-nodes"),
+                ignore,
+                "{command}"
+            );
+            cli_command()
+                .try_get_matches_from(words)
+                .unwrap_or_else(|e| panic!("{command}:\n{}", e.render()));
+        }
+    }
 
     fn element_cap(argv: &[&str]) -> Option<&'static str> {
         let matches = cli_command()

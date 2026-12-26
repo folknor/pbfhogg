@@ -421,9 +421,7 @@ fn repair_decoded_frame(
 /// The frames of a validated block plain `cat` would not copy whole: an
 /// unindexed blob (`merged` is `None`), or a repaired one, indexed or not.
 /// Either is scanned for its index; one no single index describes is
-/// rebuilt, as plain `cat` rebuilds it. An unindexed way blob under a
-/// declared `WayMembers-v1` is refused, as plain `cat` refuses it: its
-/// header carries no field 5 to keep.
+/// rebuilt, as plain `cat` rebuilds it.
 fn unindexed(
     frame: &RawBlobFrame,
     payload: Cow<'_, [u8]>,
@@ -447,9 +445,6 @@ fn unindexed(
             merged,
         });
     };
-    if frame.index().is_none() && declared.way_members && index.kind == crate::ElementKind::Way {
-        return Err(declared.broken_by_unindexed_way_blob("adding its indexdata"));
-    }
     let tagdata = tagdata
         .as_ref()
         .and_then(crate::blob_meta::TagIndex::serialize);
@@ -470,15 +465,19 @@ fn unindexed(
             &index.serialize(),
             tagdata.as_deref(),
             header_buf,
+            metrics,
         )?
         .0
     } else {
-        crate::writer::reframe_raw_with_index(
+        super::reindex::reframe_preserving(
+            frame.header_bytes(),
             frame.blob_bytes(),
             &index.serialize(),
             tagdata.as_deref(),
+            header_buf,
             metrics,
         )?
+        .0
     };
     Ok(Repaired {
         frames: vec![bytes],

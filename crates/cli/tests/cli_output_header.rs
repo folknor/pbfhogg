@@ -1509,16 +1509,18 @@ fn filters_refuse_a_selected_way_without_the_declared_coordinates() {
     }
 }
 
-/// The raw-copying paths decide their header from the first data blob's
-/// indexdata. A later way blob without indexdata would go through a branch
-/// that drops what the header already promised, so the run refuses it
-/// instead of writing a header that lies.
+/// Plain `cat` gives a blob indexdata and keeps the rest of its header, the way
+/// members among it, so whichever blobs lack indexdata, the output holds and
+/// declares all that the input does. `cat --type` encodes such a blob anew,
+/// without what the header has promised by then. It refuses that, and the advice
+/// it gives can be followed.
 #[test]
 fn an_unindexed_way_blob_cannot_break_a_declared_enrichment() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     let fx = Fx::new(&[Fixture::Prepass]);
     let input = fx.path(Fixture::Prepass);
     let bytes = std::fs::read(&input).unwrap();
+    let source = read_contents(&input);
     let way_blob = BlobReader::from_path(&input)
         .unwrap()
         .position(|blob| {
@@ -1528,27 +1530,49 @@ fn an_unindexed_way_blob_cannot_break_a_declared_enrichment() {
             )
         })
         .unwrap();
+    let blobs = crate::common::adversarial::locate_blobs(&bytes).len();
+    let strip = |frames: &[usize]| {
+        frames.iter().fold(bytes.clone(), |bytes, &frame| {
+            crate::common::adversarial::strip_blob_header_fields(&bytes, frame, &[2])
+        })
+    };
+    let every: Vec<usize> = (1..blobs).collect();
     let mixed = fx.dir.path().join("mixed.osm.pbf");
-    std::fs::write(
-        &mixed,
-        crate::common::adversarial::mutate_blob_header_indexdata(&bytes, way_blob, Vec::clear),
-    )
-    .unwrap();
-    for extra in [&[][..], &["-t", "way"][..]] {
-        let (args, outputs) = simple(&fx, "cat", std::slice::from_ref(&mixed), extra);
-        let out = CliInvoker::new(&invocation_scratch).args(&args).run();
-        assert_eq!(
-            out.status.code(),
-            Some(EXIT_FAILED),
-            "cat {extra:?} wrote a way blob without the enrichment its header declared"
-        );
-        assert!(
-            out.stderr_str().contains("without indexdata"),
-            "stderr:\n{}",
-            out.stderr_str()
-        );
-        assert!(!outputs[0].exists());
+    for frames in [&[way_blob][..], &[1], &every] {
+        std::fs::write(&mixed, strip(frames)).unwrap();
+        for extra in [&[][..], &["--repair"]] {
+            let (args, outputs) = simple(&fx, "cat", std::slice::from_ref(&mixed), extra);
+            let out = CliInvoker::new(&invocation_scratch)
+                .args(&args)
+                .assert_success();
+            assert!(
+                !out.stderr_str().contains("does not declare"),
+                "{frames:?} {extra:?}: {}",
+                out.stderr_str()
+            );
+            let h = read_header(&outputs[0]);
+            assert!(
+                h.has_locations_on_ways() && h.has_way_members_v1() && h.has_shared_node_pins_v1(),
+                "{frames:?} {extra:?}: {:?}",
+                h.optional_features()
+            );
+            let c = read_contents(&outputs[0]);
+            assert_eq!(c.way_blob_members, source.way_blob_members, "{frames:?}");
+            assert_eq!(c.pins, source.pins, "{frames:?}");
+            CliInvoker::new(&invocation_scratch)
+                .args(["check", "--index"])
+                .arg(&outputs[0])
+                .assert_success();
+        }
     }
+
+    std::fs::write(&mixed, strip(&[way_blob])).unwrap();
+    let (args, outputs) = simple(&fx, "cat", std::slice::from_ref(&mixed), &["-t", "way"]);
+    CliInvoker::new(&invocation_scratch)
+        .args(&args)
+        .assert_refused("without indexdata")
+        .assert_stderr_contains(&format!("pbfhogg cat {} -o", mixed.display()));
+    assert!(!outputs[0].exists());
 }
 
 /// A cutoff before the input's replication state lowers the timestamp and

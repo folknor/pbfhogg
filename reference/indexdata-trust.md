@@ -316,10 +316,14 @@ cannot say which of them takes the file: a decoded element of another kind can
 be all that a mislabelled blob holds, or one of several kinds. `cat --reindex`
 copies the data as it is and refuses a blob that no index describes (mixed
 kinds, or no element). `sort --distrust-metadata` encodes the first anew,
-leaves out the second, and puts the file in order. Where the command itself has `--distrust-metadata` for
+leaves out the second, and puts the file in order. Where that means encoding a
+blob with ways anew, the two prepass features are no longer declared for the
+whole output (`header.way_metadata_loss`), and the advice says so. Where the command itself has `--distrust-metadata` for
 the part that met the false claim (`inspect --show`, `tags-filter`, `sort`), the
 advice names that too. The advice for a partially indexed file is plain `cat`,
-and these two for a file that plain `cat` refuses.
+and `sort --distrust-metadata` for a file that plain `cat` refuses. Plain `cat`
+and `cat --reindex` refuse for the same reason, a blob that no index describes
+(`ErrorKind::NotIndexable`), so each refusal's advice is that one command.
 
 ### The remedy for `Unsorted`
 
@@ -515,6 +519,11 @@ ID-bitset callers take the bound from `IdSet::file_bounded_max_id`.
   `check --index` and `check --ids` over every kind (without `-t`), the claimed
   ranges of blobs cannot establish an order violation in `diff`. The header
   must declare `Sort.Type_then_ID` besides, which neither check asks for.
+  `diff --format osc` orders blobs by the same guard. `apply-changes` places the
+  blobs it copies undecoded by their claimed ranges too, and refuses such a file
+  as unsorted when the output would go backwards; a blob it decodes is held to
+  its claim, and refused as false indexdata. Each says that the indexdata can be
+  what is wrong, and publishes nothing.
 
 How `check --index` is built, so its verdict means what it says:
 
@@ -653,15 +662,17 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   comes first when the first data blob is unindexed; behind an indexed one
   the partial refusal comes first. Each way, the run fails and the advice
   is `pbfhogg cat` first. `crates/cli/tests/cli_input_contract.rs` pins both orders.
-- **`cat`'s own refusals are not about indexing** but about way
-  enrichments the header already declared and a re-encode would break:
-  `--type` refuses an unindexed blob that yields ways, and plain `cat` a
-  way in an unindexed block no single index describes under a declared
-  `WayMembers-v1`, or one carrying pins under a declared
-  `SharedNodePins-v1`. `--dedupe` declares its output from what it writes,
-  so it refuses neither. Its first-blob probes decide only whether
-  `--type` or `--dedupe` needs `--force` and, under a declared way
-  enrichment, which way declaration the output header makes.
+- **`cat`'s own refusals** are about way enrichments the header already
+  declared and a re-encode would break. `--type` refuses an unindexed blob
+  that yields ways behind an indexed first blob, as a partially indexed file,
+  for which plain `cat` is the remedy. Plain `cat` indexes a blob that one
+  index describes under its own header, every field but indexdata and tagdata
+  kept, so it drops no way enrichment there. It refuses, as `NotIndexable`, a way in an unindexed block no single
+  index describes under a declared `WayMembers-v1`, or one carrying pins under
+  a declared `SharedNodePins-v1`. `--dedupe` declares its output from what it
+  writes, so it refuses neither. The first-blob probes of `cat` decide only
+  whether `--type` or `--dedupe` needs `--force` and, for `--type` under a
+  declared way enrichment, which way declaration the output header makes.
 - **What a command does with a wholly unindexed file** - refuse and offer
   `--force`, refuse with no escape, fall back, or verify - is per command.
   The user-facing statement is the "Proceeding without indexdata" section

@@ -1152,6 +1152,8 @@ impl<S: LeaseSource> Frames<S> {
         self.read_leased(false)
     }
 
+    /// [`Self::next_leased`] with the prefix and the `BlobHeader`, for a frame
+    /// that is copied whole or under a header rebuilt from its own.
     #[cfg(feature = "linux-direct-io")]
     pub(crate) fn next_leased_with_envelope(&mut self) -> Result<Option<LeasedFrame>> {
         self.read_leased(true)
@@ -1171,7 +1173,7 @@ impl<S: LeaseSource> Frames<S> {
             len
         });
         self.complete_payload(pending, got)?;
-        let envelope = if keep_envelope && header.header.indexdata.is_some() {
+        let envelope = if keep_envelope {
             let mut bytes = Vec::with_capacity(header.payload_offset());
             self.append_envelope(&header, &mut bytes);
             backing_capacity += bytes.capacity();
@@ -1502,7 +1504,7 @@ impl RawBlobFrame {
 /// A frame whose Blob payload is shared bytes rather than part of an owned
 /// frame buffer: what [`Frames::next_leased`] delivers. It carries the
 /// header claims a [`RawBlobFrame`] carries and can retain the original
-/// envelope for indexed passthrough.
+/// envelope for passthrough.
 pub(crate) struct LeasedFrame {
     #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
     pub(crate) envelope: bytes::Bytes,

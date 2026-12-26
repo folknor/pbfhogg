@@ -1105,6 +1105,127 @@ fn a_false_range_passes_the_id_check_and_is_refused_by_diff() {
     }
 }
 
+/// A change in `dir` that creates node `id`.
+fn write_create(dir: &Path, id: i64) -> std::path::PathBuf {
+    let osc = dir.join(format!("{id}.osc"));
+    let change = format!(
+        r#"<osmChange version="0.6"><create><node id="{id}" lat="4" lon="4" version="1"/></create></osmChange>"#
+    );
+    std::fs::write(&osc, change).expect("write");
+    osc
+}
+
+/// `apply-changes` and `diff --format osc` place blobs by the ranges they claim
+/// too. On a file whose elements are in order and whose claims are not, each
+/// refuses, says that the claims may be what is wrong, names the file, and leaves
+/// the output that was there.
+#[test]
+fn a_false_range_ends_an_apply_and_a_derive_without_an_output() {
+    use crate::common::adversarial::{forge_indexdata_range, mutate_blob_payload};
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let honest = dir.path().join("honest.osm.pbf");
+    let input = dir.path().join("in.osm.pbf");
+    let nodes = [10, 20].map(|id| generate_nodes(1, id).remove(0));
+    write_multi_block_test_pbf(&honest, &nodes, &[], &[], 1);
+    let bytes = std::fs::read(&honest).expect("read");
+    let holding = forge_indexdata_range(&bytes, 2, 5, 5, Some(1));
+    let empty = mutate_blob_payload(&holding, 2, |payload| {
+        *payload = vec![0x0a, 0x02, 0x0a, 0x00];
+    });
+    let kept = dir.path().join("kept.osc");
+    let change = |id: i64| write_create(dir.path(), id);
+    let refused = |args: &[&std::ffi::OsStr], names: &std::path::Path| {
+        std::fs::write(&kept, "kept").expect("write");
+        let out = CliInvoker::new(&invocation_scratch)
+            .args(args)
+            .arg("-O")
+            .arg("-o")
+            .arg(&kept)
+            .run();
+        let stderr = out.stderr_str().clone();
+        assert_eq!(
+            out.status.code(),
+            Some(crate::invoker::EXIT_FAILED),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(std::fs::read(&kept).expect("read"), b"kept", "{args:?}");
+        assert!(
+            stderr.contains(&format!("in {}", names.display())),
+            "{args:?}: {stderr}"
+        );
+        stderr
+    };
+    for (bytes, found) in [
+        (&holding, "1 node elements with ids 20..=20"),
+        (&empty, "no element"),
+    ] {
+        std::fs::write(&input, bytes).expect("write");
+        // Past every claim, so that both blobs are copied undecoded.
+        for jobs in ["1", "2"] {
+            let stderr = refused(
+                &[
+                    "apply-changes".as_ref(),
+                    "-j".as_ref(),
+                    jobs.as_ref(),
+                    input.as_ref(),
+                    change(99).as_ref(),
+                ],
+                &input,
+            );
+            assert!(
+                stderr.contains("refusing to write an unsorted PBF"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("or the indexdata of one is wrong"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("holding id"), "nobody looked: {stderr}");
+            assert!(
+                stderr.contains(&format!("--distrust-metadata {} -o", input.display())),
+                "{stderr}"
+            );
+        }
+        // Inside the false claim, so that its blob is decoded.
+        let stderr = refused(
+            &["apply-changes".as_ref(), input.as_ref(), change(5).as_ref()],
+            &input,
+        );
+        assert!(
+            stderr.contains("with ids 5..=5 but the decoded blob"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(found), "{found}: {stderr}");
+        for (old, new) in [(&input, &honest), (&honest, &input), (&input, &input)] {
+            let stderr = refused(
+                &[
+                    "diff".as_ref(),
+                    "--format".as_ref(),
+                    "osc".as_ref(),
+                    old.as_ref(),
+                    new.as_ref(),
+                ],
+                &input,
+            );
+            assert!(stderr.contains("according to its indexdata"), "{stderr}");
+        }
+        // The repair that both advise takes the file.
+        let repaired = dir.path().join("repaired.osm.pbf");
+        CliInvoker::new(&invocation_scratch)
+            .args(["sort", "--distrust-metadata", "-O", "-o"])
+            .arg(&repaired)
+            .arg(&input)
+            .assert_success();
+        CliInvoker::new(&invocation_scratch)
+            .args(["apply-changes", "-O", "-o"])
+            .arg(&kept)
+            .arg(&repaired)
+            .arg(change(99))
+            .assert_success();
+    }
+}
+
 /// Indexdata that no blob can be true to counts as none for whoever reads the
 /// file, but the check still says what it claims and in what it is wrong.
 #[test]
@@ -1280,8 +1401,12 @@ fn the_advice_for_a_partial_index_has_a_way_out() {
         .arg(&input)
         .run();
     for stderr in [refused.stderr_str(), stopped.stderr_str()] {
-        for part in ["pbfhogg cat ", "cat --reindex", "sort --distrust-metadata"] {
+        for part in ["pbfhogg cat ", "sort --distrust-metadata"] {
             assert!(stderr.contains(part), "{part}:\n{stderr}");
         }
+        assert!(
+            !stderr.contains("--reindex"),
+            "it refuses the same blobs:\n{stderr}"
+        );
     }
 }

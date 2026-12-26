@@ -17,6 +17,7 @@ fn kind_id(kind: &ErrorKind) -> &'static str {
         ErrorKind::MissingFeature(_) => "missing_feature",
         ErrorKind::UnsupportedRequiredFeature(_) => "unsupported_required_feature",
         ErrorKind::MissingIndexdata { .. } => "missing_indexdata",
+        ErrorKind::NotIndexable { .. } => "not_indexable",
         ErrorKind::Unsorted { .. } => "unsorted",
         ErrorKind::HistoryNotAccepted { .. } => "history_not_accepted",
         ErrorKind::IndexdataMismatch { .. } => "indexdata_mismatch",

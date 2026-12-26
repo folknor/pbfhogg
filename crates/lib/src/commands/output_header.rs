@@ -10,7 +10,9 @@
 //! every header field from those facts and the input headers by one rule,
 //! written out in `docs/cli/commands.md` "Output header".
 //!
-//! The rule is that a header never claims more than the output contains:
+//! The rule is that a header never claims more than the output contains, given
+//! that the input headers are true. A command that copies way blobs carries
+//! their declarations and does not check them:
 //!
 //! - `Sort.Type_then_ID` only when the output is in that order.
 //! - `LocationsOnWays`, `pbfhogg.WayMembers-v1`, `pbfhogg.SharedNodePins-v1`
@@ -56,7 +58,6 @@ pub(crate) enum Order {
 /// |---|---|---|---|
 /// | `Reencoded`, `Stripped` | no | no | no |
 /// | `ReencodedWithLocations` | if every input | no | no |
-/// | `PayloadsCopied` | if every input | if the one input | no |
 /// | `BlobsCopied` | if every input | if the one input | if the one input |
 /// | `Located` | yes | if `prepass` | if `prepass` |
 ///
@@ -84,29 +85,17 @@ pub(crate) enum Ways {
     /// not declared. Renumber carries field 20 bytes undeclared, which
     /// ADR-0007 leaves non-authoritative.
     ReencodedWithLocations,
-    /// Every way payload is copied byte for byte, but some way blob headers
-    /// are rebuilt (indexdata added to an unindexed blob), which drops field 5.
-    PayloadsCopied,
-    /// Every way blob is copied whole: payload and `BlobHeader`.
+    /// No way loses an enrichment that the output declares. Most often its blob
+    /// is copied: the payload (or that with its metadata repaired) and the
+    /// `BlobHeader`, of which at most the index, the tag keys and the size are
+    /// replaced, so that field 5 still describes the ways. A command that
+    /// encodes a way anew here writes its inline coordinates, and refuses the
+    /// way if a prepass feature is declared that it cannot write (`cat`, for a
+    /// blob that no index describes).
     BlobsCopied,
     /// add-locations-to-ways: every way gets inline coordinates, and the
     /// prepass fields when injected.
     Located { prepass: bool },
-}
-
-impl Ways {
-    /// The variant for a blob-copying command that knows, before it writes
-    /// the header, whether any way blob is decoded and re-encoded and whether
-    /// any is reframed.
-    pub(crate) fn from_copy(any_way_rewritten: bool, any_way_reframed: bool) -> Self {
-        if any_way_rewritten {
-            Self::Reencoded
-        } else if any_way_reframed {
-            Self::PayloadsCopied
-        } else {
-            Self::BlobsCopied
-        }
-    }
 }
 
 /// The output's bounding box.
@@ -217,13 +206,11 @@ impl Declared {
 
     /// The error for a blob that would break a declaration already written.
     ///
-    /// Commands that copy blobs raw decide their header from a first-blob
-    /// indexdata probe. A later way blob without indexdata goes through a
-    /// branch that rebuilds its header or re-encodes it, which would leave a
-    /// way blob without the enrichment the header promised. Refusing is
-    /// conservative (the re-encoded blob might not have needed it), but a
-    /// successful output never lies.
-    pub(crate) fn broken_by_unindexed_way_blob(self, what: &str) -> Error {
+    /// `cat --type` decides its header from a first-blob indexdata probe, and
+    /// encodes a later way blob without indexdata anew, without the enrichment
+    /// that the header promised. Such a file is indexed in part, and the error
+    /// says so: plain `cat`, which keeps the enrichment, indexes the rest.
+    pub(crate) fn broken_by_unindexed_way_blob(self) -> Error {
         let features = [
             (self.locations_on_ways, HeaderBlock::LOCATIONS_ON_WAYS),
             (self.way_members, HeaderBlock::WAY_MEMBERS_V1),
@@ -234,11 +221,9 @@ impl Declared {
         .map(|(_, name)| *name)
         .collect::<Vec<_>>()
         .join(", ");
-        Error::invalid_data(format!(
-            "a way blob without indexdata follows an indexed first blob, and {what} \
-             would drop {features} from it after the output header already declared \
-             them. Give every blob of the input indexdata, or none, or strip \
-             the enrichment from it, and rerun"
+        crate::error::new_partial_indexdata(format!(
+            "a way blob without indexdata follows an indexed first blob, and re-encoding it \
+             would drop {features} from it after the output header already declared them"
         ))
     }
 }
@@ -275,14 +260,14 @@ pub(crate) fn build(
         },
         locations_on_ways: match facts.ways {
             Ways::Reencoded | Ways::Stripped => false,
-            Ways::ReencodedWithLocations | Ways::PayloadsCopied | Ways::BlobsCopied => {
+            Ways::ReencodedWithLocations | Ways::BlobsCopied => {
                 all(HeaderBlock::has_locations_on_ways)
             }
             Ways::Located { .. } => true,
         },
         shared_node_pins: match facts.ways {
             Ways::Reencoded | Ways::Stripped | Ways::ReencodedWithLocations => false,
-            Ways::PayloadsCopied | Ways::BlobsCopied => one(HeaderBlock::has_shared_node_pins_v1),
+            Ways::BlobsCopied => one(HeaderBlock::has_shared_node_pins_v1),
             Ways::Located { prepass } => prepass,
         },
         way_members: match facts.ways {
@@ -585,10 +570,8 @@ mod tests {
         check(&one, Ways::Reencoded, (false, false, false));
         check(&one, Ways::Stripped, (false, false, false));
         check(&one, Ways::ReencodedWithLocations, (true, false, false));
-        check(&one, Ways::PayloadsCopied, (true, true, false));
         check(&one, Ways::BlobsCopied, (true, true, true));
         check(&two, Ways::BlobsCopied, (true, false, false));
-        check(&two, Ways::PayloadsCopied, (true, false, false));
         let plain = [header(HeaderBuilder::new())];
         check(
             &plain,

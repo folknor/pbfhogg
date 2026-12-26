@@ -307,15 +307,6 @@ points (2026-12-25); read from source.
 - The "Orphan references" part of the module doc of `commands/renumber/mod.rs`
   speaks of every relation member whose target is absent. A member of an
   unknown type is passed through and not counted (`wire_rewrite.rs`).
-- `reference/indexdata-trust.md`, on `cat`'s own refusals, says plain `cat`
-  refuses under a declared `WayMembers-v1` a way in an unindexed block that no
-  single index describes. It also refuses a single-kind way blob without
-  indexdata there, when it comes to add the indexdata (`commands/cat/mod.rs`).
-- ADR-0007 says a command declares the two `pbfhogg.*` prepass features only
-  where every way blob is copied whole. `Ways::PayloadsCopied`
-  (`commands/output_header.rs`) also keeps `SharedNodePins-v1` where payloads
-  are copied and blob headers rebuilt, as `docs/cli/commands.md` "Output
-  header" says.
 - Two doc comments are stacked on `reserve_pass0_sets`
   (`way_locations/mod.rs`): the first sizes the sets from the node blobs'
   claimed highest ID, the second says from the file length alone, which is what
@@ -752,46 +743,6 @@ Reported by: the implementer of keeping the result of an unsynced publication
   `commands/altw/passthrough.rs`) a failed read has the context "node pass
   pread". Whether a user should see that phrase was not looked at.
 
-## CMD-192 - The advice for an export too large omits what history needs
-
-Reported by: the scout of keeping the result of an unsynced publication
-(2026-12-26). Unverified, read from source, not run.
-
-For `SparseExportOverBudget` the command line advises to run
-`add-locations-to-ways` first (`crates/cli/src/exit_code.rs`). If the file
-declares history, that command refuses it without `--keep-untagged-nodes`,
-which the advice does not say. Takes a file with history and ways whose nodes
-do not fit the memory.
-
-## CMD-193 - A false or missing index can leave a user without the repair
-
-Reported by: the implementer of taking impossible indexdata for none
-(2026-12-26); read from source, not run.
-
-- If the header declares `pbfhogg.WayMembers-v1` and a blob of ways has no
-  indexdata, plain `cat` refuses (`Declared::broken_by_unindexed_way_blob` in
-  `commands/cat/mod.rs`), because the new frame would lack field 5 of the blob
-  header. The writer's `reframe_preserving` path, which `cat --reindex` uses,
-  copies that field; if plain `cat` used it for a blob that has the field, it
-  need not refuse. The text ("Give every blob of the input indexdata, or
-  none") names no command that works, and `cat --reindex` does. Takes a file
-  that pbfhogg made with way members and that lost or got false indexdata
-  since.
-- `cat --reindex` refuses a blob that no index describes with a plain
-  `InvalidData` (`commands/cat/reindex.rs`), and the command line adds no
-  advice. Somebody who starts there is not told of `sort
-  --distrust-metadata`; "cannot be reindexed without re-encoding it" only
-  hints at it.
-
-## CMD-194 - An unsupported exclusive publish converts to io::ErrorKind::Other
-
-Reported by: the implementer of taking impossible indexdata for none
-(2026-12-26). A question, not decided.
-
-`OutputError::ExclusivePublishUnsupported` becomes `io::ErrorKind::Other` in the
-conversion to `std::io::Error` (`crates/lib/src/error.rs`). The file system
-cannot do what was asked, so `Unsupported` would fit.
-
 ## CMD-195 - Ideas and theoretical edges of claimed counts
 
 Reported by: the implementer of taking impossible indexdata for none
@@ -810,27 +761,3 @@ Reported by: the implementer of taking impossible indexdata for none
   to 256 MiB, while a blob in a file may decompress to 32 MiB, and the bound on
   a claimed count goes by the second. It is right for every blob that can be in
   a file, but somebody who reads only `from_vec` could think it too low.
-
-## CMD-196 - The advised sort may drop way enrichments without saying so
-
-Reported by: the spar partner of taking impossible indexdata for none
-(2026-12-26). Unverified.
-
-`sort --distrust-metadata` may drop way members or shared node pins that the
-input's header declares, where it encodes a way blob anew. The advice for a
-false claim names it as the repair and says nothing of that. By reading, the
-output header then keeps only `LocationsOnWays` (`Plan::ways` in
-`commands/blob_merge.rs`), and `docs/cli/commands.md` says so; no diagnostic for
-the drop was found. Takes a file with these declarations and a blob of several
-kinds or none. To check: what a run writes and says.
-
-## CMD-197 - A false claim of same-kind order was not followed into all readers
-
-Reported by: the scout of taking impossible indexdata for none (2026-12-26),
-extending an observation of an earlier spar partner. Unverified, not run.
-
-`check --ids` judges elements and `diff` orders blobs by their claimed ranges,
-which is the stated contract. `apply-changes` also places its passthrough
-ranges by claims, though a worker can find the falsehood instead, and the
-indexed OSC derivation of `diff` uses the same blob cursor. What either does
-with a file that passes one judgement and fails the other was not tried.

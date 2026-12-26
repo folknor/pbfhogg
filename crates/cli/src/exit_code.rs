@@ -185,7 +185,19 @@ pub struct Advice {
     /// What to do with a file with history that the command line does not
     /// take.
     pub history: Option<&'static str>,
+    /// Whether the run repairs repeated metadata and copies the rest
+    /// (`cat --repair` without `--clean`). A blob it cannot index can then be one
+    /// that only the repair makes readable.
+    pub repairing: bool,
+    /// Whether an export that looks locations up was told to go on without the
+    /// nodes that the input does not have.
+    pub export_ignores_missing_nodes: bool,
 }
+
+/// What `sort --distrust-metadata` can cost, which its own run also warns of.
+const SORT_LOSS: &str = "If it has to encode a blob with ways anew, it drops the declarations of \
+     pbfhogg.WayMembers-v1 and pbfhogg.SharedNodePins-v1 for the whole output, and warns of each that \
+     the input has. It keeps LocationsOnWays if the input declares it";
 
 /// The two commands that repair false indexdata of `input`, a shell word:
 /// the one that keeps the data as it is, and the one that takes a file that the
@@ -198,7 +210,17 @@ pub(crate) fn repair_advice(input: &str) -> String {
          lists of tag keys from the data, which it copies as it is, but refuses a blob that no \
          indexdata can describe, such as one with several kinds of element or none. `pbfhogg \
          sort --distrust-metadata {input} -o sorted.osm.pbf` takes such a blob too, and puts \
-         the file in order"
+         the file in order. {SORT_LOSS}"
+    )
+}
+
+/// The one repair for a blob that no indexdata can describe.
+fn undescribable_advice(input: &str) -> String {
+    format!(
+        "`pbfhogg sort --distrust-metadata {input} -o sorted.osm.pbf` encodes the elements of such \
+         a blob anew, or leaves it out if it has none, and puts the file in order. It reads its \
+         input more than once: what came from a pipe has to be saved whole in a file first. \
+         {SORT_LOSS}"
     )
 }
 
@@ -206,9 +228,9 @@ pub(crate) fn repair_advice(input: &str) -> String {
 /// indexed file, refuses it.
 pub(crate) fn if_cat_refuses(input: &str) -> String {
     format!(
-        "If it refuses, because the header declares something about the ways that indexing a \
-         blob would drop: {}",
-        repair_advice(input)
+        "If it refuses, because a blob that no indexdata can describe has ways whose \
+         pbfhogg.WayMembers-v1 or pbfhogg.SharedNodePins-v1 it would drop: {}",
+        undescribable_advice(input)
     )
 }
 
@@ -233,6 +255,45 @@ fn input_word(error: &pbfhogg::Error, placeholder: &str) -> String {
         .map_or_else(|| placeholder.to_owned(), shell_word)
 }
 
+/// What to do with a file that holds a blob no indexdata can describe.
+fn not_indexable_advice(input: &str, repairing: bool) -> String {
+    let mut advice = format!(".\n\n{}.", undescribable_advice(input));
+    // Sort reads the input as it is, not as the repair left it.
+    if repairing {
+        advice.push_str(&format!(
+            "\n\nIf that refuses the file for metadata that --repair mends: `pbfhogg cat --repair \
+             --clean uid {input} -o repaired.osm.pbf` encodes everything anew. It drops the user \
+             IDs, or what else --clean names, the locations of ways, and both of these extensions."
+        ));
+    }
+    advice
+}
+
+/// How to export without a table of locations that the memory does not hold.
+fn locate_first_advice(input: &str, history: bool, ignore_missing_nodes: bool) -> String {
+    // A file with history is refused without the first. The second stands for
+    // what the export was told.
+    let keep = if history {
+        "--keep-untagged-nodes "
+    } else {
+        ""
+    };
+    let (ignore, or_missing) = if ignore_missing_nodes {
+        ("--ignore-missing-nodes ", "")
+    } else {
+        ("", ", or is missing")
+    };
+    format!(
+        ". The table can be smaller for fewer ways, which expressions or --properties can \
+         choose.\n\nOr give the ways their locations first:\n\n  pbfhogg add-locations-to-ways \
+         {keep}{ignore}{input} -o located.osm.pbf\n\nand run this export on located.osm.pbf \
+         without --resolve-way-locations, --tmp-dir and --ignore-missing-nodes. \
+         add-locations-to-ways has a --tmp-dir of its own. It looks up the nodes of all ways, not \
+         only of those to export, and fails if one is in the file with different \
+         coordinates{or_missing}."
+    )
+}
+
 /// The advice for one typed error, if this front end has any for it.
 fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
     use pbfhogg::ErrorKind;
@@ -252,6 +313,10 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
                  with:\n\n  pbfhogg check --index {input}"
             ))
         }
+        ErrorKind::NotIndexable { .. } => Some(not_indexable_advice(
+            &input_word(error, "input.osm.pbf"),
+            advice.repairing,
+        )),
         // One remedy for every Unsorted: a header without the sorted claim
         // sorts the same either way, and one whose claim the file
         // contradicts is copied unchanged by plain `sort`, which believes
@@ -259,7 +324,7 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
         ErrorKind::Unsorted { .. } => Some(format!(
             "\n\nSort the input first, decoding every blob rather than believing the header's \
              sort claim and the blobs' indexdata:\n\n  pbfhogg sort --distrust-metadata {} -o \
-             sorted.osm.pbf\n\nInspect metadata and element order with:\n\n  pbfhogg check --index --ids {}",
+             sorted.osm.pbf\n\n{SORT_LOSS}.\n\nInspect metadata and element order with:\n\n  pbfhogg check --index --ids {}",
             input_word(error, "input.osm.pbf"),
             input_word(error, "input.osm.pbf")
         )),
@@ -307,11 +372,11 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
             }
             Some(hint)
         }
-        ErrorKind::SparseExportOverBudget { .. } => Some(
-            ". Run add-locations-to-ways first, then run export on the resulting PBF \
-             without --resolve-way-locations."
-                .to_owned(),
-        ),
+        ErrorKind::SparseExportOverBudget { history, .. } => Some(locate_first_advice(
+            &input_word(error, "input.osm.pbf"),
+            *history,
+            advice.export_ignores_missing_nodes,
+        )),
         // Only a data blob's parts: an element cap cannot shrink the
         // OSMHeader, and a part added later earns the advice by being listed.
         ErrorKind::BlobTooLarge {

@@ -409,12 +409,14 @@ header follows from them.
   several inputs, and `degrade --unsort*`, are never declared sorted.
 - **`LocationsOnWays`, `pbfhogg.WayMembers-v1`, `pbfhogg.SharedNodePins-v1`**:
   declared only when every way blob written carries them, with a meaning that
-  still holds for the output. A command that copies every way blob whole
-  (payload and `BlobHeader`) keeps each one its input declares; one that
-  copies payloads but rebuilds some blob headers (to add indexdata) keeps
-  `LocationsOnWays` and `SharedNodePins-v1` and drops `WayMembers-v1` (field
-  5 lives in the `BlobHeader`); one that re-encodes ways with their
-  coordinates keeps `LocationsOnWays` only; one that re-encodes ways
+  still holds for the output, given that the input's declarations are true. A
+  command that copies every way blob (its payload, and all of its `BlobHeader`
+  but indexdata and tagdata, which it can replace) keeps each one its input
+  declares. It carries them and does not check them, so an output declares
+  nothing false that its input does not; `digest --form full` refuses a file
+  whose declared prepass fields are malformed, or that lacks field 5 on a way
+  blob. A command that
+  re-encodes ways with their coordinates keeps `LocationsOnWays` only; one that re-encodes ways
   otherwise keeps none. `sort` and `cat --dedupe` re-encode a rewritten way
   with its coordinates when every input declares `LocationsOnWays`, and
   refuse a rewritten way that has refs but no coordinates there, since the
@@ -493,15 +495,18 @@ field for field - writing program, custom features, unknown required
 features and unknown fields included - with the bbox removed under `--strip-bbox` and each override
 replacing only its own field.
 
-A command that copies blobs raw decides its header from the first data blob's
-indexdata (`cat`, `cat --type`, `getid --invert`); `sort` and `cat --dedupe`
-decide from their complete blob index. If a later way blob without indexdata
-would have to go through a branch that drops a declared enrichment, the run
-fails with an error rather than write a header that lies.
+`cat --type` and `getid --invert` decide their header from the first data
+blob's indexdata; `sort` and `cat --dedupe` decide from their complete blob
+index. If a later way blob without indexdata would have to go through a branch
+of `cat --type` that drops a declared enrichment, the run fails with the
+missing-indexdata error rather than write a header that lies. Plain `cat` keeps
+the enrichments whichever blobs have indexdata, so it is the way out. The one
+loss of them it refuses is in a blob that no index can describe, whose ways it
+would have to encode anew (see [cat](#cat)).
 
 | Command | Order | Way enrichment kept |
 |---|---|---|
-| `cat` (one input) | input's | all; `pbfhogg.WayMembers-v1` only when the first data blob carries indexdata |
+| `cat` (one input) | input's | all |
 | `cat` (several inputs) | not sorted | `LocationsOnWays` when every input declares it |
 | `cat --type` (one or two types) | as `cat` | as `cat`, none when the first data blob of an input carries no indexdata |
 | `cat --clean` | input's | none |
@@ -1530,7 +1535,8 @@ more than one element field, or kinds mixed across groups) is refused (exit
 2, nothing published) rather than left unindexed, which would make the
 output partially indexed, or re-encoded, which is not lossless; such a file
 is repaired by [`sort --distrust-metadata`](#sort), which encodes such a block
-anew, or leaves it out if it has no element, and puts the file in order. A rebuilt header that would reach
+anew, or leaves it out if it has no element, and puts the file in order. The
+error's advice names it, and what it costs a file with prepass features. A rebuilt header that would reach
 the 64 KiB `BlobHeader` limit is written without its tag index, as the
 writer does, and refused if it still would. It takes exactly one input and
 is refused with `--type`, `--clean`, `--dedupe`, `--force`, `--generator` and
@@ -1581,8 +1587,10 @@ pbfhogg cat [OPTIONS] --output <OUTPUT> <FILES>...
 | `--output-header <K=V>` | Set output header fields (repeatable) |
 
 **Blocks no single index describes.** Plain `cat` copies an indexed blob
-whole and an unindexed blob's payload unchanged, rebuilding only its blob
-header to add indexdata (which drops any field 5 the header carried). The
+whole and an unindexed blob's payload unchanged. The blob header of the
+second gets indexdata and tagdata and keeps every other field, the
+`WayMembers-v1` field 5 and unknown fields included, as under `--reindex`: a
+header without room for the indexdata beside them is refused. The
 exception is an unindexed blob whose block no single index can describe (no
 elements, a group carrying more than one element field, kinds changing
 across groups); an indexed blob is never scanned, so it passes through
@@ -1603,6 +1611,10 @@ unknown fields it carried. A `Note:` line says how many blobs were rebuilt
 and how many omitted; the summary counts both as decoded. A way in such a
 block is refused under a declared `WayMembers-v1`, and a way carrying pins
 under a declared `SharedNodePins-v1`, since the rebuild cannot write either.
+`sort --distrust-metadata` takes such a file and drops the declarations, with a
+warning. If the file also needs `--repair`, which `sort` does not do, `--repair
+--clean <ATTR>` takes it: that encodes everything anew, drops way locations too,
+and strips the attribute.
 
 `--dedupe` (and `sort`, which shares its engine) treats an unindexed blob the
 same way where it can: a blob one index describes passes through under
@@ -1655,8 +1667,10 @@ order; a blob whose IDs descend, or whose versions of one ID descend, is
 rewritten. An indexed blob whose indexdata that scan contradicts is copied under
 indexdata and tag keys scanned from its payload rather than with the false
 claim, and a `Note:` line counts them; the rebuilt `BlobHeader` keeps every
-other field, the way-members field 5 included, as `cat --reindex` keeps it,
-so the output keeps declaring `WayMembers-v1`. Unindexed blobs, and blocks
+other field, the way-members field 5 included, as `cat --reindex` keeps it.
+So the output keeps declaring `WayMembers-v1` and `SharedNodePins-v1` as long as
+no blob with ways has to be encoded anew. If one has, the declarations go for
+the whole output, and a `Warning:` names them. Unindexed blobs, and blocks
 no single index describes, are handled as `cat --dedupe` handles them (see
 [cat](#cat), "Blocks no single index describes").
 
@@ -2153,7 +2167,10 @@ and otherwise of the chosen ways' nodes alone. If the smaller
 table and its extra memory costs exceed the threshold that `--index-type auto` uses
 there, export refuses before it makes the table. Fewer ways need a smaller one, so an
 expression can help, but `--bbox` cannot. Otherwise run `add-locations-to-ways` first, then
-export the resulting PBF without `--resolve-way-locations`.
+export the resulting PBF without `--resolve-way-locations`, `--tmp-dir` and
+`--ignore-missing-nodes`. A file with history needs `--keep-untagged-nodes` in the first
+step. That step looks up the nodes of all ways, so it can fail for a way that the export
+would not have chosen.
 
 A chosen way with a node that the input does not have refuses the run with exit `2`,
 also if `--bbox` would leave the way out, unless `--ignore-missing-nodes`
@@ -2529,7 +2546,8 @@ header claims, and the sort claim is not reached. A base that claims the
 order without holding it passes the header check; disorder the run detects is
 refused later, while the output is written, as `refusing to write an unsorted
 PBF under a Sort.Type_then_ID header`, with the same exit code and advice and
-nothing published. The run checks blob order (kind, then ID) using ID-range
+nothing published. A base whose elements are in order is refused so too if false
+indexdata places a blob before what has been written. The run checks blob order (kind, then ID) using ID-range
 bounds and, for decoded blobs, the observed first element; blobs copied
 without being decoded are checked by their indexdata claims. It also checks
 element order inside every blob it decodes (below), where an element that

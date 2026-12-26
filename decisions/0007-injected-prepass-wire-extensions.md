@@ -38,9 +38,11 @@ protobuf defines a value for.
 The extension is opt-in. Normal ALTW output remains compatible with existing
 flows. Commands that rewrite way payloads do not preserve these extensions.
 The output-header policy (`docs/cli/commands.md` "Output header")
-declares them on a command's output only where every way blob is copied whole
-from a single input with nothing added, and warns when it stops declaring
-them. The fields are authoritative only in a file whose header declares them:
+declares them on a command's output only where every way blob comes from a
+single input with its ways and both fields kept, and warns when it stops
+declaring them. Replacing the indexdata and tagdata beside field 5 changes
+nothing that the fields say. Such a command carries the declaration and does not
+check that the input's was true. The fields are authoritative only in a file whose header declares them:
 a splice path (apply-changes) can leave stale field-5 or field-20 bytes in a
 file that no longer declares the feature, and a reader that forces their
 parsing there reads bytes nobody vouches for.

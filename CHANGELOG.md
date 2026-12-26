@@ -175,10 +175,17 @@ Geocode indexes built with 0.7 can still be read.
   `check_way_locations`, where they cannot take it. A blob that is not what its
   indexdata claims is `IndexdataMismatch` in `digest` too, except for a claim that
   no blob can be right for (see below), which counts as none.
+- A blob that no indexdata can describe is the new `ErrorKind::NotIndexable` where
+  `reindex` and `concatenate` refuse it. It was `InvalidData`, and so was a blob without
+  indexdata whose ways would lose what the header declares, which is now
+  `MissingIndexdata`.
+- `ErrorKind::SparseExportOverBudget` has a field `history`, which says whether the
+  input declares history. A `match` that takes the variant apart needs `..` or the field.
 - Converted to a `std::io::Error`, every fault of a file is `InvalidData`, but for a
   file that is cut short, which stays `UnexpectedEof`. These were `Other`: `Blob`, `MissingFeature`, `MissingHeader`,
   `StringtableIndexOutOfBounds`, `StringtableUtf8`, `UnsupportedRequiredFeature`
-  and `WireFormat`.
+  and `WireFormat`. `OutputError::ExclusivePublishUnsupported` is `Unsupported`, and
+  was `Other`.
 
 Take care with these. Code that is changed only until it compiles can do something
 else than before:
@@ -481,9 +488,18 @@ In `geojson`:
   could panic, and others tried to start that many.
 - The advice about a file with false indexdata named only `cat --reindex`, which
   refuses a file that has a blob with several kinds of element or none. It now says
-  so, and names `sort --distrust-metadata` for such a file. `tags-filter` and
+  so, and names `sort --distrust-metadata` for such a file, as the refusal itself does
+  now, and what that can cost. `tags-filter` and
   `sort` also say that they can go on with `--distrust-metadata`. The advice about
   a file with indexdata on only some blobs says what to do if `cat` refuses it.
+- `cat` keeps `pbfhogg.WayMembers-v1`, and blob header fields that it does not know, when
+  it adds indexdata to a blob. It dropped them, and refused a file that declares the
+  first and lacks indexdata only on a later blob with ways.
+- The advice of `export --resolve-way-locations` for a file too large for the memory
+  gives the command to run first. It left out `--keep-untagged-nodes`, without which
+  `add-locations-to-ways` refuses a file with history.
+- When `apply-changes` finds its base out of order as it writes, the error names the
+  file, and says that false indexdata can be the reason too.
 - An internal error, or a panic, that ends the work on the blobs is no longer hidden
   when the file is also refused for how its blobs are laid out, such as indexdata that
   only some of them have. `check` could say that it had stopped for the second, and
@@ -497,8 +513,7 @@ In `geojson`:
   was believed, or a reported number could be wrong. Most commands now refuse a
   file with such a claim, as they do any with indexdata on only some or none of its
   blobs, and `inspect` decodes it. `check --index` says what is wrong, and
-  `cat` writes true indexdata in its place, except for some files that declare
-  `pbfhogg.WayMembers-v1`, which take `cat --reindex`. `add-locations-to-ways` of pbfhogg 0.5 could write a
+  `cat` writes true indexdata in its place. `add-locations-to-ways` of pbfhogg 0.5 could write a
   claim of no ways, for a blob whose indexdata was false before.
 - An element without an ID is refused wherever it is decoded, and so is a node that
   is stored on its own, not packed with others, and lacks its latitude or longitude.

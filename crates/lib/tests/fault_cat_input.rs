@@ -12,9 +12,8 @@
 //!
 //! The opens of one input, in order (see `Route::opens`): on a type-filtered
 //! route the indexdata requirement; the header read (dedupe: its index walk,
-//! which reads header and blobs in one pass); on the raw-copy routes (plain
-//! and type-filtered without cleaning) the indexdata probe, taken only when
-//! some header declares a way enrichment and only up to the first input
+//! which reads header and blobs in one pass); on the type-filtered route
+//! without cleaning the indexdata probe, taken only when some header declares a way enrichment and only up to the first input
 //! found without indexdata; then the body reader, the cleaning route's
 //! schedule walk (whose descriptor the classify pool shares) or dedupe's
 //! pass-2 source.
@@ -55,7 +54,7 @@ enum Mode {
 #[derive(Clone, Copy, Debug)]
 struct Route {
     mode: Mode,
-    /// The headers declare `LocationsOnWays`, so the raw-copy routes probe.
+    /// The headers declare `LocationsOnWays`, so the type-filtered route probes.
     enriched: bool,
     /// Which of the two inputs carry no indexdata.
     unindexed: [bool; 2],
@@ -102,9 +101,9 @@ impl Route {
             Mode::Plain | Mode::TypeAllKinds | Mode::Clean | Mode::CleanAllKinds => 2,
             Mode::Type | Mode::TypeClean | Mode::Dedupe => 3,
         };
-        let raw_copy = matches!(self.mode, Mode::Plain | Mode::Type | Mode::TypeAllKinds);
         // The probe stops at the first input without indexdata.
-        let probed = raw_copy && self.enriched && !self.unindexed[..index].contains(&true);
+        let probed =
+            self.mode == Mode::Type && self.enriched && !self.unindexed[..index].contains(&true);
         base + u64::from(probed)
     }
 
@@ -347,29 +346,20 @@ fn plain_cat_reads_only_the_pinned_inputs() {
     );
 }
 
-/// A declared way enrichment adds the indexdata probe, up to the first
-/// input found without indexdata.
+/// Plain cat keeps a declared way enrichment whichever blobs have indexdata, so
+/// it opens no input to look.
 #[test]
-fn plain_cat_probes_enriched_inputs_through_their_pins() {
-    let enriched = Route {
-        enriched: true,
-        ..Route::of(Mode::Plain)
-    };
-    check_route(enriched, [3, 3]);
-    check_route(
-        Route {
-            unindexed: [true, false],
-            ..enriched
-        },
-        [3, 2],
-    );
-    check_route(
-        Route {
-            unindexed: [false, true],
-            ..enriched
-        },
-        [3, 3],
-    );
+fn plain_cat_does_not_probe_enriched_inputs() {
+    for unindexed in [[false, false], [true, false], [false, true]] {
+        check_route(
+            Route {
+                enriched: true,
+                unindexed,
+                ..Route::of(Mode::Plain)
+            },
+            [2, 2],
+        );
+    }
 }
 
 #[test]
@@ -383,6 +373,15 @@ fn type_filtered_cat_reads_only_the_pinned_inputs() {
             ..Route::of(Mode::Type)
         },
         [4, 4],
+    );
+    // The probe stops at the first input without indexdata.
+    check_route(
+        Route {
+            enriched: true,
+            unindexed: [true, false],
+            ..Route::of(Mode::Type)
+        },
+        [4, 3],
     );
 }
 

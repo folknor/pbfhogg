@@ -4172,7 +4172,11 @@ fn merge_refuses_disorder_a_mixed_sign_range_hides() {
         r#"<modify><node id="1" lat="1.0" lon="1.0" version="2"/></modify>"#,
     );
     let out = run_apply_changes(&base, &osc, &output, ApplyOpts::default());
-    assert_order_refused(&out, &output, "the base is not in the order its header");
+    assert_order_refused(
+        &out,
+        &output,
+        "The blobs of the base are not in the order its header",
+    );
 }
 
 /// The honest counterparts of the refusals above merge as before.

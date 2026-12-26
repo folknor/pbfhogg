@@ -225,7 +225,7 @@ fn node_blob_after_way_blobs_is_rejected_not_dropped() {
     );
     assert!(
         stderr.contains(
-            "a node blob holding id 3 follows way blobs already reaching id 200 \
+            "a node blob placed from id 3 on follows way blobs already reaching id 200 \
              earlier in this file"
         ),
         "error should name which kind turned up after which; got:\n{stderr}"

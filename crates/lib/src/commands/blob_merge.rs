@@ -1448,10 +1448,10 @@ impl Plan {
             .iter()
             .zip(&self.rewrite)
             .any(|(e, &r)| r && e.index.kind == ElementKind::Way);
-        if any_way_rewritten && self.keep_locations {
-            Ways::ReencodedWithLocations
-        } else {
-            Ways::from_copy(any_way_rewritten, false)
+        match (any_way_rewritten, self.keep_locations) {
+            (false, _) => Ways::BlobsCopied,
+            (true, true) => Ways::ReencodedWithLocations,
+            (true, false) => Ways::Reencoded,
         }
     }
 }
@@ -2149,6 +2149,7 @@ fn write_frame(
                         &reindex.index.serialize(),
                         reindex.tagdata.as_deref(),
                         &mut header_buf,
+                        &writer.cancel_token().metrics().writer,
                     )
                     .map(|(bytes, _)| bytes)
                 })

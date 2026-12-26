@@ -1104,9 +1104,12 @@ fn strip_message_fields(
 /// builds a new frame `[4-byte header_len][BlobHeader][Blob]` with the indexdata
 /// field set. The Blob bytes are not modified - only the BlobHeader is rebuilt.
 ///
-/// This is used by cat, merge and apply-changes to add blob-level index
-/// metadata to passthrough blobs so that later runs can classify them without
-/// decompression. The frame goes through the same assembly rules as a freshly
+/// This is used by apply-changes to add blob-level index metadata to
+/// passthrough blobs so that later runs can classify them without
+/// decompression. The fields of the old header are gone: a merge declares
+/// neither of the prepass features, whose field 5 it would otherwise carry
+/// stale. A command that keeps them uses `cat::reindex::reframe_preserving`.
+/// The frame goes through the same assembly rules as a freshly
 /// encoded block ([`encode_frame_header`]), including the body-size refusal.
 pub(crate) fn reframe_raw_with_index(
     blob_bytes: &[u8],

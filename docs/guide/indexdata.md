@@ -145,12 +145,13 @@ would have used the indexdata: `getid`, `getparents`, `tags-filter` (with
 `export` refuse it like the rest. If the first data blob is the unindexed
 one, a command that asks for indexdata refuses the file as unindexed first;
 with `--force` it then stops at the partial refusal. `pbfhogg cat` indexes
-every blob of such a file, and every `cat` mode takes it: `--type`,
-`--clean` and `--dedupe` decode or scan each blob that lacks indexdata, so
+every blob of such a file, and no `cat` mode refuses it for being indexed in
+part alone: `--type`, `--clean` and `--dedupe` decode or scan each blob that lacks indexdata, so
 they write the same elements as from the file fully indexed. What `cat` can still
-refuse is a blob whose ways would lose what the header declares about them,
-and under `--reindex` one that no index can describe. `sort --distrust-metadata`
-takes that one. Indexdata that cannot be read, or that no blob can be true to
+refuse is a blob that no index can describe: under `--reindex` always, otherwise
+if its ways would lose what the header declares about them. `sort --distrust-metadata`
+takes that one. `--type` also refuses a blob without indexdata whose ways would
+lose that, until plain `cat` has indexed the file. Indexdata that cannot be read, or that no blob can be true to
 (such as a claim of no elements), counts as none in all of this. `check --index`
 reports the file as a violation, and `inspect` describes it. `check`'s
 other checks (`--ids`, `--refs`, `--locations`) do not run over it either,

@@ -25,6 +25,7 @@ use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
 use crate::read::wire_schema::BlobHeaderField;
 use crate::write::OutputBackend;
+use crate::write::metrics::WriterMetrics;
 use crate::writer::Compression;
 
 /// Options of [`reindex`].
@@ -102,11 +103,13 @@ impl ReindexStats {
 /// Besides the [errors every operation shares](crate::transform#errors), by
 /// [`ErrorKind`](crate::ErrorKind):
 ///
-/// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
-///   cannot be decoded: a blob is one that
+/// - [`NotIndexable`](crate::ErrorKind::NotIndexable): a blob is one that
 ///   [indexdata cannot describe](crate::transform#indexdata).
 ///   [`concatenate`](crate::transform::concatenate) encodes such a blob anew,
-///   or leaves it out if it is empty, provided that it has no indexdata.
+///   or leaves it out if it is empty, provided that it has no indexdata, and
+///   that no way in it would lose what the header declares.
+///   [`sort`](crate::transform::sort) with `distrust_blob_indexes` does so in
+///   any case, and puts the file in order.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): this build lacks
 ///   the feature that the output backend needs.
 /// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): what is stored beside a
@@ -203,7 +206,8 @@ fn reindex_to(
                     data: None,
                 });
             }
-            let (bytes, changed) = reindex_frame(&frame, scratch)?;
+            let (bytes, changed) =
+                reindex_frame(&frame, scratch, &host.invocation.metrics().writer)?;
             Ok(Reframed {
                 bytes,
                 data: Some(changed),
@@ -244,14 +248,16 @@ struct Changed {
 }
 
 /// The reframed bytes of one OSMData frame and what the rewrite changed.
-fn reindex_frame(frame: &RawBlobFrame, scratch: &mut ReindexScratch) -> Result<(Vec<u8>, Changed)> {
+fn reindex_frame(
+    frame: &RawBlobFrame,
+    scratch: &mut ReindexScratch,
+    metrics: &WriterMetrics,
+) -> Result<(Vec<u8>, Changed)> {
     let decoded = decompress_blob_raw(frame.blob_bytes(), &mut scratch.payload)?;
     let (index, tags) = crate::blob_meta::scan_block_ids_and_tags(decoded.as_bytes())?;
     let Some(index) = index else {
-        return Err(Error::invalid_data(
-            "the blob's block cannot be described by one index (no elements, a group \
-             carrying more than one element field, or element kinds mixed across \
-             groups), so it cannot be reindexed without re-encoding it",
+        return Err(crate::error::new_not_indexable(
+            "so it cannot be reindexed without re-encoding it",
         ));
     };
     let tagdata = tags
@@ -263,6 +269,7 @@ fn reindex_frame(frame: &RawBlobFrame, scratch: &mut ReindexScratch) -> Result<(
         &index.serialize(),
         tagdata.as_deref(),
         &mut scratch.header_buf,
+        metrics,
     )?;
     let written_tagdata = tagdata.as_deref().filter(|_| tagdata_kept);
     // `tagdata` is `None` with `tagdata_present` set when the input repeated
@@ -283,15 +290,20 @@ fn reindex_frame(frame: &RawBlobFrame, scratch: &mut ReindexScratch) -> Result<(
 /// blob loses nothing its payload still supports. Over the header-size limit
 /// the tag index is dropped first, as the writer drops it; still over, the
 /// blob is refused rather than stripped of a preserved field. Returns the
-/// frame and whether `tagdata` went into it. `header_buf` is scratch.
+/// frame and whether `tagdata` went into it; one dropped is counted in
+/// `metrics`, as the writer counts its own. `header_buf` is scratch.
+///
+/// The one way that `cat`, `cat --repair`, `cat --reindex` and the merge engine
+/// give a blob they copy new indexdata.
 pub(crate) fn reframe_preserving(
     header: &[u8],
     blob: &[u8],
     index: &[u8],
     tagdata: Option<&[u8]>,
     header_buf: &mut Vec<u8>,
+    metrics: &WriterMetrics,
 ) -> Result<(Vec<u8>, bool)> {
-    reframe_with(header, blob, index, tagdata, None, header_buf)
+    reframe_with(header, blob, index, tagdata, None, header_buf, metrics)
 }
 
 /// [`reframe_preserving`] over a new `blob`, which replaces the frame's
@@ -304,10 +316,19 @@ pub(crate) fn reframe_replacing_body(
     index: &[u8],
     tagdata: Option<&[u8]>,
     header_buf: &mut Vec<u8>,
+    metrics: &WriterMetrics,
 ) -> Result<(Vec<u8>, bool)> {
     let datasize = i32::try_from(blob.len())
         .map_err(|_| Error::internal("a framed blob body fits the datasize field"))?;
-    reframe_with(header, blob, index, tagdata, Some(datasize), header_buf)
+    reframe_with(
+        header,
+        blob,
+        index,
+        tagdata,
+        Some(datasize),
+        header_buf,
+        metrics,
+    )
 }
 
 /// The two reframes: `datasize` is `None` to keep the header's own.
@@ -318,6 +339,7 @@ fn reframe_with(
     tagdata: Option<&[u8]>,
     datasize: Option<i32>,
     header_buf: &mut Vec<u8>,
+    metrics: &WriterMetrics,
 ) -> Result<(Vec<u8>, bool)> {
     let mut rebuilt = rebuild_header(header, index, tagdata, datasize, header_buf)?;
     let tagdata_kept = rebuilt && tagdata.is_some();
@@ -331,6 +353,11 @@ fn reframe_with(
             header_buf.len() as u64,
             crate::blob::MAX_BLOB_HEADER_SIZE,
         ));
+    }
+    if tagdata.is_some() && !tagdata_kept {
+        metrics
+            .tagdata_dropped_oversize
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let header_len = u32::try_from(header_buf.len())
         .map_err(|_| Error::internal("a rebuilt BlobHeader fits the size limit"))?;

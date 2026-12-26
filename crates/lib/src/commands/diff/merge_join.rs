@@ -871,7 +871,7 @@ impl BlobOrderGuard {
             .observe(index.kind.ordinal(), index.min_id, index.max_id)
         {
             return Err(crate::error::new_unsorted(format!(
-                "block-pair merge: a {} blob holding id {} follows {} blobs \
+                "block-pair merge: a {} blob placed from id {} on follows {} blobs \
                  already reaching id {} earlier in this file. The input's header \
                  claims Sort.Type_then_ID but, according to its indexdata, its \
                  blobs are not in canonical order.",

@@ -32,7 +32,7 @@ pub(crate) use crate::write::compression::Compression;
 pub(crate) use super::framing::frame_blob_pipelined;
 #[cfg(any(feature = "subset", feature = "transform"))]
 pub(crate) use super::framing::frame_owned_block_pipelined;
-#[cfg(any(feature = "changes", feature = "transform"))]
+#[cfg(feature = "changes")]
 pub(crate) use super::framing::reframe_raw_with_index;
 pub(crate) use super::framing::{EncodedFrame, frame_blob};
 use super::framing::{FrameScratch, PIPELINE_SCRATCH, frame_in_scratch, frame_owned_blob};

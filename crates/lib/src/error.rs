@@ -153,10 +153,43 @@ pub(crate) fn new_missing_indexdata(reason: &str) -> Error {
 /// A file indexed on some data blobs and not others; see
 /// [`ErrorKind::MissingIndexdata`].
 #[cold]
-pub(crate) fn new_partial_indexdata(reason: &'static str) -> Error {
+pub(crate) fn new_partial_indexdata(reason: impl Into<Cow<'static, str>>) -> Error {
     new_error(ErrorKind::MissingIndexdata {
-        reason: Cow::Borrowed(reason),
+        reason: reason.into(),
         partial: true,
+    })
+}
+
+/// A blob that no indexdata can describe, which the operation does not encode
+/// anew; see [`ErrorKind::NotIndexable`]. `consequence` ends the sentence.
+#[cfg(feature = "transform")]
+#[cold]
+pub(crate) fn new_not_indexable(consequence: impl fmt::Display) -> Error {
+    new_error(ErrorKind::NotIndexable {
+        reason: format!(
+            "the blob's block cannot be described by one index (no elements, a group \
+             carrying more than one element field, or element kinds mixed across \
+             groups), {consequence}"
+        )
+        .into(),
+    })
+}
+
+/// The table of an export with location lookup is too large for the memory; see
+/// [`ErrorKind::SparseExportOverBudget`].
+#[cfg(feature = "geojson")]
+#[cold]
+pub(crate) fn new_sparse_export_over_budget(
+    store_bytes: u128,
+    extra_anon_bytes: u128,
+    budget_bytes: u64,
+    history: bool,
+) -> Error {
+    new_error(ErrorKind::SparseExportOverBudget {
+        store_bytes,
+        extra_anon_bytes,
+        budget_bytes,
+        history,
     })
 }
 
@@ -619,6 +652,7 @@ impl Error {
             | ErrorKind::MissingFeature(_)
             | ErrorKind::UnsupportedRequiredFeature(_)
             | ErrorKind::MissingIndexdata { .. }
+            | ErrorKind::NotIndexable { .. }
             | ErrorKind::Unsorted { .. }
             | ErrorKind::HistoryNotAccepted { .. }
             | ErrorKind::IndexdataMismatch { .. }
@@ -847,6 +881,13 @@ pub enum ErrorKind {
         reason: Cow<'static, str>,
         partial: bool,
     },
+    /// A blob is one that no indexdata can describe, such as one with several
+    /// kinds of element or none, and the operation does not encode its elements
+    /// anew: because it never does, or because the ways among them would lose
+    /// what the header of the output declares of them. `reason` says which.
+    /// Sorting without belief in the claims takes such a blob: it encodes the
+    /// elements anew, and declares only what is left.
+    NotIndexable { reason: Cow<'static, str> },
     /// The input is not in `Sort.Type_then_ID` order (its header does not
     /// declare it, or its blobs or elements contradict the declaration) and
     /// the operation needs that order. `reason` says what was found.
@@ -882,7 +923,8 @@ pub enum ErrorKind {
     /// [`Host`](crate::host::Host) reports. It was not created. Giving the ways
     /// their locations in a file first can need less memory:
     /// `pbfhogg::transform::add_locations_to_ways` has a way to do it without
-    /// such a table.
+    /// such a table. That asks for the locations of all ways, not only of those to
+    /// export.
     SparseExportOverBudget {
         /// The size of the table: 8 bytes for each different node of the ways to
         /// export.
@@ -892,6 +934,9 @@ pub enum ErrorKind {
         /// The memory that was reckoned to be left for the file cache. The table may
         /// take only a part of it.
         budget_bytes: u64,
+        /// Whether the header of the input declares history. If it does, giving the
+        /// ways their locations takes the file only if it keeps every node.
+        history: bool,
     },
     /// A command opens its input more than once, and a later open found a
     /// different file at the input's path than the one the run pinned at its
@@ -1493,7 +1538,13 @@ impl From<Error> for io::Error {
         // wildcard, so that a new kind is put in its place.
         let kind = match err.kind() {
             ErrorKind::Io(inner) => inner.kind(),
-            ErrorKind::PlatformUnsupported { .. } => io::ErrorKind::Unsupported,
+            // The system or the file system cannot do what was asked. Only the
+            // first is a missing feature, which the CLI tells by the kind here,
+            // not by that of the `io::Error`.
+            ErrorKind::PlatformUnsupported { .. }
+            | ErrorKind::Output(OutputError::ExclusivePublishUnsupported { .. }) => {
+                io::ErrorKind::Unsupported
+            }
             ErrorKind::InvalidData { .. }
             | ErrorKind::StringtableUtf8 { .. }
             | ErrorKind::StringtableIndexOutOfBounds { .. }
@@ -1503,6 +1554,7 @@ impl From<Error> for io::Error {
             | ErrorKind::MissingFeature(_)
             | ErrorKind::UnsupportedRequiredFeature(_)
             | ErrorKind::MissingIndexdata { .. }
+            | ErrorKind::NotIndexable { .. }
             | ErrorKind::Unsorted { .. }
             | ErrorKind::HistoryNotAccepted { .. }
             | ErrorKind::IndexdataMismatch { .. }
@@ -1525,8 +1577,7 @@ impl From<Error> for io::Error {
                 | OutputError::StagingDir { .. },
             ) => io::ErrorKind::InvalidInput,
             ErrorKind::Output(
-                OutputError::ExclusivePublishUnsupported { .. }
-                | OutputError::Unsynced { .. }
+                OutputError::Unsynced { .. }
                 | OutputError::HoldsLeftovers { .. }
                 | OutputError::HoldsInput { .. }
                 | OutputError::HoldsMount { .. }
@@ -1641,6 +1692,7 @@ impl fmt::Display for Message<'_> {
             // check a file, and which switch grants what, is the front end's
             // advice to give (the CLI maps each kind to its own).
             ErrorKind::MissingIndexdata { ref reason, .. }
+            | ErrorKind::NotIndexable { ref reason }
             | ErrorKind::Unsorted { ref reason }
             | ErrorKind::HistoryNotAccepted { ref reason }
             | ErrorKind::IndexdataMismatch { ref reason, .. } => f.write_str(reason),
@@ -2116,6 +2168,13 @@ mod tests {
             ),
             (
                 Error::platform_unsupported("x", io::Error::other("e")),
+                io::ErrorKind::Unsupported,
+            ),
+            (
+                new_output_error(OutputError::ExclusivePublishUnsupported {
+                    path: PathBuf::from("a"),
+                    source: io::Error::other("e"),
+                }),
                 io::ErrorKind::Unsupported,
             ),
             (invalid_data("d"), io::ErrorKind::InvalidData),

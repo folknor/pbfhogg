@@ -598,6 +598,16 @@ Verdict: close the cat-only reframe copy. Its worker cost is small, and
 the input body is still needed for inflation before the new index can be
 written. The diagnostic timers were removed.
 
+### Raw cat keeps the other blob header fields (bygg, 2026-12-26, against `e61126a1`)
+
+Plain cat now builds the new `BlobHeader` from the old one, field by field, and
+no longer from the index and tag keys alone. `brokkr bench --rounds 8 copy-pbf
+--dataset germany --variant raw`, invocation `b4af5dcc`: the change was faster
+in 7 of 8 rounds, median 1.274 s against 1.378 s, median paired difference
+-51 ms. The first five rounds took 1.2 to 1.4 s on both arms. From the sixth
+on both took 4 to 12 s, but for one cell of the change at 1.4 s (`bcf831e0`),
+so those rounds say little. Verdict: no cost. That it is faster is not claimed.
+
 ### Unindexed blobs on the frame pool (bygg, 2026-11-26, against `131e68ea`)
 
 Plain cat now copies an input's indexed prefix on the walk, processes the

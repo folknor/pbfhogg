@@ -17,7 +17,7 @@ use crate::commands::pbf_output::{
 use crate::file_reader::FileReader;
 use crate::owned::{TypeFilter, dense_node_metadata, element_metadata};
 use crate::write::OutputBackend;
-use crate::writer::{Compression, PbfWriter, reframe_raw_with_index};
+use crate::writer::{Compression, PbfWriter};
 use crate::{BlobFilter, Element, ElementKind, PrimitiveBlock};
 
 use super::Result;
@@ -76,7 +76,7 @@ pub struct ConcatenateOptions {
     /// The first blob for elements decides whether an input has indexdata, even
     /// if it is empty.
     /// Later blobs without it need no permission. They can still be refused,
-    /// for what is stored with their ways: see the
+    /// for what the header declares of their ways: see the
     /// [errors](concatenate#errors).
     pub allow_unindexed: bool,
     /// Header fields to write instead of the ones [`concatenate`] works out.
@@ -211,7 +211,8 @@ impl ConcatenateStats {
 /// - One with indexdata is copied as it is, without looking into it. Indexdata
 ///   that is wrong is copied too; [`reindex`](crate::transform::reindex)
 ///   replaces it.
-/// - One without gets some; its data is copied. So this function turns a file
+/// - One without gets some, and a list of tag keys if there is room; its data is
+///   copied, and so are the other fields of its blob header. So this function turns a file
 ///   from elsewhere into one that the operations that ask for indexdata take.
 /// - If it is one that [indexdata cannot describe](crate::transform#indexdata),
 ///   its elements are encoded anew, in blobs of one kind each. If it has no
@@ -267,12 +268,15 @@ impl ConcatenateStats {
 /// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): an input has no
 ///   indexdata, the type filter is for one or two kinds and
 ///   [`allow_unindexed`](ConcatenateOptions::allow_unindexed) is off.
-/// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
-///   cannot be decoded: a blob without indexdata holds ways that would lose
-///   their locations, or what else is stored with them, after the header
-///   declared it. This can happen to a file with indexdata on the first blobs
-///   only, whatever [`allow_unindexed`](ConcatenateOptions::allow_unindexed)
-///   says, and to blobs that indexdata cannot describe.
+///   So is one, whatever that says, whose first blob for elements has
+///   indexdata and a later one with ways has none, if the header declares
+///   locations or something else of the ways: encoded anew, these would lose it.
+///   Without the filter, this function completes the indexdata of such a file,
+///   if it is not refused as `NotIndexable`.
+/// - [`NotIndexable`](crate::ErrorKind::NotIndexable): a blob without indexdata is one that
+///   [indexdata cannot describe](crate::transform#indexdata), and a way in it would
+///   lose what the header declares besides locations.
+///   [`sort`](crate::transform::sort) with `distrust_blob_indexes` takes it.
 ///
 /// # Example
 ///
@@ -472,19 +476,18 @@ fn read_headers(
         .collect()
 }
 
-/// What a raw-copying cat path does to ways, decided before the header is
-/// written: every way blob is copied whole when every input's first data blob
-/// carries indexdata, otherwise `unindexed` (the path's treatment of a blob
-/// without indexdata). The probe reads the first data blob only; the paths
-/// refuse a later unindexed way blob that would break what the header then
-/// declared (see [`Declared::broken_by_unindexed_way_blob`]).
+/// What `cat --type` does to ways, decided before the header is written: every
+/// way blob is copied whole when every input's first data blob carries
+/// indexdata, otherwise blobs are encoded anew without the enrichments. The probe
+/// reads the first data blob only; the path refuses a later unindexed way blob
+/// that would break what the header then declared (see
+/// [`Declared::broken_by_unindexed_way_blob`]).
 ///
 /// [`Declared::broken_by_unindexed_way_blob`]: super::output_header::Declared::broken_by_unindexed_way_blob
-fn raw_copy_ways(
+fn type_filter_ways(
     files: &[PinnedInput],
     headers: &[crate::HeaderBlock],
     direct_io: bool,
-    unindexed: Ways,
     host: &crate::host::Entered<'_>,
 ) -> Result<Ways> {
     let enriched = headers.iter().any(|h| {
@@ -504,7 +507,7 @@ fn raw_copy_ways(
             &host.invocation,
         )?;
         if !crate::read::probe::counts_as_indexed(first.as_ref()) {
-            return Ok(unindexed);
+            return Ok(Ways::Reencoded);
         }
     }
     Ok(Ways::BlobsCopied)
@@ -534,15 +537,13 @@ fn cat_passthrough(
     host: &crate::host::Entered<'_>,
 ) -> Result<ConcatenateStats> {
     let direct_io = options.direct_reads;
-    // Every payload is copied byte for byte; an unindexed blob's header is
-    // rebuilt to add indexdata, which drops its field 5. The exception is a
-    // blob whose block the index scan cannot classify: it is re-encoded, and
-    // `reencode_unclassifiable` keeps every declaration `PayloadsCopied`
-    // makes true of its ways (inline locations carried, a declared pin or
-    // way-membership loss refused).
+    // Every payload is copied byte for byte, and an unindexed blob's header gets
+    // indexdata and keeps the rest, its field 5 included, so it does not matter
+    // which blobs have indexdata. The exception is a blob whose block the index
+    // scan cannot classify: it is re-encoded, and `reencode_unclassifiable`
+    // refuses to lose a declared pin or way membership.
     let headers = read_headers(files, direct_io, host)?;
-    let ways = raw_copy_ways(files, &headers, direct_io, Ways::PayloadsCopied, host)?;
-    let header = cat_output_header(&headers, ways, &options.header, host)?;
+    let header = cat_output_header(&headers, Ways::BlobsCopied, &options.header, host)?;
     let declared = header.declared;
 
     let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
@@ -655,10 +656,17 @@ fn walk_passthrough<S>(
                 }
             })
         },
-        Vec::new,
-        |buf, frame| reindex_frame(&frame, buf, declared, compression, metrics),
+        CatScratch::default,
+        |scratch, frame| reindex_frame(&frame, scratch, declared, compression, metrics),
         |done| tally.fold(done, writer),
     )
+}
+
+/// One frame-pool worker's scratch.
+#[derive(Default)]
+struct CatScratch {
+    payload: Vec<u8>,
+    header_buf: Vec<u8>,
 }
 
 enum CatFrame {
@@ -692,6 +700,15 @@ impl CatFrame {
                 bytes: [frame.envelope, frame.body],
                 backing_capacity: frame.backing_capacity,
             }),
+        }
+    }
+
+    /// The `BlobHeader` message, without the prefix that gives its length.
+    fn header(&self) -> &[u8] {
+        match self {
+            Self::Raw(frame) => frame.header_bytes(),
+            #[cfg(feature = "linux-direct-io")]
+            Self::Leased(frame) => &frame.envelope[4..],
         }
     }
 
@@ -764,19 +781,19 @@ impl PassthroughTally {
 }
 
 /// Plain cat's work on one unindexed data blob: it is decompressed into
-/// `buf`, scanned, and reframed with the indexdata and tagdata the scan
-/// built, or re-encoded when no single index describes its block. Errors are
+/// the scratch, scanned, and reframed with the indexdata and tagdata the scan
+/// built and every other field of its header, or re-encoded when no single index describes its block. Errors are
 /// unlocated; the caller places them at the frame.
 fn reindex_frame(
     frame: &CatFrame,
-    buf: &mut Vec<u8>,
+    scratch: &mut CatScratch,
     declared: Declared,
     compression: Compression,
     metrics: &crate::write::metrics::WriterMetrics,
 ) -> Result<Reindexed> {
     let blob_bytes = frame.body();
     // Scanned where it lies when raw; owned only for a re-encode.
-    let decoded = decompress_blob_raw(blob_bytes, buf)?;
+    let decoded = decompress_blob_raw(blob_bytes, &mut scratch.payload)?;
     let (index, tagdata) = scan_block_ids_and_tags(decoded.as_bytes())?;
     let Some(index) = index else {
         // No single index describes the block (no elements, a multi-field
@@ -789,9 +806,6 @@ fn reindex_frame(
         let frames = crate::commands::split::frame_fitted(blocks, &limits, metrics)?;
         return Ok(Reindexed::Rebuilt { frames, elements });
     };
-    if declared.way_members && index.kind == crate::ElementKind::Way {
-        return Err(declared.broken_by_unindexed_way_blob("adding its indexdata"));
-    }
     let tagdata_bytes = tagdata
         .as_ref()
         .and_then(crate::blob_meta::TagIndex::serialize);
@@ -799,13 +813,15 @@ fn reindex_frame(
     // frame, including the extra body copy, was about 1.2% of the time spent
     // inflating, scanning and reframing on the frame pool.
     // See reference/performance/cat.md.
-    let reframed = reframe_raw_with_index(
+    let (reframed, _) = reindex::reframe_preserving(
+        frame.header(),
         blob_bytes,
         &index.serialize(),
         tagdata_bytes.as_deref(),
+        &mut scratch.header_buf,
         metrics,
     )?;
-    buf.clear();
+    scratch.payload.clear();
     Ok(Reindexed::Reframed(reframed))
 }
 
@@ -822,8 +838,7 @@ fn repair_passthrough(
 ) -> Result<ConcatenateStats> {
     let direct_io = options.direct_reads;
     let headers = read_headers(files, direct_io, host)?;
-    let ways = raw_copy_ways(files, &headers, direct_io, Ways::PayloadsCopied, host)?;
-    let header = cat_output_header(&headers, ways, &options.header, host)?;
+    let header = cat_output_header(&headers, Ways::BlobsCopied, &options.header, host)?;
     let declared = header.declared;
     let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
@@ -978,8 +993,8 @@ fn note_reencoded(host: &crate::host::Entered<'_>, rebuilt: u64, omitted: u64) {
 ///   them; the decoder has already checked they match its refs one for one.
 /// - The builder cannot write field 20, so a way carrying pins under a
 ///   declared `SharedNodePins-v1` is refused, as is any way under a declared
-///   `WayMembers-v1` (the ordinary reindex arm refuses an unindexed way blob
-///   there too). Pins the header does not declare are dropped.
+///   `WayMembers-v1`, whose bits belong to the ways of the one blob they came
+///   with. Pins the header does not declare are dropped.
 ///
 /// The cold arm owns everything it uses: the caller hands over its
 /// decompression buffer, which becomes the block (no copy of the payload),
@@ -1053,17 +1068,18 @@ fn reencode_unclassifiable(
                 );
             }
             Element::Way(w) => {
-                if declared.way_members {
-                    return Err(declared.broken_by_unindexed_way_blob("re-encoding it"));
-                }
-                if declared.shared_node_pins && w.shared_node_pins().is_some() {
-                    return Err(Error::invalid_data(format!(
-                        "way {} sits in a block no single index can describe, and \
-                         re-encoding the block into single-kind blocks would drop its \
-                         {} pins after the output header already declared them. \
-                         Strip the enrichment from the input, and rerun",
+                let lost = if declared.way_members {
+                    Some(crate::HeaderBlock::WAY_MEMBERS_V1)
+                } else if declared.shared_node_pins && w.shared_node_pins().is_some() {
+                    Some(crate::HeaderBlock::SHARED_NODE_PINS_V1)
+                } else {
+                    None
+                };
+                if let Some(feature) = lost {
+                    return Err(crate::error::new_not_indexable(format_args!(
+                        "and re-encoding way {} from it into a single-kind block would drop \
+                         its {feature} after the output header already declared them",
                         w.id(),
-                        crate::HeaderBlock::SHARED_NODE_PINS_V1,
                     )));
                 }
                 let meta = element_metadata(ElementKind::Way, w.id(), &w.info())?;
@@ -1123,7 +1139,7 @@ fn cat_type_passthrough(
     // Matching indexed blobs are copied whole; an unindexed blob is decoded
     // and re-encoded without way enrichment.
     let headers = read_headers(files, direct_io, host)?;
-    let ways = raw_copy_ways(files, &headers, direct_io, Ways::Reencoded, host)?;
+    let ways = type_filter_ways(files, &headers, direct_io, host)?;
     let header = cat_output_header(&headers, ways, &options.header, host)?;
     let declared = header.declared;
 
@@ -1221,9 +1237,7 @@ fn write_type_passthrough(
                             .iter()
                             .any(|b| b.index.kind == ElementKind::Way)
                     {
-                        return Err(locate(
-                            declared.broken_by_unindexed_way_blob("re-encoding it"),
-                        ));
+                        return Err(locate(declared.broken_by_unindexed_way_blob()));
                     }
                     super::split::fit_blocks(&mut output_blocks, &limits).map_err(locate)?;
                     for block in output_blocks.drain(..) {

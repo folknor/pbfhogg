@@ -665,7 +665,7 @@ impl Removal<'_> {
                 .iter()
                 .any(|block| block.index.kind == ElementKind::Way)
         {
-            return Err(self.declared.broken_by_unindexed_way_blob("re-encoding it"));
+            return Err(self.declared.broken_by_unindexed_way_blob());
         }
         crate::commands::split::fit_blocks(&mut blocks, &self.limits)?;
         let frames = crate::commands::split::frame_fitted(blocks, &self.limits, self.metrics)?;

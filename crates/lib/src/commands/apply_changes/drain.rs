@@ -257,6 +257,7 @@ pub(super) fn run_drain(
     let mut state = DrainState::new(
         CreateEncoder::new(cfg.create_executor, cfg.compression),
         locations.map(DrainLoc::Pending),
+        cfg.source,
     );
     let mut stats = MergeStats::default();
     // The scanner's node boundary under `--locations-on-ways`, once
@@ -516,10 +517,12 @@ struct DrainState<'a> {
     /// already dispatched. Drives [`check_output_order`]; see there for
     /// why this is a running max rather than a pairwise-adjacent check.
     order_watermark: crate::osm_id::OrderWatermark,
+    /// The base, which a refusal of the order names.
+    source: &'a Arc<Path>,
 }
 
 impl<'a> DrainState<'a> {
-    fn new(creates: CreateEncoder<'a>, loc: Option<DrainLoc>) -> Self {
+    fn new(creates: CreateEncoder<'a>, loc: Option<DrainLoc>, source: &'a Arc<Path>) -> Self {
         Self {
             buffer: BTreeMap::new(),
             bytes_in_buffer: 0,
@@ -532,6 +535,7 @@ impl<'a> DrainState<'a> {
             rewrites: RewriteGroup::default(),
             loc,
             order_watermark: crate::osm_id::OrderWatermark::default(),
+            source,
         }
     }
 }
@@ -635,18 +639,31 @@ fn check_output_order(
         .order_watermark
         .observe_keys(kind.ordinal(), first, last)
     {
-        return Err(crate::error::new_unsorted(format!(
-            "apply-changes: refusing to write an unsorted PBF under a Sort.Type_then_ID \
-             header - a {} blob holding id {} follows {} output \
-             already reaching id {}; the base is not in the order its header \
-             declares.",
-            kind.as_str(),
-            v.first_id,
-            ElementKind::from_ordinal(v.previous_kind).map_or("unknown", ElementKind::as_str),
-            v.previous_id,
-        )));
+        return Err(out_of_order(
+            state.source,
+            format_args!(
+                "{} output placed from id {} on would follow {} output already reaching id {}",
+                kind.as_str(),
+                v.first_id,
+                ElementKind::from_ordinal(v.previous_kind).map_or("unknown", ElementKind::as_str),
+                v.previous_id,
+            ),
+        ));
     }
     Ok(())
+}
+
+/// The refusal of output that would not be in order, in the base. A blob that is
+/// copied undecoded is placed by its indexdata alone, so what is wrong can be
+/// that as well as the order, and no ID in it is claimed to be there.
+#[cold]
+fn out_of_order(base: &Path, what: std::fmt::Arguments<'_>) -> Error {
+    crate::error::new_unsorted(format!(
+        "apply-changes: refusing to write an unsorted PBF under a Sort.Type_then_ID \
+         header - {what}. The blobs of the base are not in the order its header \
+         declares, or the indexdata of one is wrong."
+    ))
+    .locate(crate::error::Location::in_file(base))
 }
 
 /// The ordinal past Relation: the target that closes every kind at EOF.
@@ -737,13 +754,10 @@ fn advance_to_kind(
     if target < state.open_kind {
         let open =
             ElementKind::from_ordinal(state.open_kind).map_or("unknown", ElementKind::as_str);
-        return Err(crate::error::new_unsorted(format!(
-            "apply-changes: refusing to write an unsorted PBF under a Sort.Type_then_ID \
-             header - a {} blob follows {} output; the base is not in the order its \
-             header declares.",
-            item_kind.as_str(),
-            open,
-        )));
+        return Err(out_of_order(
+            cfg.source,
+            format_args!("a {} blob would follow {open} output", item_kind.as_str()),
+        ));
     }
     if target == state.open_kind {
         return Ok(());

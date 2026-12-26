@@ -12,8 +12,8 @@ use crate::write::OutputBackend;
 use crate::writer::EncodedFrame;
 
 use super::super::Result;
-use crate::commands::altw::join::JoinStats;
 use crate::commands::altw::join::inject_metrics::{InjectMetrics, PinTally};
+use crate::commands::altw::join::{JoinStats, JoinTotals, scans_relations};
 use crate::commands::pbf_output::{flush_local, writer_from_header};
 use crate::counters::record_max;
 use crate::error::Error;
@@ -46,7 +46,7 @@ struct BlobDescriptor {
     is_passthrough: bool,
     /// Blob kind from indexdata. External join requires indexdata.
     kind: crate::ElementKind,
-    /// Element count from indexdata, used to populate JoinStats on the
+    /// Element count from indexdata, used to populate the statistics on the
     /// passthrough path (no decode available for a live count).
     count: u64,
     /// Index of this way blob within `way_slot_starts` (0 for non-way blobs;
@@ -194,7 +194,10 @@ struct S4Consumer<'a> {
     file: &'a std::fs::File,
     input: &'a Path,
     writer: &'a mut crate::writer::PbfWriter<crate::file_writer::FileWriter>,
-    total_stats: JoinStats,
+    /// The scan for relation members ran, which held the claim of every blob of
+    /// relations exact.
+    relations_counted: bool,
+    totals: JoinTotals,
     /// Wire bytes of every frame handed to the writer, decoded and
     /// passthrough alike (`s4_bytes_written`): the output less its header.
     bytes_written: u64,
@@ -247,27 +250,24 @@ impl S4Consumer<'_> {
         self.write_ns += t_w.elapsed_ns();
 
         self.passthrough_blobs += 1;
-        // Credited by the claimed count, checked: the claim is unbounded.
-        let mut delta = JoinStats {
-            blobs_passthrough: 1,
-            ..JoinStats::default()
-        };
-        match desc.kind {
-            crate::ElementKind::Node => {
-                delta.nodes_read = desc.count;
-                delta.nodes_written = desc.count;
+        let JoinTotals { counted, claimed } = &mut self.totals;
+        counted.blobs_passthrough += 1;
+        let credited = match desc.kind {
+            crate::ElementKind::Node => claimed.copy_nodes(desc.count),
+            crate::ElementKind::Relation if self.relations_counted => {
+                counted.relations_written += desc.count;
+                Ok(())
             }
-            crate::ElementKind::Relation => {
-                delta.relations_written = desc.count;
-            }
+            crate::ElementKind::Relation => claimed.copy_relations(desc.count),
             crate::ElementKind::Way => {
                 // Ways never pass through (they need coord_payloads
                 // splicing). Fall through without touching element stats;
                 // unreachable in practice but we avoid a hard panic here
                 // since this is on the output path.
+                Ok(())
             }
-        }
-        self.total_stats.merge(&delta)
+        };
+        credited.map_err(|e| e.locate(crate::error::Location::at_offset(self.input, frame_offset)))
     }
 }
 
@@ -288,7 +288,7 @@ impl S4Consumer<'_> {
         self.cancel.faults().on_altw_stage4_consume(ordinal)?;
         #[cfg(not(pbfhogg_test_hooks))]
         let _ = ordinal;
-        self.total_stats.merge(&block_stats)?;
+        self.totals.counted.add(&block_stats);
         for frame in frames {
             // Each output handoff is a boundary for the router abort.
             self.router.check()?;
@@ -363,8 +363,8 @@ pub(super) fn stage4_assembly(
     let mut schedule: Vec<BlobDescriptor> = Vec::new();
     let mut way_sidecar_idx: usize = 0;
     let mut skipped_node_blobs: u64 = 0;
-    // Node statistics of the blobs dropped whole, seeding the consumer's.
-    let mut skipped_stats = JoinStats::default();
+    // The nodes of the blobs dropped whole, seeding the consumer's figures.
+    let mut totals = JoinTotals::default();
 
     // Stage 4 schedule diagnostics.
     let mut s4_node_blobs_total: u64 = 0;
@@ -402,14 +402,13 @@ pub(super) fn stage4_assembly(
                     s4_node_blobs_kept_by_members += 1;
                 }
                 if !has_members {
-                    // Every node in it is read and dropped: credited by the
-                    // claimed count, so the summary counts the same nodes
-                    // a decode would (sparse counts them one by one).
+                    // Sparse decodes such a blob and counts its nodes.
                     skipped_node_blobs += 1;
-                    skipped_stats.merge(&JoinStats {
-                        nodes_read: meta.count,
-                        nodes_dropped: meta.count,
-                        ..JoinStats::default()
+                    totals.claimed.drop_nodes(meta.count).map_err(|e| {
+                        e.locate(crate::error::Location::at_offset(
+                            input.path(),
+                            meta.frame_offset,
+                        ))
                     })?;
                     continue;
                 }
@@ -450,8 +449,6 @@ pub(super) fn stage4_assembly(
             claim: meta.claim(),
         });
     }
-
-    let skipped_nodes = skipped_stats.nodes_dropped;
 
     // Verify all sidecar entries were consumed.
     if way_sidecar_idx != way_slot_starts.len() {
@@ -556,7 +553,8 @@ pub(super) fn stage4_assembly(
         file: &shared_file,
         input,
         writer: &mut writer,
-        total_stats: skipped_stats,
+        relations_counted: scans_relations(keep_untagged_nodes, inject_prepass),
+        totals,
         bytes_written: 0,
         write_calls: 0,
         write_ns: 0,
@@ -886,7 +884,7 @@ pub(super) fn stage4_assembly(
         consumer.passthrough(position)?;
     }
     let S4Consumer {
-        total_stats,
+        totals,
         bytes_written: s4_bytes_written,
         write_calls: s4_write_calls,
         write_ns: s4_write_ns,
@@ -952,8 +950,7 @@ pub(super) fn stage4_assembly(
     way_reframe_counters.emit(&host.invocation);
 
     Ok(super::ExternalStats {
-        join: total_stats,
-        skipped_nodes,
+        join: totals,
         skipped_node_blobs,
     })
 }

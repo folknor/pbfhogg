@@ -35,7 +35,7 @@ use super::loc_mode::LocMode;
 use super::overflow::{
     self, EmitSink, Inputs, OpSink, RewriteSink, StreamTx, collect_ops, end_stream, plan,
 };
-use super::stats::MergeStats;
+use super::stats::ElementCounts;
 
 pub(super) const ELEMENT_CAP: usize = crate::write::DEFAULT_ELEMENT_CAP.get();
 
@@ -49,7 +49,7 @@ pub(super) struct RewriteOutput {
     pub(super) frame_ns: u64,
     /// The blob's local stats, for a held item (a streamed item carried
     /// them).
-    pub(super) stats: MergeStats,
+    pub(super) stats: ElementCounts,
     /// Inline-coordinate refresh counts for the block's surviving base ways
     /// (all zero without `--locations-on-ways`).
     pub(super) refresh: RefreshTally,
@@ -225,7 +225,7 @@ fn write_osc_local<O: BlockSink + ?Sized>(
     diff: &SortedDiff,
     bb: &mut BlockBuilder,
     output: &mut O,
-    stats: &mut MergeStats,
+    stats: &mut ElementCounts,
     loc: LocMode<'_>,
 ) -> Result<()> {
     // A block whose content is already past the blob limit cannot be
@@ -259,7 +259,7 @@ pub(super) struct OpContext<'c, 'a> {
     pub(super) block: &'a PrimitiveBlock,
     pub(super) diff: &'a SortedDiff,
     pub(super) loc: LocMode<'a>,
-    pub(super) stats: &'c mut MergeStats,
+    pub(super) stats: &'c mut ElementCounts,
     pub(super) base_writes: &'c mut BaseWrites<'a>,
 }
 
@@ -346,7 +346,7 @@ pub(super) fn rewrite_block_parallel(
     scratch: &mut RefreshScratch,
     claim: Option<&BlobIndex>,
     stream: &StreamTx<'_>,
-    open: impl FnOnce(MergeStats) -> Result<()>,
+    open: impl FnOnce(ElementCounts) -> Result<()>,
 ) -> Result<RewriteOutput> {
     let compact = inputs.rewrite_mode.compacts_builder_tables()
         && inputs
@@ -368,7 +368,7 @@ pub(super) fn rewrite_block_parallel(
 
 struct FirstPass<'a> {
     sink: RewriteSink<'a>,
-    stats: MergeStats,
+    stats: ElementCounts,
     refresh: RefreshTally,
     walked: Result<()>,
 }
@@ -381,7 +381,7 @@ fn rewrite_block(
     scratch: &mut RefreshScratch,
     claim: Option<&BlobIndex>,
     stream: &StreamTx<'_>,
-    open: impl FnOnce(MergeStats) -> Result<()>,
+    open: impl FnOnce(ElementCounts) -> Result<()>,
     mut compact: bool,
 ) -> Result<RewriteOutput> {
     let mut pass = first_pass(inputs, bb, inline.clone(), scratch, claim, compact);
@@ -428,7 +428,7 @@ fn rewrite_block(
         .take(depth)
         .collect();
     let mut emit = EmitSink::new(inputs, &ops, &plans, &mut scratches, stream, 0);
-    let mut stats = MergeStats::new();
+    let mut stats = ElementCounts::default();
     let mut base_writes = BaseWrites::new(inputs.block, inputs.probe, scratch);
     walk_pass(
         inputs,
@@ -445,7 +445,7 @@ fn rewrite_block(
     Ok(RewriteOutput {
         frames: None,
         frame_ns,
-        stats: MergeStats::new(),
+        stats: ElementCounts::default(),
         refresh,
     })
 }
@@ -459,7 +459,7 @@ fn first_pass<'a>(
     compact: bool,
 ) -> FirstPass<'a> {
     let mut sink = RewriteSink::first_pass(FramedBlocks::new(*inputs.compression, inputs.metrics));
-    let mut stats = MergeStats::new();
+    let mut stats = ElementCounts::default();
     let mut base_writes = BaseWrites::new(inputs.block, inputs.probe, scratch);
     let walked = walk_pass(
         inputs,
@@ -487,7 +487,7 @@ fn walk_pass<'a, S: OpSink>(
     claim: Option<&BlobIndex>,
     sink: &mut S,
     compact: bool,
-    stats: &mut MergeStats,
+    stats: &mut ElementCounts,
     base_writes: &mut BaseWrites<'a>,
 ) -> Result<()> {
     let mut cx = OpContext {

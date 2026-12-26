@@ -1085,10 +1085,8 @@ fn derive_changes_jobs_parity_roundtrips_to_same_output() {
     assert_elements_equivalent(&out_par, &new);
 }
 
-/// Pins the merge-stats parity contract between the all-features and
-/// consumer feature sweeps. The merge stats line accounting must match
-/// the actual element count in the output PBF after a derive→apply
-/// roundtrip.
+/// The figures of an apply-changes summary, counted and claimed, together are
+/// what is in the output after a round trip through derive-changes.
 #[test]
 fn merge_stats_match_output_counts_after_roundtrip() {
     let dir = crate::common::test_scratch();
@@ -1107,22 +1105,12 @@ fn merge_stats_match_output_counts_after_roundtrip() {
     let result_nodes = u64::try_from(result_contents.nodes.len()).expect("node count");
     let result_ways = u64::try_from(result_contents.ways.len()).expect("way count");
     let result_relations = u64::try_from(result_contents.relations.len()).expect("relation count");
-    let total_elements = result_nodes + result_ways + result_relations;
 
     let stderr = merge_out.stderr_str();
 
-    // Pin the "Merge complete: {N} elements written" total.
-    assert!(
-        stderr.contains(&format!(
-            "Merge complete: {total_elements} elements written"
-        )),
-        "ApplyChangesStats::total_elements must equal actual output element count; \
-         expected {total_elements} elements; stderr:\n{stderr}",
-    );
-
-    // Pin the partition: base_X + diff_X == output_X for each kind.
-    // The Base/Diff lines are "  Base: N nodes, M ways, K relations"
-    // / "  Diff: A nodes, B ways, C relations".
+    // The lines are "  plus N nodes, M ways and K relations in blobs ...", which
+    // is there only where a blob was copied without decoding, "  Base: N nodes, M
+    // ways, K relations" and "  Diff: N nodes, M ways, K relations".
     fn extract_three(line: &str) -> Option<(u64, u64, u64)> {
         let nums: Vec<u64> = line
             .split(|c: char| !c.is_ascii_digit())
@@ -1135,6 +1123,10 @@ fn merge_stats_match_output_counts_after_roundtrip() {
             None
         }
     }
+    let (c_n, c_w, c_r) = match stderr.lines().find(|l| l.starts_with("  plus ")) {
+        Some(line) => extract_three(line).expect("claimed nums"),
+        None => (0, 0, 0),
+    };
     let base_line = stderr
         .lines()
         .find(|l| l.trim_start().starts_with("Base:"))
@@ -1146,18 +1138,25 @@ fn merge_stats_match_output_counts_after_roundtrip() {
     let (b_n, b_w, b_r) = extract_three(base_line).expect("Base nums");
     let (d_n, d_w, d_r) = extract_three(diff_line).expect("Diff nums");
 
+    let counted = b_n + b_w + b_r + d_n + d_w + d_r;
+    assert!(
+        stderr.contains(&format!(
+            "Merge complete: {counted} counted elements written\n"
+        )),
+        "expected {counted}; stderr:\n{stderr}",
+    );
     assert_eq!(
-        b_n + d_n,
+        b_n + d_n + c_n,
         result_nodes,
         "node stats must partition the output node set"
     );
     assert_eq!(
-        b_w + d_w,
+        b_w + d_w + c_w,
         result_ways,
         "way stats must partition the output way set"
     );
     assert_eq!(
-        b_r + d_r,
+        b_r + d_r + c_r,
         result_relations,
         "relation stats must partition the output relation set"
     );

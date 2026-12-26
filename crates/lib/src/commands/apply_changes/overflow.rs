@@ -104,7 +104,7 @@ use super::loc_mode::LocMode;
 use super::refresh::StaleProbe;
 use super::rewrite::RewriteMode;
 use super::rewrite_block::{Op, OpContext, Step, Steps, write_op};
-use super::stats::MergeStats;
+use super::stats::ElementCounts;
 
 /// A block sink that numbers the operations written into its blocks: the
 /// writer calls [`op_written`](Self::op_written) after each, and every
@@ -572,7 +572,7 @@ fn write_attempt<S: OpSink>(
         sink.op_written();
         return flush_local(&mut bb, sink);
     }
-    let mut stats = MergeStats::new();
+    let mut stats = ElementCounts::default();
     let mut base_writes = BaseWrites::new(inputs.block, inputs.probe, scratch);
     base_writes.seed = seed;
     let mut cx = OpContext {

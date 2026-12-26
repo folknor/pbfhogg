@@ -1473,6 +1473,9 @@ fn removeid_refuses_claims_that_do_not_fit() {
         matches!(err.kind(), pbfhogg::ErrorKind::InvalidData { .. }),
         "{err:?}"
     );
+    assert_eq!(err.source_path(), Some(input.as_path()), "{err}");
+    assert_eq!(err.blob_index(), Some(2), "{err}");
+    assert!(err.byte_offset().is_some(), "{err}");
     assert!(!output.exists());
 }
 

@@ -24,7 +24,7 @@ recorded in [DEVIATIONS.md](https://github.com/folknor/pbfhogg/blob/main/DEVIATI
 | `renumber` | `renumber` | |
 | `add-locations-to-ways` | `add-locations-to-ways` | |
 | `time-filter` | `time-filter` | |
-| `diff` | `diff` | Content equality instead of version ordering (see [DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#diff-content-equality-vs-version-ordering)) |
+| `diff` | `diff` | Content equality instead of version ordering, and `-s` has the elements of blobs skipped under `-c` on a line of their own (see [DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#diff-content-equality-vs-version-ordering)) |
 | `apply-changes` | `apply-changes` | |
 | `merge-changes` | `merge-changes` | Delete locations ([DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#merge-changes-and-tags-filter-osc-a-deleted-nodes-location-is-both-coordinates-or-neither)) and empty metadata attributes ([DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#merge-changes-and-tags-filter-osc-an-explicit-empty-metadata-attribute-is-written-back)) are written differently; OSC input is read more strictly ([OSC input entries](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#osc-input-the-root-level-is-stricter-than-libosmium) and the other "OSC input" entries) |
 | `fileinfo` | `inspect` | Different name, more capabilities |
@@ -108,7 +108,7 @@ OSC diff still writes its `-o`.
 **Changes by content:** pbfhogg's `diff --format osc` decides what changed by
 content, not by version and timestamp as osmium's `derive-changes` does, and
 roundtrips content - applying the derived OSC to the old PBF gives a file
-`diff` finds identical to the new PBF (metadata, which `diff` ignores, is
+`diff` finds no different from the new PBF (metadata, which `diff` ignores, is
 outside that check). Both tools write a delete for every object only the old
 file holds (see [DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#derive-changes-changes-are-decided-by-content-not-version)).
 

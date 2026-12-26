@@ -1,5 +1,25 @@
 # Apply Changes
 
+## Claimed counts kept apart from counted ones (bygg, 2026-12-26, against `74559d4d`)
+
+Every copied blob now carries whether a worker decoded it, and its count goes to
+one of two numbers. The arm is the landing commit's library code ("Keep claimed
+element counts apart from counted ones"), measured before its last amend. Matched
+rounds of single iterations of `apply-diff`:
+
+| Params | Medians, `74559d4d` against the change | Change slower in | Paired difference | Invocation |
+|---|---|---:|---:|---|
+| `--dataset denmark --cache warm` | 224 against 223 ms | 6 of 8 | +6 ms | `84836596` |
+| `--dataset germany --osc 4705 --cache cold` | 6,412 against 6,003 ms | 8 of 12 | +139 ms | `1452b0cf` |
+| `--dataset denmark --cache warm`, right after it | 587 against 519 ms | 21 of 40 | +35 ms | `e2581e25` |
+| `--dataset denmark --cache warm`, later | 251 against 235 ms | 6 of 12 | +0.3 ms | `926b6c39` |
+
+Verdict: no cost found, and none finer than the noise is ruled out. Warm Denmark
+was slower in 33 of 60 rounds in all. The cold Germany cells ran from 4.2 to 9.4 s
+on the state of the drive, and the Denmark cells after them took over twice their
+usual time, so neither resolves a few percent. An earlier Germany set
+(`9f526b93`) lost one cell to its cache preparation and is not used.
+
 ## Read-ahead inside the pool's copies (bygg, 2026-12-07)
 
 The passthrough copy reads ahead of itself (`sort.md`, "Read-ahead inside the

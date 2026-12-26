@@ -3,7 +3,7 @@
 //!
 //! The content form's contract: on every input the digest accepts, two
 //! files get the same `--form content` digest exactly when
-//! `diff --suppress-common` reports them identical, on every diff path;
+//! `diff --suppress-common` finds no difference, on every diff path;
 //! everything else is refused with no digest printed. The agreement test
 //! below is the drift alarm - it fails if diff's notion of element equality
 //! and the content form ever disagree.
@@ -474,6 +474,14 @@ fn refuses_indexdata_that_misdescribes_its_block() {
 
     digest_ok(&honest);
     assert_refused(&path, "an index claiming ids the block does not hold");
+
+    // The count alone: diff adds the counts of skipped blobs up.
+    let lying = crate::common::adversarial::forge_indexdata_range(&bytes, 1, 1, 1, Some(u64::MAX));
+    std::fs::write(&path, lying).expect("write");
+    assert_refused(
+        &path,
+        "an index claiming more elements than the block holds",
+    );
 }
 
 /// Drop the last string-table entry of a PrimitiveBlock payload, so the

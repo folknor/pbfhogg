@@ -284,8 +284,6 @@ points (2026-12-25); read from source.
   for `host::Host`, `geo::Bbox`, `InputSource` and `RunScratch`; "one shape"
   leaves out `check_ids_and_references` with its two options structs; "its type
   then has no `Default` of its own" cannot hold for a `bool` or an `Option`.
-- `reference/testing.md`, "Test binaries", calls `cancel` the inventory of every
-  command. It counts modules, and source policy holds the list.
 - The header of `crates/lib/src/commands/mod.rs` says every declaration names
   the features that use the module. `input_front` has none, since all groups do.
 - Fixtures of `crates/source-policy/src/rules/test_imports.rs` and
@@ -344,6 +342,14 @@ points (2026-12-25); read from source.
   the command's doing now, not the library's. It is a dated record.
 - The table of claims in `reference/indexdata-trust.md` lists `tags-count` and
   `inspect tags` as if they were two operations.
+- A comment in `write/parallel_gzip.rs` says the memory envelope of the gzip
+  assembly scales with host threads and not with `-j`. Its one caller
+  (`commands/diff/derive.rs`) caps the workers at a fixed `-j`.
+- `docs/cli/commands.md`, on `extract --config`, says simple opens every output
+  before it reads the input. The input's header is read first.
+- `reference/performance/export.md` and `add-locations-to-ways.md` name
+  `df98b8d1`, an amended commit that cannot be looked up elsewhere. The landed
+  commit with the same code is `8b4f9e50`.
 
 ## CMD-146 - Which missing references check describes can differ between runs
 
@@ -502,53 +508,6 @@ be wrong.
 
 Kind: not verified.
 
-## CMD-162 - Claimed numbers are added into counted ones in two library results
-
-Reported by: the implementer of the count-overflow fix, with its spar partner
-(2026-12-26); read from source, not reproduced. A defect a library caller and
-a command line user can see, on input with false indexdata.
-
-- `ApplyChangesStats::base_nodes`, `base_ways` and `base_relations` hold the
-  elements a worker counted and the claims of blobs copied undecoded as one
-  number. The rustdoc says so, but other operations keep claimed numbers in
-  fields of their own (`nodes_copied_claimed` and the like). A one-node blob
-  claiming 20 million nodes makes these fields and the command line's
-  "elements written" wrong by that much, without a word. The items of both
-  routes carry `observed_first`, set where a worker verified the claim; the
-  drain does not look at it for the counts. A fix changes the public struct,
-  the summary and what reads it.
-- `DiffStats::common` is the same: with `suppress_common`, and in
-  `diff_stats`, pairs of equal blobs are counted by their claim. The docs of
-  `diff_stats` say so, the field does not. Inside one unit of work the two are
-  apart (`DiffState::common_claimed`), and `DiffState::finish` adds them up, so
-  a field of its own needs them apart in `DiffStats::add` too.
-
-The removed BUG-005 recorded an agreement to leave the mixing; that was before
-the ruling that claimed numbers are never added to counted ones.
-
-## CMD-163 - diff says "Files are identical" when it compared only part
-
-Reported by: the spar partner of the count-overflow fix (2026-12-26); read from
-source. A defect in user-visible output.
-
-`DiffStats::write_summary` prints "Files are identical (N common elements)"
-whenever no difference was found. With `diff --type way` the nodes may differ
-all the same, and without a filter metadata and way locations are still not
-compared. "No differences among the compared elements" would be true. The
-verifier (`crates/verify/src/diff_summary.rs`, `checks/diff.rs`) with its
-fixture test, `cli_diff.rs` and `cli_merge_join_trust.rs` read the old text.
-
-## CMD-164 - The digest docs promise an equivalence with diff that does not hold
-
-Reported by: the spar partner of the count-overflow fix (2026-12-26); read from
-source. A defect in user documentation.
-
-`docs/cli/commands.md`, "digest", says two files get the same `content` digest
-exactly when `diff --suppress-common` reports them identical, and the same for
-`content-locations`. That holds only where the comparison succeeds and the
-indexdata is true: `diff -c` skips equal blobs by their claims, and refuses
-claims that do not fit in 64 bits.
-
 ## CMD-165 - README statements that are false
 
 Reported by: a newcomer's review of the 0.8.0 documents (2026-12-26); each
@@ -629,22 +588,6 @@ against the sources.
 - The examples of the crate root read `tests/test.osm.pbf`, which an
   application using the library does not have.
 
-## CMD-168 - Refusals of a sum that does not fit say little
-
-Reported by: the implementer of the count-overflow fix, with its spar partner
-(2026-12-26); read from source.
-
-- `apply_changes`, `remove_by_id` and `diff` name neither the file nor the
-  place of the blob, where `sort` and `merge` name both. `check --index` finds
-  the false claims.
-- `JoinStats::merge` (`commands/altw/join.rs`) adds missing locations
-  and blob counts through the same checked additions as claimed counts, and
-  would say "indexdata count claims too large" for them. They cannot overflow
-  in practice.
-- `diff` checks the whole count of a unit after handing its text over, so a
-  caller's writer can hold the text of a unit whose counts are then refused.
-  The docs of `diff` allow for text before a failure.
-
 ## CMD-169 - Diagnostics of a time given as text
 
 Reported by: the implementer of making `commands` private (2026-12-26); read
@@ -676,3 +619,142 @@ Reported by: the scout and spar partner of the count-overflow fix (2026-12-26).
   symlink that appears at the destination during the sync is moved aside as the
   previous output; a mount point there may fail the rename. ADR-0017 records
   the gap.
+
+## CMD-171 - A node or relation without its ID is read as ID 0
+
+Reported by: the implementer of the located export, with its spar partner
+(2026-12-26); read from source, not run. A silent wrong answer on a hand-made
+file.
+
+A plain node, a dense group or a relation without its required ID is read as
+ID 0, and a plain node without `lat` or `lon` as 0 (`WireNode::parse` and
+`WireRelation::parse` in `read/wire.rs` start from 0). Such a file can give a
+way a made-up location in an export or in `add_locations_to_ways`, with no
+missing node reported. A way without its ID is refused; DEVIATIONS.md records
+that the others are not, and osmium reads them alike. The check is one
+comparison each, but plain nodes are parsed per element, so its cost needs a
+look. The partner wanted this fixed early.
+
+## CMD-172 - The ID sets of the sparse location join have no bound
+
+Reported by: the implementer of the located export (2026-12-26); read from
+source, not run.
+
+The sets that pass 0 fills for `add_locations_to_ways` and
+`locate_and_export_ways` have no bound taken from the host's memory. A
+hand-made file whose ways refer to few, widely scattered IDs makes a chunk of
+the bitmap for each: about 1,000 blocks of 1,000 such IDs come to about 4 GiB
+with a location table of 8 MB (worked out from the source, not measured). The
+set of positive IDs is also not charged when the table is judged
+(`way_locations/mod.rs` charges the negative ones). A fix charges
+`IdSet::footprint_bytes` while the sets grow.
+
+## CMD-173 - A run whose output is published but not synced loses its summary
+
+Reported by: the implementer of the located export (2026-12-26); read from
+source, not run.
+
+When the output is in place and only the directory sync fails, `export` now
+prints its summary. `add-locations-to-ways` does not, and with the summary goes
+the number of locations written as (0, 0). Other commands that write files are
+likely the same (not gone through). In the library the statistics are lost for
+good: the operation publishes by itself and returns only the error. A fix would
+carry them in the error or return them beside it.
+
+## CMD-174 - add-locations-to-ways advises a flag combination it then refuses
+
+Reported by: the scout and the implementer of the located export (2026-12-26);
+read from source, not run.
+
+On sorted, indexed input, `--index-type sparse --force` emits the note that
+advises `--index-type external` (`altw.external_hint`: the condition in
+`commands/altw/mod.rs` does not look at `allow_unindexed`, the flag text is in
+`crates/cli/src/host.rs`). `--index-type external` is refused together with
+`--force`. Leaving out `--index-type` works.
+
+## CMD-175 - The history refusal of add-locations-to-ways is recognised by its text
+
+Reported by: the implementer of the located export, with its spar partner
+(2026-12-26). A design weakness, not a defect seen.
+
+`run_add_locations_to_ways` (`crates/cli/src/lib.rs`) adds its hint about
+`--keep-untagged-nodes` where the `InvalidArgument` message contains the name of
+the header feature. The library has no typed kind for "this operation needs an
+option for history". One would serve `apply-changes` and `check --locations`
+too.
+
+## CMD-176 - DEVIATIONS.md says more than osmium does about duplicate node IDs
+
+Reported by: the scout and the implementer of the located export (2026-12-26);
+read from the vendored libosmium source, not run.
+
+"add-locations-to-ways and apply-changes: a node at two coordinates is refused"
+says osmium's sparse index returns whichever record an unstable sort leaves
+first. `flex_mem` sorts only if IDs descend. On ordered input it returns the
+first record, and after a switch to its dense form the last.
+
+## CMD-177 - A failed reread of a verified frame in extract names no file
+
+Reported by: the scout of the error-location work (2026-12-26); read from
+source, not run.
+
+`PreadConsumer::passthrough` (`commands/extract/common.rs`) reads a verified
+node frame again with a bare `read_exact_at(..)?`, so an I/O failure there has
+neither path nor offset. The multi-region consumer locates its errors. This is
+an I/O fault only: an input rewritten during the run is outside the contract.
+
+## CMD-178 - The exact location table is charged 0 bytes where 8 are allocated
+
+Reported by: the implementer of the errors-and-limits work (2026-12-26); read
+from source.
+
+`exact_store_exceeds` (`commands/way_locations/mod.rs`) charges nothing for a
+store of no references, and `StoreBuild::create` (`sparse.rs`) makes one of at
+least 8 bytes. It only matters with a budget of a few bytes.
+
+## CMD-179 - Limits in how a defect or a panic reaches the caller
+
+Reported by: the implementer of the errors-and-limits work, with its spar
+partner (2026-12-26); read from source, not run.
+
+- By design, ADR-0019: a defect that never reaches the consumer of a streamed
+  pass can still be lost, since an unordered pool keeps its first error and an
+  ordered one drops speculative results. In the check pair, a defect of the
+  reference check after its first ordinary failure is not kept either.
+- Open: a panic of a worker started with `threads::scope` goes on in the calling
+  thread, while one in the pipelined decode pool becomes `Panicked`. The shared
+  error lists document it. Making all of them errors was turned down: a release
+  panic on the calling thread (ADR-0021) would still be one, and a caller's own
+  callback can be the source.
+- Checked and left as it is: "A set member was published on its own"
+  (`output.rs`) stays an internal error, since the public API gives no owned
+  member.
+
+## CMD-180 - A huge thread count is cut to 1024 without a word
+
+Reported by: the implementer of the errors-and-limits work (2026-12-26);
+unverified beyond the source.
+
+- `-j` accepts any number up to the width of `usize` and is cut to
+  `MAX_WORKER_THREADS` in silence. Whether it should say so was not discussed.
+- The ceiling is chosen, not measured, and does not bound memory:
+  `ParallelGzipWriter` documents about 9 MiB for each worker. Which commands
+  panicked on a huge `-j` before the ceiling, and which started that many
+  threads, was read and not run, `par_map_reduce` excepted.
+
+## CMD-181 - The located export refuses over things it does not write
+
+Reported by: the implementer of the located export (2026-12-26); read from
+source, not run. Limits, documented or chosen.
+
+- A node that no exported way has still refuses the file if its coordinate does
+  not fit 32-bit integers of 10^-7 degrees (block offset and granularity), since
+  all nodes of a blob are read alike. So does a relation blob that cannot be
+  inflated or framed, since its kind has to be seen. Both are documented.
+- A chosen way with one single reference, or outside the box, refuses the run if
+  its node is missing, though it could never be written. Otherwise the count of
+  missing locations would depend on the box and the geometry. A second count, of
+  the zeros that are really in the output, was thought of and not made.
+- The hints for a file that declares locations on its ways go by the header. A
+  way without any can be in such a file, and a plain export then skips it as
+  invalid. The hint says so; nothing looks at the ways.

@@ -21,7 +21,7 @@
 //! `reference/performance/add-locations-to-ways.md` for measurements.
 
 use super::AddLocationsToWaysOptions;
-use crate::commands::altw::join::{JoinStats, scans_relations};
+use crate::commands::altw::join::{JoinTotals, scans_relations};
 use crate::commands::input_front::InputFront;
 use crate::error::Result;
 use crate::read::input::PinnedInput;
@@ -984,12 +984,13 @@ mod slot_layout_tests {
     }
 }
 
-/// What an external join read and wrote, and the part of it that it left out
-/// unseen: the node blobs whose claims say they hold neither a tagged node nor
-/// one a relation has. `join` counts their nodes, not their blobs.
+/// What an external join wrote, and how many node blobs it left out unseen, as
+/// their claims say they hold neither a tagged node nor one a relation has.
+///
+/// The join decodes the node blobs that its references reach, and does not record
+/// which: those it copies or leaves out whole are all taken as claims.
 pub(super) struct ExternalStats {
-    pub(super) join: JoinStats,
-    pub(super) skipped_nodes: u64,
+    pub(super) join: JoinTotals,
     pub(super) skipped_node_blobs: u64,
 }
 
@@ -1617,7 +1618,7 @@ pub(super) fn external_join_in(
         );
     }
 
-    stats.join.missing_locations = missing_locations;
+    stats.join.counted.missing_locations = missing_locations;
 
     if inject_prepass {
         let member_ways = member_way_ids_ref.map_or(0, crate::idset::IdSet::len);

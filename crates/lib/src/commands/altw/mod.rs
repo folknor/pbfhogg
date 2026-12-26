@@ -18,7 +18,7 @@ use crate::tunables::{AUTO_ANON_HEADROOM_BYTES, AUTO_STORE_BUDGET_PCT};
 use crate::write::OutputBackend;
 use crate::writer::Compression;
 
-use self::join::{AllWayRefs, JoinOptions, JoinStats, run_join, scans_relations, write_indexed};
+use self::join::{AllWayRefs, JoinOptions, JoinTotals, run_join, write_indexed};
 use self::passthrough::Target;
 
 /// How [`add_locations_to_ways`] finds the location of each node of a way.
@@ -209,53 +209,20 @@ pub struct AddLocationsToWaysStats {
 }
 
 impl AddLocationsToWaysStats {
-    /// The result of a sparse run. A node blob it copies has had its claim held
-    /// exact when its coordinates were stored. A relation blob it copies has had
-    /// that only from the scan for relation members. Unindexed input is decoded
-    /// throughout, so nothing in it is a claim.
-    fn of_sparse(join: &JoinStats, options: &AddLocationsToWaysOptions, indexed: bool) -> Self {
-        let mut stats = Self::counted(join);
-        if indexed {
-            stats.move_unscanned_relations(options);
-        }
-        stats
-    }
-
-    /// The result of an external run. It decodes the node blobs that its join
-    /// reaches, and does not record which: those it copies are all taken as
-    /// claims, as are those it left out.
-    fn of_external(
-        external: &external::ExternalStats,
-        options: &AddLocationsToWaysOptions,
-    ) -> Self {
-        let mut stats = Self::counted(&external.join);
-        if options.keep_untagged_nodes {
-            stats.nodes_copied_claimed = std::mem::take(&mut stats.nodes_written);
-        }
-        // Part of the sum they were added to, blob by blob.
-        stats.nodes_dropped -= external.skipped_nodes;
-        stats.nodes_dropped_claimed = external.skipped_nodes;
-        stats.blobs_omitted = external.skipped_node_blobs;
-        stats.move_unscanned_relations(options);
-        stats
-    }
-
-    fn counted(join: &JoinStats) -> Self {
+    fn new(join: &JoinTotals, blobs_omitted: u64) -> Self {
+        let JoinTotals { counted, claimed } = join;
         Self {
-            nodes_written: join.nodes_written,
-            nodes_dropped: join.nodes_dropped,
-            ways_written: join.ways_written,
-            relations_written: join.relations_written,
-            missing_locations: join.missing_locations,
-            blobs_copied: join.blobs_passthrough,
-            blobs_rewritten: join.blobs_decoded,
-            ..Self::default()
-        }
-    }
-
-    fn move_unscanned_relations(&mut self, options: &AddLocationsToWaysOptions) {
-        if !scans_relations(options.keep_untagged_nodes, options.inject_prepass) {
-            self.relations_copied_claimed = std::mem::take(&mut self.relations_written);
+            nodes_written: counted.nodes_written,
+            nodes_copied_claimed: claimed.nodes_copied,
+            nodes_dropped: counted.nodes_dropped,
+            nodes_dropped_claimed: claimed.nodes_dropped,
+            ways_written: counted.ways_written,
+            relations_written: counted.relations_written,
+            relations_copied_claimed: claimed.relations_copied,
+            missing_locations: counted.missing_locations,
+            blobs_copied: counted.blobs_passthrough,
+            blobs_rewritten: counted.blobs_decoded,
+            blobs_omitted,
         }
     }
 
@@ -265,19 +232,18 @@ impl AddLocationsToWaysStats {
         self.blobs_copied + self.blobs_rewritten + self.blobs_omitted
     }
 
-    /// The command line's summary. Its first line has counts and claims in one
-    /// sum, which the run has already refused if it does not fit.
+    /// The command line's summary.
     #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let written = self.nodes_written + self.nodes_copied_claimed;
-        let dropped = self.nodes_dropped + self.nodes_dropped_claimed;
         writeln!(
             w,
-            "add-locations-to-ways: {} nodes read, {written} written, {dropped} dropped, \
-             {} ways, {} relations, {} missing locations",
-            written + dropped,
+            "add-locations-to-ways: counted {} nodes ({} written, {} dropped), {} ways, \
+             {} relations, {} missing locations",
+            self.nodes_written + self.nodes_dropped,
+            self.nodes_written,
+            self.nodes_dropped,
             self.ways_written,
-            self.relations_written + self.relations_copied_claimed,
+            self.relations_written,
             self.missing_locations,
         )?;
         let claims: Vec<String> = [
@@ -292,7 +258,7 @@ impl AddLocationsToWaysStats {
         if !claims.is_empty() {
             writeln!(
                 w,
-                "  Included above, per blob indexdata (unverified): {}",
+                "  plus, per blob indexdata (unverified): {}",
                 claims.join(", ")
             )?;
         }
@@ -601,11 +567,7 @@ fn add_locations_to_ways_to<'a>(
         },
         host,
     )?;
-    Ok(AddLocationsToWaysStats::of_sparse(
-        &stats,
-        options,
-        indexdata_present,
-    ))
+    Ok(AddLocationsToWaysStats::new(&stats, 0))
 }
 
 /// Refuse to drop the untagged versions of a node alone, which would undo the
@@ -635,7 +597,10 @@ fn run_external(
     scratch: &crate::scratch::RunScratch,
 ) -> Result<AddLocationsToWaysStats> {
     let external = external::external_join_in(input, front, output, options, host, scratch)?;
-    Ok(AddLocationsToWaysStats::of_external(&external, options))
+    Ok(AddLocationsToWaysStats::new(
+        &external.join,
+        external.skipped_node_blobs,
+    ))
 }
 
 /// Say why auto left sparse after pass 0 counted the exact store.

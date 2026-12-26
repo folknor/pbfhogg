@@ -1,5 +1,24 @@
 # Diff
 
+## Claimed counts kept apart from counted ones (bygg, 2026-12-26, against `74559d4d`)
+
+Each unit now lists the blob pairs it skips, and the action for such a pair says
+where the blob is. The arm is the landing commit's library code ("Keep claimed
+element counts apart from counted ones"), measured before its last amend. Matched
+rounds of single iterations of `diff-pair`:
+
+| Params | Medians, `74559d4d` against the change | Change slower in | Paired difference | Invocation |
+|---|---|---:|---:|---|
+| `--dataset denmark --from base --to 20261210 --cache warm` | 957 against 940 ms | 3 of 10 | -14 ms | `3d52f68a` |
+| `--dataset germany --from base --to 20260420 --cache cold` | 4,816 against 4,961 ms | 8 of 8 | +94 ms | `0e82b3f2` |
+| the same again | 4,988 against 5,010 ms | 7 of 16 | -12 ms | `996b1853` |
+
+Verdict: no cost found. The first Germany set was slower in every round and was
+repeated for that; twice as many rounds came out level. In the one pair of it
+whose sidecars were compared, 114 of the 158 ms lay after the scan, where the
+output is synced. A warm Germany set (`b2986cb4`) measured nothing: the host could
+not hold both inputs in the page cache that day.
+
 ## Merge join moved beside diff, one element ID and kind (bygg, 2026-12-25, `577ad3b9` against `ca4f10cf`)
 
 The merge join became a module of diff, and the separate element ID and kind

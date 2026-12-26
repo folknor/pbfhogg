@@ -5,7 +5,8 @@
 A program can now say in `Cargo.toml` which part of the library it needs, and the
 operations behind nearly all commands are a documented library API. Who has to act:
 
-- Scripts that read the numbers of blobs from `inspect` or `check --index`, or
+- Scripts that read the numbers of blobs from `inspect` or `check --index`, that
+  read the summary of `diff`, `apply-changes` or `add-locations-to-ways`, or
   that check the `schema_version` of `inspect --json`, and config files of
   `extract --config` with keys that pbfhogg does not know. The command line has
   every command, as before.
@@ -35,6 +36,16 @@ Geocode indexes built with 0.7 can still be read.
   misspelled key, or an `output_header` from a config for osmium, gave outputs other
   than asked for without a word. A `description` is accepted, and so is an
   `output_format` of `pbf` or `osm.pbf`.
+- Scripts that read the summaries of `diff`, `apply-changes` or `add-locations-to-ways`
+  have to change. The numbers of elements in them are now those that the run counted.
+  What it only took from the indexdata of blobs that it did not decode was added in
+  without a word. It is on a line of its own, marked as unverified.
+- `diff` says "No differences in what was compared" where it said "Files are
+  identical", also if only some kinds of elements were compared.
+- `diff --osmium-summary` gives the numbers as `osmium diff -s` does: `left` and
+  `right` are the elements that only one file has, and `different` those that are in
+  both and differ. `left` and `right` were all elements of a file, and `different` had
+  the created and deleted ones too.
 - `add-locations-to-ways` refuses a file with history unless `--keep-untagged-nodes`
   is given, and so does `transform::add_locations_to_ways`. It dropped the versions of
   a node that have no tags, so that a deleted node could be back in a snapshot
@@ -186,6 +197,11 @@ What else is different, by module. In `changes`:
   direct reads. `DiffOptions` has them in `compare`. `type_filter` is a plain
   `TypeFilter`, by default `TypeFilter::all()`. One that takes no kind is refused,
   where any two files compared as equal.
+- `DiffStats::common` and the `base_nodes`, `base_ways` and `base_relations` of
+  `ApplyChangesStats` have only elements that were counted. Those in blobs that were
+  skipped or copied without decoding them are in `common_claimed`,
+  `nodes_copied_claimed`, `ways_copied_claimed` and `relations_copied_claimed`, as the
+  indexdata has it. `total_elements()` is gone, as it added up both.
 - `derive_changes` takes the scratch directory right after the output, and has
   `increment_version` and `timestamp` as `increment_delete_version` and
   `delete_timestamp` in its options.
@@ -429,7 +445,8 @@ In `geojson`:
 ### Changed
 
 - Every command refuses a file whose blobs claim so many elements in their indexdata
-  that the numbers it reports do not fit in 64 bits. `apply-changes` and `diff -c`
+  that the numbers it reports do not fit in 64 bits, and names the blob where the
+  sum stops fitting. `apply-changes` and `diff -c`
   could report a wrong number, and `sort`, `cat --dedupe` and `getid --invert`
   reported the largest one. `diff -q` reports none, and refuses the file too.
 - A way without an ID is refused wherever ways are decoded. It was read as way 0.
@@ -463,8 +480,6 @@ In `geojson`:
 - An error of `inspect --show` about a blob that cannot be decoded says which
   blob of which file it is. A lookup that is cancelled before its end prints
   nothing.
-- The summary of `add-locations-to-ways` says which of its numbers come from
-  indexdata that the run did not make sure of, on a line of their own.
 - The summary of `degrade` gives only the number of blobs for a run that copies
   them, where it used to say `0 elements`.
 - A second writer for one output is refused as `InvalidArgument`, not as an internal

@@ -312,9 +312,8 @@ fn wire_locations(
 ///   malformed, the base is a history file, or a blob without indexdata
 ///   mixes kinds of element. Under `locations_on_ways` also: the base does
 ///   not declare `LocationsOnWays`, or a node that a changed way needs lies
-///   outside the world or is in the base at two locations. Or the
-///   number of elements written, with what copied blobs claim to hold, does
-///   not fit a `u64`, which takes false indexdata.
+///   outside the world or is in the base at two locations. Or the copied
+///   blobs claim more elements of one kind than fit a `u64`.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output is
 ///   the base, under whatever name it was pinned, the base is not a regular
 ///   file, the options fail
@@ -356,7 +355,7 @@ fn wire_locations(
 ///     &options,
 ///     host,
 /// )?;
-/// println!("{} elements, {} deleted", stats.total_elements(), stats.deleted);
+/// println!("{} elements deleted", stats.deleted);
 /// # Ok(())
 /// # }
 /// ```
@@ -725,6 +724,7 @@ pub(crate) fn apply_changes_to(
         drain_tx,
     };
 
+    let source = Arc::from(base.path());
     let drain_cfg = DrainConfig {
         diff: &diff,
         // A single worker comes only from an explicit `-j 1` (the automatic
@@ -734,6 +734,7 @@ pub(crate) fn apply_changes_to(
         compression,
         route: drain_route,
         failure: Arc::clone(&failure),
+        source: &source,
     };
     let drain_channels = DrainChannels {
         drain_rx,
@@ -865,7 +866,7 @@ pub(crate) fn apply_changes_to(
     host.invocation
         .counter("merge_blobs_index_hit", final_stats.blobs_index_hit);
     host.invocation
-        .counter("merge_total_elements", final_stats.total_elements());
+        .counter("merge_total_elements", final_stats.estimated_total());
     host.invocation
         .counter("merge_deleted", final_stats.deleted);
     host.invocation

@@ -577,8 +577,8 @@ fn diff_blob_layout_independence() {
 /// block-pair merge at one worker or several, the unindexed serial stream at
 /// `-j 1` and its key-range planner above it, mixed-sign inputs) and
 /// every type filter, it either returns the same four counts as a text diff
-/// with `suppress_common` of the same inputs (both may skip byte-equal blobs,
-/// so `common` is the claimed count there), or fails with the same error.
+/// with `suppress_common` of the same inputs, and the same claimed one (both may
+/// skip byte-equal blobs), or fails with the same error.
 #[test]
 fn diff_stats_matches_text_diff_on_every_path() {
     let dir = crate::common::test_scratch();
@@ -602,7 +602,12 @@ fn diff_stats_matches_text_diff_on_every_path() {
             relations: true,
         },
     ];
-    let counts = |s: pbfhogg::changes::DiffStats| (s.common, s.created, s.modified, s.deleted);
+    let counts = |s: pbfhogg::changes::DiffStats| {
+        (
+            (s.common, s.common_claimed),
+            (s.created, s.modified, s.deleted),
+        )
+    };
     let mut ok_runs = 0;
     for (label, old, new) in pairs {
         for type_filter in filters {
@@ -690,10 +695,11 @@ fn an_identical_corrupt_pair_is_skipped_wherever_equal_blobs_may_be() {
         let stats = run_diff(true)
             .unwrap_or_else(|e| panic!("-j {jobs} -c: the identical pair must be skipped: {e}"));
         assert_eq!(
-            (stats.common, stats.created, stats.modified, stats.deleted),
-            (40, 0, 0, 0),
+            (stats.common, stats.common_claimed),
+            (0, 40),
             "-j {jobs} -c"
         );
+        assert!(!stats.has_differences(), "-j {jobs} -c");
         // A decode refusal, not merely an error: a unit worker's panic also
         // comes back as an `Internal` error, and a panic that dev's overflow
         // checks raise where release would wrap must not pass for one.

@@ -1503,7 +1503,9 @@ judged. Version zero in OPL admits missing or present version spellings.
 PASS names these qualifications and detail shapes not exercised. The
 stripped verbose listing must match byte for byte, plain listings must
 match its headers, and all summaries and exits must match independent
-content counts. Which equally short edit script is chosen is not judged.
+content counts. The common elements are those a summary counts and those it
+takes from the indexdata of skipped blobs, together; a stripped run may have
+none of the second. Which equally short edit script is chosen is not judged.
 
 OSC diff refuses an unindexed base as a verifier error (its indexed
 derive and pbfhogg's roundtrip apply need indexdata). Its new is osmium's

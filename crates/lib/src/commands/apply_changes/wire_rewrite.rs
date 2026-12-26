@@ -33,7 +33,7 @@ use super::refresh::StaleProbe;
 use super::rewrite_block::{
     ELEMENT_CAP, ELEMENT_OVERHEAD, FIELD_OVERHEAD, RewriteOutput, VARINT_BYTES, osc_bytes,
 };
-use super::stats::MergeStats;
+use super::stats::ElementCounts;
 
 use message::{FieldBuffers, WayFields};
 
@@ -461,7 +461,7 @@ struct WireOutput<'a, 'b> {
     payload: Vec<u8>,
     fields: FieldBuffers,
     refresh: RefreshTally,
-    stats: MergeStats,
+    stats: ElementCounts,
     frames: Vec<(ElementKind, Vec<u8>)>,
     held_bytes: usize,
     frame_ns: u64,
@@ -498,7 +498,7 @@ impl<'a, 'b> WireOutput<'a, 'b> {
             payload: Vec::new(),
             fields: FieldBuffers::default(),
             refresh: RefreshTally::default(),
-            stats: MergeStats::new(),
+            stats: ElementCounts::default(),
             frames: Vec::new(),
             held_bytes: 0,
             frame_ns: 0,

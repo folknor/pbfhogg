@@ -145,17 +145,14 @@ fn write_merge_jobs_fixture(base: &Path, osc: &Path) {
     );
 }
 
-/// Pull just the "Wrote/Base/Diff/Deleted/Blobs" lines out of a
-/// stats summary stderr block. The Blobs line includes total-blob
-/// count which is jobs-independent (both runs decode the same
-/// number of blobs); the byte-rewrite-ratio and blob-size lines
-/// are deliberately *not* compared - they vary with worker
-/// scheduling on multi-blob inputs.
+/// The lines of a stats summary that give numbers of elements. The lines on
+/// blobs and bytes are not compared.
 fn stats_block(stderr: &str) -> Vec<&str> {
     stderr
         .lines()
         .filter(|l| {
             l.starts_with("Merge complete:")
+                || l.starts_with("  plus ")
                 || l.starts_with("  Base:")
                 || l.starts_with("  Diff:")
                 || l.starts_with("  Deleted:")

@@ -591,7 +591,7 @@ fn common_lines_cut_by_elements_with_the_same_answer() {
     let (reference, _) = diff_run(&old, &new, 1, Knobs::default(), false, false);
     assert!(
         reference.ends_with(&format!(
-            "DiffStats {{ common: {count}, created: 0, modified: 0, deleted: 0 }}"
+            "DiffStats {{ common: {count}, common_claimed: 0, created: 0, modified: 0, deleted: 0 }}"
         )),
         "{}",
         &reference[reference.len().saturating_sub(200)..]

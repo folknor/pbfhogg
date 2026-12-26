@@ -12,7 +12,7 @@ use crate::read::input::PinnedInput;
 use crate::write::OutputBackend;
 
 use super::AddLocationsToWaysOptions;
-use super::join::{JoinStats, NodeIndex, altw_output_facts, fit_output, process_block};
+use super::join::{JoinStats, JoinTotals, NodeIndex, altw_output_facts, fit_output, process_block};
 
 /// Read the locations of the referenced nodes in a pass of its own. Only this
 /// fallback (unindexed input under `--force`) does so for a PBF: the indexed
@@ -52,12 +52,12 @@ pub(super) fn write_output(
     options: &AddLocationsToWaysOptions,
     host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
-) -> Result<JoinStats> {
+) -> Result<JoinTotals> {
     host.invocation.marker("ALTW_PASS1_START");
     let index = build_node_index(input, scratch, referenced, host)?;
     host.invocation.marker("ALTW_PASS1_END");
     host.invocation.marker("ALTW_PASS2_START");
-    let stats = write_output_decode_all(
+    let counted = write_output_decode_all(
         input,
         output,
         &index,
@@ -66,7 +66,11 @@ pub(super) fn write_output(
         host,
     )?;
     host.invocation.marker("ALTW_PASS2_END");
-    Ok(stats)
+    // Every blob was decoded, so there is no claim.
+    Ok(JoinTotals {
+        counted,
+        ..JoinTotals::default()
+    })
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -128,7 +132,7 @@ fn write_output_decode_all(
             for block in blocks {
                 writer.write_primitive_block_owned(block)?;
             }
-            stats.merge(&block_stats)?;
+            stats.add(&block_stats);
             decoded_blocks += 1;
             if decoded_blocks.is_multiple_of(64) {
                 host.invocation.counter("altw_pass2_blocks", decoded_blocks);

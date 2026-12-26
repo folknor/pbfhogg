@@ -601,21 +601,22 @@ impl BlobIndex {
     }
 }
 
-/// `total` and `more` elements, of which any may be what blobs claim to hold.
-/// Nothing bounds a claimed count, so a sum that a run reports and that has one
-/// in it is checked: one that does not fit is refused, never wrapped or cut off.
-/// `inspect` and the location join do the same with messages of their own.
-/// Numbers that are reported apart need not fit together, and an estimate that
-/// only sizes or schedules work saturates instead.
+/// `total` and the `count` that one more blob claims. `what` names the blobs
+/// that are added up, such as "copied blobs".
 ///
-/// For numbers of a whole blob or more, never for one element at a time.
+/// Nothing bounds a claimed count, so a sum of claims that a run reports is
+/// checked: one that does not fit is refused, never wrapped or cut off. The
+/// caller locates the refusal at the blob. `inspect` does the same with a message
+/// of its own. A claim is never added to a counted number, which cannot
+/// overflow. An estimate that only sizes or schedules work, or a diagnostic
+/// counter, saturates instead.
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
-pub(crate) fn add_counts(total: u64, more: u64) -> crate::Result<u64> {
-    total.checked_add(more).ok_or_else(|| {
-        crate::Error::invalid_data(
-            "the numbers of elements, some of them claimed by the indexdata of blobs, add \
-             up to more than 64 bits hold",
-        )
+pub(crate) fn add_claimed(total: u64, count: u64, what: &str) -> crate::Result<u64> {
+    total.checked_add(count).ok_or_else(|| {
+        crate::Error::invalid_data(format!(
+            "by their indexdata, the {what} up to this one hold more elements than 64 bits \
+             can count"
+        ))
     })
 }
 

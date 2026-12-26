@@ -2,12 +2,8 @@
 //!
 //! Replaces the removed library-API `diff.rs` test. The OSC variant of diff (which is the
 //! `derive_changes` operation) lives in `cli_derive_changes.rs`.
-//! This file covers the default text-format output. Output goes to
-//! stdout; the `--summary` flag prints `DiffStats::write_summary` to
-//! stderr in pbfhogg format ("`{total} differences: {created}
-//! created, {modified} modified, {deleted} deleted ({common} common)`"
-//! or "`Files are identical ({common} common elements)`"). All tests
-//! pass `--summary` so stats are recoverable.
+//! This file covers the default text-format output, and the summary on
+//! stderr, which the tests read the counts from.
 //!
 //! No imports from `pbfhogg::changes` - a rewrite of
 //! `crates/lib/src/commands/diff/` cannot break these tests by type changes
@@ -20,8 +16,8 @@ use std::path::Path;
 
 use crate::common::{
     TestMember, TestMeta, TestNode, TestRelation, TestWay, assert_indexed, assert_non_indexed,
-    generate_nodes, write_multi_block_test_pbf, write_test_pbf, write_test_pbf_non_indexed,
-    write_test_pbf_sorted,
+    generate_nodes, generate_ways, write_multi_block_test_pbf, write_test_pbf,
+    write_test_pbf_non_indexed, write_test_pbf_sorted,
 };
 use crate::invoker::CliInvoker;
 use crate::invoker::EXIT_FAILED;
@@ -37,6 +33,8 @@ struct DiffOpts {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
 struct DiffStats {
+    /// Those that were counted and those in skipped blobs together: the
+    /// indexdata of the fixtures is right.
     common: u64,
     created: u64,
     modified: u64,
@@ -53,10 +51,7 @@ fn run_diff(old: &Path, new: &Path, opts: DiffOpts) -> (String, DiffStats) {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     // Diff output goes to a file via `-o` and is read back.
     //
-    // Note: do NOT pass --summary. That flips the stderr stats line
-    // from pbfhogg format to osmium format (`left=N right=N same=N
-    // different=N`) and loses the per-counter created/modified/deleted
-    // split. The default summary always fires unless --quiet.
+    // The default summary is on stderr unless --quiet is given.
     let dir_for_output = old.parent().expect("old has parent");
     // Stable name keyed by (suppress_common, verbose, type_filter,
     // jobs) so two run_diff calls in the same test don't collide.
@@ -105,7 +100,7 @@ fn run_diff(old: &Path, new: &Path, opts: DiffOpts) -> (String, DiffStats) {
     (text, stats)
 }
 
-fn run_diff_failing(old: &Path, new: &Path) -> crate::invoker::CliOutput {
+fn run_osmium_summary(old: &Path, new: &Path) -> crate::invoker::CliOutput {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     CliInvoker::new(&invocation_scratch)
         .arg("diff")
@@ -115,16 +110,24 @@ fn run_diff_failing(old: &Path, new: &Path) -> crate::invoker::CliOutput {
         .run()
 }
 
-/// Parse the summary line emitted by `DiffStats::write_summary`:
+/// Parse the summary emitted by `DiffStats::write_summary`: one of
 ///
-///   "Files are identical ({common} common elements)"
-///   "{total} differences: {created} created, {modified} modified, {deleted} deleted ({common} common)"
+///   "No differences in what was compared ({common} common elements counted)"
+///   "{total} differences: {created} created, {modified} modified, {deleted} deleted ({common} common elements counted)"
+///
+/// and, where blobs were skipped, a line that starts with
+///
+///   "  plus {n} common elements in blob pairs skipped without decoding"
 fn parse_diff_stats(stderr: &str) -> Option<DiffStats> {
+    let skipped = match stderr.lines().find(|l| l.starts_with("  plus ")) {
+        Some(line) => first_u64(line)?,
+        None => 0,
+    };
     if let Some(line) = stderr
         .lines()
-        .find(|l| l.starts_with("Files are identical"))
+        .find(|l| l.starts_with("No differences in what was compared"))
     {
-        let common = first_u64(line)?;
+        let common = first_u64(line)? + skipped;
         return Some(DiffStats {
             common,
             ..DiffStats::default()
@@ -144,7 +147,7 @@ fn parse_diff_stats(stderr: &str) -> Option<DiffStats> {
         created: nums[1],
         modified: nums[2],
         deleted: nums[3],
-        common: nums[4],
+        common: nums[4] + skipped,
     })
 }
 
@@ -1134,7 +1137,7 @@ fn unsorted_input_rejected() {
         &[],
     );
 
-    let out = run_diff_failing(&old, &new);
+    let out = run_osmium_summary(&old, &new);
     assert_eq!(
         out.status.code(),
         Some(EXIT_FAILED),
@@ -1403,18 +1406,76 @@ fn osmium_summary_format() {
         &[],
     );
 
-    let (_, stats) = run_diff(&old, &new, DiffOpts::default());
-    assert_eq!(stats.common, 2);
-    assert_eq!(stats.modified, 1);
-    assert_eq!(stats.deleted, 1);
-    assert_eq!(stats.created, 1);
+    // The four classes of osmium: only in the old file, only in the new one,
+    // the same in both, and different in both.
+    let out = run_osmium_summary(&old, &new);
+    let stderr = out.stderr_str();
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l == "Summary: left=1 right=1 same=2 different=1"),
+        "stderr:\n{stderr}"
+    );
+}
 
-    let left = stats.common + stats.modified + stats.deleted;
-    let right = stats.common + stats.modified + stats.created;
-    let different = stats.created + stats.modified + stats.deleted;
-    assert_eq!(left, 4);
-    assert_eq!(right, 4);
-    assert_eq!(different, 3);
+/// The elements of skipped blobs are on a line of their own in both summaries,
+/// with a note on where the number is from.
+#[test]
+fn skipped_blobs_are_on_a_line_of_their_own() {
+    let dir = crate::common::test_scratch();
+    let old = dir.path().join("old.osm.pbf");
+    let new = dir.path().join("new.osm.pbf");
+    let ways = generate_ways(4, 1, 2, 1);
+    write_test_pbf_sorted(&old, &generate_nodes(2, 1), &ways, &[]);
+    write_test_pbf_sorted(&new, &generate_nodes(3, 1), &ways, &[]);
+    for (flags, first) in [
+        (
+            &["-c"][..],
+            "1 differences: 1 created, 0 modified, 0 deleted (2 common elements counted)",
+        ),
+        (&["-c", "-s"], "Summary: left=0 right=1 same=2 different=0"),
+    ] {
+        let invocation_scratch = pbfhogg_test_scratch::scratch();
+        let mut cli = CliInvoker::new(&invocation_scratch).arg("diff");
+        for flag in flags {
+            cli = cli.arg(flag);
+        }
+        let stderr = cli.arg(&old).arg(&new).run().stderr_str().clone();
+        let expected = format!(
+            "{first}\n  plus 4 common elements in blob pairs skipped without decoding, per \
+             their indexdata (unverified)\n"
+        );
+        assert!(stderr.contains(&expected), "stderr:\n{stderr}");
+        assert!(stderr.contains("check --index"), "stderr:\n{stderr}");
+    }
+}
+
+/// Files that differ only in what was not compared are not called identical.
+#[test]
+fn a_comparison_of_ways_does_not_call_files_with_other_nodes_identical() {
+    let dir = crate::common::test_scratch();
+    let old = dir.path().join("old.osm.pbf");
+    let new = dir.path().join("new.osm.pbf");
+    let ways = generate_ways(1, 1, 2, 1);
+    write_test_pbf_sorted(&old, &generate_nodes(2, 1), &ways, &[]);
+    write_test_pbf_sorted(&new, &generate_nodes(3, 1), &ways, &[]);
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let out = CliInvoker::new(&invocation_scratch)
+        .arg("diff")
+        .arg("-t")
+        .arg("way")
+        .arg(&old)
+        .arg(&new)
+        .run();
+    let stderr = out.stderr_str();
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l == "No differences in what was compared (1 common elements counted)"),
+        "stderr:\n{stderr}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -55,7 +55,7 @@ use crate::commands::way_locations::store::{NodeStoreBuild, NodeStoreSink};
 use crate::error::Result;
 
 use super::join::inject_metrics::InjectMetrics;
-use super::join::{JoinStats, NodeIndex, process_block};
+use super::join::{JoinStats, JoinTotals, NodeIndex, process_block, scans_relations};
 use super::reframe::{WayReframeScratch, reframe_way_blob_with_locations};
 
 /// The PBF the join writes.
@@ -358,7 +358,6 @@ fn node_task(
             // blob's count.
             let stats = JoinStats {
                 blobs_passthrough: 1,
-                nodes_read: desc.count,
                 nodes_written: desc.count,
                 ..JoinStats::default()
             };
@@ -602,7 +601,7 @@ pub(super) fn write_output_passthrough(
     inject_prepass: bool,
     inject_metrics: &InjectMetrics,
     host: &crate::host::Entered<'_>,
-) -> Result<JoinStats> {
+) -> Result<JoinTotals> {
     let Target {
         output,
         compression,
@@ -727,7 +726,9 @@ pub(super) fn write_output_passthrough(
         rested: false,
         file: &shared_file,
         writer: &mut writer,
-        total_stats: JoinStats::default(),
+        source,
+        relations_counted: scans_relations(keep_untagged_nodes, inject_prepass),
+        totals: JoinTotals::default(),
         write_ns: 0,
         pt_pread_ns: 0,
         pt_bytes: 0,
@@ -845,7 +846,7 @@ pub(super) fn write_output_passthrough(
         consumer.passthrough(position)?;
     }
     let Pass2Consumer {
-        total_stats,
+        totals,
         write_ns: p2_write_ns,
         pt_pread_ns: p2_pt_pread_ns,
         pt_bytes: p2_pt_bytes,
@@ -873,7 +874,7 @@ pub(super) fn write_output_passthrough(
         .counter("altw_pass2_passthrough_blobs", p2_pt_blobs);
     host.invocation
         .counter("altw_pass2_blobs_dispatched", blobs_dispatched);
-    Ok(total_stats)
+    Ok(totals)
 }
 
 /// Pass 2's consumer: decoded blobs from the workers and passthrough raw
@@ -889,7 +890,12 @@ struct Pass2Consumer<'a> {
     rested: bool,
     file: &'a std::fs::File,
     writer: &'a mut PbfWriter<crate::file_writer::FileWriter>,
-    total_stats: JoinStats,
+    /// The input, to locate the blob whose claim does not fit.
+    source: &'a std::sync::Arc<Path>,
+    /// The scan for relation members ran, which held the claim of every blob of
+    /// relations exact.
+    relations_counted: bool,
+    totals: JoinTotals,
     write_ns: u64,
     pt_pread_ns: u64,
     pt_bytes: u64,
@@ -921,19 +927,21 @@ impl Pass2Consumer<'_> {
         let t_write = crate::counters::Stopwatch::start();
         self.writer.write_raw_owned(frame)?;
         self.write_ns += t_write.elapsed_ns();
-        // Credited by the claimed count, checked: the claim is unbounded.
-        let mut delta = JoinStats {
-            blobs_passthrough: 1,
-            ..JoinStats::default()
-        };
+        let JoinTotals { counted, claimed } = &mut self.totals;
+        counted.blobs_passthrough += 1;
         match desc.kind {
-            Some(ElementKind::Node) => {
-                delta.nodes_read = desc.count;
-                delta.nodes_written = desc.count;
+            // The node pass stored its coordinates, and held its claim exact.
+            Some(ElementKind::Node) => counted.nodes_written += desc.count,
+            Some(ElementKind::Relation) if self.relations_counted => {
+                counted.relations_written += desc.count;
             }
-            Some(ElementKind::Relation) => {
-                delta.relations_written = desc.count;
-            }
+            Some(ElementKind::Relation) => claimed.copy_relations(desc.count).map_err(|e| {
+                e.locate(crate::error::Location::new(
+                    Some(self.source),
+                    Some(desc.blob_index),
+                    Some(crate::ByteOffset(desc.frame_offset)),
+                ))
+            })?,
             Some(ElementKind::Way) | None => {
                 // Ways never pass through (they need location splicing).
                 // `None` means a blob with no indexdata reached the consumer
@@ -942,7 +950,7 @@ impl Pass2Consumer<'_> {
                 // Element stats untouched.
             }
         }
-        self.total_stats.merge(&delta)
+        Ok(())
     }
 }
 
@@ -964,7 +972,7 @@ impl Pass2Consumer<'_> {
     }
 
     fn write_blocks(&mut self, blocks: Vec<OwnedBlock>, block_stats: &JoinStats) -> Result<()> {
-        self.total_stats.merge(block_stats)?;
+        self.totals.counted.add(block_stats);
         let t_write = crate::counters::Stopwatch::start();
         for block in blocks {
             self.writer.write_primitive_block_owned(block)?;
@@ -1003,7 +1011,8 @@ impl crate::ordered_pool::OrderedConsumer<NodeOut> for Pass2Consumer<'_> {
                 let t_write = crate::counters::Stopwatch::start();
                 self.writer.write_raw_owned(frame)?;
                 self.write_ns += t_write.elapsed_ns();
-                self.total_stats.merge(&delta)
+                self.totals.counted.add(&delta);
+                Ok(())
             }
             NodeOut::IndexOnly => Ok(()),
         }

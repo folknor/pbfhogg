@@ -25,7 +25,6 @@ mod view;
 use super::Result;
 use crate::Element;
 use crate::ElementKind;
-use crate::blob_meta::add_counts;
 use crate::coord_fmt::{format_coord, from_decimicro};
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
@@ -149,8 +148,14 @@ pub(crate) fn resolve_workers(
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct DiffStats {
-    /// Elements in both files with the same content.
+    /// Elements in both files with the same content, but for those in
+    /// [`common_claimed`](Self::common_claimed).
     pub common: u64,
+    /// Elements in the pairs of blobs that were skipped because they are the
+    /// same in both files, as their indexdata has it. Nobody counted them: where
+    /// the indexdata is wrong, so is this number. Always 0 for a comparison that
+    /// writes a line for every element.
+    pub common_claimed: u64,
     /// Elements only in the new file.
     pub created: u64,
     /// Elements in both files with different content.
@@ -165,53 +170,57 @@ impl DiffStats {
         self.created > 0 || self.modified > 0 || self.deleted > 0
     }
 
-    /// Fold a unit's counts into these. `common` can be a claim, so the sums
-    /// are checked: each count, and what the summaries make of them, the
-    /// elements of either file and the differences.
-    fn add(&mut self, other: &Self) -> Result<()> {
-        let sum = Self {
-            common: add_counts(self.common, other.common)?,
-            created: add_counts(self.created, other.created)?,
-            modified: add_counts(self.modified, other.modified)?,
-            deleted: add_counts(self.deleted, other.deleted)?,
-        };
-        let changed = add_counts(sum.modified, sum.created)?;
-        add_counts(changed, sum.deleted)?;
-        add_counts(changed, sum.common)?;
-        add_counts(add_counts(sum.modified, sum.deleted)?, sum.common)?;
-        *self = sum;
-        Ok(())
+    /// Fold a unit's counts into these. They are counted, so they fit;
+    /// `common_claimed` has no part in it (see [`SkippedPair`]).
+    fn add_counted(&mut self, unit: &Self) {
+        self.common += unit.common;
+        self.created += unit.created;
+        self.modified += unit.modified;
+        self.deleted += unit.deleted;
     }
 
-    /// The command line's summary text.
+    /// The command line's summary text. It does not call the files identical:
+    /// they can differ in kinds that were left out, in metadata, and in way
+    /// locations where these were not compared.
     #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         let total = self.created + self.modified + self.deleted;
         if total == 0 {
-            writeln!(w, "Files are identical ({} common elements)", self.common)?;
+            write!(w, "No differences in what was compared")?;
         } else {
-            writeln!(
+            write!(
                 w,
-                "{total} differences: {} created, {} modified, {} deleted ({} common)",
-                self.created, self.modified, self.deleted, self.common,
+                "{total} differences: {} created, {} modified, {} deleted",
+                self.created, self.modified, self.deleted,
             )?;
         }
-
-        Ok(())
+        writeln!(w, " ({} common elements counted)", self.common)?;
+        self.write_claimed(w)
     }
 
-    /// The command line's osmium-style summary text (left, right, same, different).
+    /// The command line's summary text in the form of osmium's `diff -s`. Its four
+    /// classes exclude each other: elements only in the left file, only in the
+    /// right one, the same in both, and different in both.
     #[doc(hidden)]
     pub fn write_osmium_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let left = self.common + self.modified + self.deleted;
-        let right = self.common + self.modified + self.created;
-        let different = self.created + self.modified + self.deleted;
         writeln!(
             w,
-            "Summary: left={left} right={right} same={} different={different}",
-            self.common,
+            "Summary: left={} right={} same={} different={}",
+            self.deleted, self.created, self.common, self.modified,
         )?;
+        self.write_claimed(w)
+    }
 
+    /// The line of either summary for what nobody counted.
+    fn write_claimed(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        if self.common_claimed > 0 {
+            writeln!(
+                w,
+                "  plus {} common elements in blob pairs skipped without decoding, per their \
+                 indexdata (unverified)",
+                self.common_claimed,
+            )?;
+        }
         Ok(())
     }
 }
@@ -263,9 +272,8 @@ impl DiffStats {
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): files with indexdata
 ///   repeat one ID over so many blobs, a gigabyte of them, that the
 ///   comparison cannot be divided. Or, with
-///   [`suppress_common`](DiffOptions::suppress_common), the number of elements in
-///   a file, or of those common to both, does not fit a `u64`, which only false
-///   claims of skipped blobs can bring about.
+///   [`suppress_common`](DiffOptions::suppress_common), the skipped blobs claim
+///   more elements than fit a `u64`.
 /// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of a
 ///   file's blobs have indexdata.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
@@ -333,7 +341,7 @@ pub fn diff<'a, 'b>(
 /// [`suppress_common`](DiffOptions::suppress_common) set, without the text.
 /// Where both files have indexdata, a pair of blobs with the same bytes and
 /// the same claims can be skipped undecoded, and those claims are believed:
-/// [`common`](DiffStats::common) counts the blobs by them, damage that both
+/// [`common_claimed`](DiffStats::common_claimed) is made of them, damage that both
 /// files share goes unnoticed, and a false ID range there can change how the
 /// elements around the blobs pair up. The other counts are exact when the
 /// claims are true.
@@ -494,7 +502,11 @@ fn front_facts(
 /// Close the scan: the end marker and the result counters, on every path.
 fn finish_scan(stats: DiffStats, invocation: &crate::host::Recorder) -> DiffStats {
     invocation.marker("DIFF_SCAN_END");
-    invocation.counter("diff_common", stats.common);
+    // Both together, as in earlier records, so only an estimate.
+    invocation.counter(
+        "diff_common",
+        stats.common.saturating_add(stats.common_claimed),
+    );
     invocation.counter("diff_created", stats.created);
     invocation.counter("diff_modified", stats.modified);
     invocation.counter("diff_deleted", stats.deleted);
@@ -563,6 +575,7 @@ fn diff_block_pair<W: Write>(
     let mut consumer = TextConsumer {
         output,
         stats: DiffStats::default(),
+        old: old.path(),
         options: std::marker::PhantomData,
     };
     let merge_stats = units::run(
@@ -599,12 +612,29 @@ fn diff_block_pair<W: Write>(
 /// or not the inputs carried indexdata.
 struct DiffState<'a> {
     options: &'a DiffOptions,
-    /// What was counted.
+    /// What was counted: `common_claimed` stays 0 here.
     stats: DiffStats,
-    /// What the blobs that were skipped as equal claim to hold. Kept apart from
-    /// `stats.common` until the unit ends: added there, a claim could make the
-    /// count of the next element overflow.
-    common_claimed: u64,
+    /// The pairs of blobs that were skipped as equal, in file order.
+    skipped: Vec<SkippedPair>,
+}
+
+/// A pair of blobs skipped as equal: the number of elements it claims, and where
+/// the old file has it.
+///
+/// A unit lists its pairs, and the calling thread adds the claims up in file
+/// order, so that the refusal of claims that do not fit names the blob where the
+/// sum overflows. The list is small beside the unit, which holds two frames and their
+/// bodies for each entry.
+struct SkippedPair {
+    claimed: u64,
+    blob_index: u64,
+    frame_offset: u64,
+}
+
+/// What a unit hands back at its end.
+struct UnitCounts {
+    counted: DiffStats,
+    skipped: Vec<SkippedPair>,
 }
 
 impl<'a> DiffState<'a> {
@@ -612,17 +642,8 @@ impl<'a> DiffState<'a> {
         Self {
             options,
             stats: DiffStats::default(),
-            common_claimed: 0,
+            skipped: Vec::new(),
         }
-    }
-
-    /// The unit's counts, claims included.
-    fn finish(mut self) -> Result<DiffStats> {
-        self.stats.add(&DiffStats {
-            common: self.common_claimed,
-            ..DiffStats::default()
-        })?;
-        Ok(self.stats)
     }
 
     fn details(&self, text: bool) -> MergeDetails {
@@ -651,9 +672,16 @@ impl<'a> DiffState<'a> {
     ) -> Result<()> {
         let type_char = kind.type_char();
         match action {
-            BlockMergeAction::BlobEqual { count, .. } => {
-                self.common_claimed = add_counts(self.common_claimed, count)?;
-            }
+            BlockMergeAction::BlobEqual {
+                count,
+                blob_index,
+                frame_offset,
+                ..
+            } => self.skipped.push(SkippedPair {
+                claimed: count,
+                blob_index,
+                frame_offset,
+            }),
             // A single-sided run's count is counted from the decoded block;
             // count-only runs skip the element walk that exists only to
             // format each line.
@@ -904,7 +932,7 @@ impl Write for TextChunkWriter<'_, '_> {
 
 impl units::UnitSink for TextUnitSink<'_> {
     type Item = Vec<u8>;
-    type Stats = DiffStats;
+    type Stats = UnitCounts;
 
     fn equality(&self) -> crate::content::Equality {
         crate::content::Equality::Relation(self.state.options.relation())
@@ -932,7 +960,7 @@ impl units::UnitSink for TextUnitSink<'_> {
         self.state.record(writer.as_mut(), kind, action)
     }
 
-    fn finish_into(self, out: &mut dyn units::UnitOut<Vec<u8>>) -> Result<DiffStats> {
+    fn finish_into(self, out: &mut dyn units::UnitOut<Vec<u8>>) -> Result<UnitCounts> {
         if let Some(mut pieces) = self.pieces {
             pieces.flush_held(out)?;
             if !pieces.pending.is_empty() {
@@ -941,7 +969,10 @@ impl units::UnitSink for TextUnitSink<'_> {
                 out.send(pieces.pending.into_boxed_slice().into_vec())?;
             }
         }
-        self.state.finish()
+        Ok(UnitCounts {
+            counted: self.state.stats,
+            skipped: self.state.skipped,
+        })
     }
 }
 
@@ -975,6 +1006,8 @@ fn text_unit_limits(invocation: &crate::host::Recorder) -> (usize, usize) {
 struct TextConsumer<'w, 'o, W: Write> {
     output: Option<&'w mut W>,
     stats: DiffStats,
+    /// The old file, to locate the pair whose claim does not fit.
+    old: &'w std::path::Path,
     /// The options the workers' sinks borrow.
     options: std::marker::PhantomData<&'o DiffOptions>,
 }
@@ -993,8 +1026,26 @@ impl<'o, W: Write> units::UnitConsumer for TextConsumer<'_, 'o, W> {
         Ok(())
     }
 
-    fn finish_unit(&mut self, stats: DiffStats) -> Result<()> {
-        self.stats.add(&stats)
+    /// Counts come from units that ended well, after their text, which streams
+    /// while they work. So a caller's writer can hold the text of a unit whose
+    /// claims are refused here, as it can that of any run that fails.
+    fn finish_unit(&mut self, unit: UnitCounts) -> Result<()> {
+        self.stats.add_counted(&unit.counted);
+        for pair in unit.skipped {
+            self.stats.common_claimed = crate::blob_meta::add_claimed(
+                self.stats.common_claimed,
+                pair.claimed,
+                "blobs skipped because both files have them",
+            )
+            .map_err(|e| {
+                e.locate(crate::error::Location::new(
+                    Some(&std::sync::Arc::from(self.old)),
+                    Some(pair.blob_index),
+                    Some(crate::ByteOffset(pair.frame_offset)),
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     fn on_kind_end(
@@ -1130,7 +1181,8 @@ fn diff_element_stream<W: Write>(
                     skip_kind(old_src, new_src, kind)?;
                 }
             }
-            sink.state.finish()
+            // This route decodes everything, so it skips no pair.
+            Ok(sink.state.stats)
         },
     )
 }
@@ -1214,7 +1266,7 @@ impl<W: Write> crate::ordered_pool::StreamConsumer<(), RangeText> for DiffSink<'
             };
             self.record(unit.range.kind, action)?;
         }
-        self.state.stats.add(&unit.counts)?;
+        self.state.stats.add_counted(&unit.counts);
         unit.result
     }
 }

@@ -1890,9 +1890,11 @@ enum Command {
         /// Show detailed changes for modified elements
         #[arg(short = 'v', long)]
         verbose: bool,
-        /// Print osmium-style summary (left/right/same/different
-        /// counts) to stderr instead of the default pbfhogg-format
-        /// summary. The pbfhogg-format summary always fires on
+        /// Print the summary to stderr in the form of osmium's diff -s:
+        /// the elements only in the old file (left), only in the new
+        /// one (right), the same in both, and different in both. Blobs
+        /// skipped with -c are on a line of their own. The
+        /// pbfhogg-format summary always fires on
         /// stderr unless `--quiet` - this flag only swaps the
         /// format, it does not control whether a summary is shown.
         /// Not with -q, which drops the summary
@@ -1944,8 +1946,8 @@ enum Command {
     /// `--form full`: two files get the same digest exactly when they
     /// have the same header and the same elements field for field, metadata,
     /// way coordinates and declared prepass fields included. `--form
-    /// content`: exactly when `diff --suppress-common` reports them
-    /// identical. `--form content-locations`: exactly when `diff --locations
+    /// content`: exactly when `diff --suppress-common` finds no
+    /// difference. `--form content-locations`: exactly when `diff --locations
     /// --suppress-common` does; refuses a file not declaring LocationsOnWays.
     /// Each is independent of compression, blob boundaries,
     /// string-table order and indexdata. Prints `xxh128 vN HEX`, then
@@ -4721,6 +4723,7 @@ fn run_diff(
         } else {
             stats.write_summary(&mut host.diagnostics.summary_writer("diff.summary"))?;
         }
+        host::note_unverified_claims(stats.common_claimed);
     }
     Ok(if stats.has_differences() {
         Outcome::Negative
@@ -5403,6 +5406,13 @@ fn run_apply_changes(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stats = pbfhogg::changes::apply_changes(base, changes, output, opts, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("apply_changes.summary"))?;
+    // Any of them: three claims need not have a sum.
+    host::note_unverified_claims(
+        stats
+            .nodes_copied_claimed
+            .max(stats.ways_copied_claimed)
+            .max(stats.relations_copied_claimed),
+    );
     Ok(())
 }
 

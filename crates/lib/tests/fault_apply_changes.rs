@@ -786,6 +786,9 @@ mod apply_changes {
             ("base_nodes", s.base_nodes),
             ("base_ways", s.base_ways),
             ("base_relations", s.base_relations),
+            ("nodes_copied_claimed", s.nodes_copied_claimed),
+            ("ways_copied_claimed", s.ways_copied_claimed),
+            ("relations_copied_claimed", s.relations_copied_claimed),
             ("diff_nodes", s.diff_nodes),
             ("diff_ways", s.diff_ways),
             ("diff_relations", s.diff_relations),
@@ -960,6 +963,13 @@ mod apply_changes {
         );
         assert_eq!(figure(&figures, "blobs_rewritten"), 1, "{figures:?}");
         assert_eq!(figure(&figures, "blobs_passthrough"), 7, "{figures:?}");
+        // The workers decoded two of the blobs of four nodes, and one of those
+        // nodes is modified.
+        assert_eq!(figure(&figures, "base_nodes"), 7, "{figures:?}");
+        for (name, claimed) in [("nodes", 12), ("ways", 8), ("relations", 2)] {
+            let name = format!("{name}_copied_claimed");
+            assert_eq!(figure(&figures, &name), claimed, "{figures:?}");
+        }
         assert_eq!(
             figure(&figures, "blobs_index_hit"),
             7,
@@ -983,6 +993,16 @@ mod apply_changes {
         );
         assert_eq!(figure(&figures, "blobs_rewritten"), 1, "{figures:?}");
         assert_eq!(figure(&figures, "blobs_passthrough"), 7, "{figures:?}");
+        for (name, counted) in [
+            ("base_nodes", 19),
+            ("base_ways", 8),
+            ("base_relations", 2),
+            ("nodes_copied_claimed", 0),
+            ("ways_copied_claimed", 0),
+            ("relations_copied_claimed", 0),
+        ] {
+            assert_eq!(figure(&figures, name), counted, "{figures:?}");
+        }
         assert_eq!(
             figure(&figures, "blobs_index_hit"),
             0,

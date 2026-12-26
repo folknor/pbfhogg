@@ -1074,11 +1074,21 @@ fn merge_stats_accuracy() {
 
     let out = run_apply_ok(&base, &osc, &output);
     let stderr = out.stderr_str();
+    // No change is to a relation, so nobody counts the one in the blob that is
+    // copied.
+    assert!(
+        stderr.contains(
+            "Merge complete: 4 counted elements written\n  plus 0 nodes, 0 ways and 1 relations \
+             in blobs copied without decoding, per their indexdata (unverified)\n"
+        ),
+        "stats: {stderr}"
+    );
+    assert!(stderr.contains("check --index"), "stats: {stderr}");
     // Format: "  Base: {nodes} nodes, {ways} ways, {relations} relations"
     //         "  Diff: {nodes} nodes, {ways} ways, {relations} relations"
     //         "  Deleted: {N}"
     assert!(
-        stderr.contains("Base: 1 nodes, 0 ways, 1 relations"),
+        stderr.contains("Base: 1 nodes, 0 ways, 0 relations"),
         "stats: {stderr}"
     );
     assert!(
@@ -3276,7 +3286,11 @@ fn merge_type_transition_node_to_relation_skipping_ways() {
 
     let stderr = out.stderr_str();
     assert!(
-        stderr.contains("Base: 2 nodes, 0 ways, 1 relations"),
+        stderr.contains("  plus 2 nodes, 0 ways and 1 relations in blobs copied"),
+        "stats: {stderr}"
+    );
+    assert!(
+        stderr.contains("Base: 0 nodes, 0 ways, 0 relations"),
         "stats: {stderr}"
     );
     assert!(

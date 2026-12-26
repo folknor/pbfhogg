@@ -187,56 +187,130 @@ fn write_claims(path: &Path, counts: [u64; 2]) {
     std::fs::write(path, bytes).expect("write");
 }
 
-/// Claimed counts go into the result of a run that copies the blobs. A result
-/// that does not fit is refused, not wrapped.
+/// What the indexdata of a copied blob claims is not added to what was counted.
 #[test]
-fn apply_changes_refuses_counts_that_do_not_fit() {
+fn apply_changes_counts_no_claim() {
     let dir = common::test_scratch();
     let base = dir.path().join("base.osm.pbf");
     let osc = dir.path().join("changes.osc");
     let out = dir.path().join("out.osm.pbf");
-    let run_on = |counts, changes: &str, host: &pbfhogg::host::Host| {
-        write_claims(&base, counts);
-        write_osc(&osc, changes);
+    write_claims(&base, [20_000_000, 5]);
+    write_osc(&osc, "<delete><node id=\"6\"/></delete>");
+    let host = common::test_host();
+    let options = ApplyChangesOptions::default();
+    let stats = apply_changes(&base, &osc, common::out(&out), &options, &host).expect("apply");
+    assert_eq!((stats.base_nodes, stats.deleted), (4, 1));
+}
+
+/// The same for a pair of blobs that a comparison skips.
+#[test]
+fn a_comparison_counts_no_claim() {
+    let dir = common::test_scratch();
+    let old = dir.path().join("old.osm.pbf");
+    write_claims(&old, [20_000_000, 5]);
+    let host = common::test_host();
+    let stats = diff_stats(&old, &old, &CompareOptions::default(), &host).expect("diff");
+    assert_eq!(stats.common, 0);
+}
+
+/// The refusal of claims that do not fit names the file and the blob.
+#[test]
+fn claims_that_do_not_fit_are_located() {
+    let dir = common::test_scratch();
+    let base = dir.path().join("base.osm.pbf");
+    let osc = dir.path().join("changes.osc");
+    write_claims(&base, [u64::MAX, 1]);
+    write_osc(&osc, "");
+    let host = common::test_host();
+    let out = common::out(dir.path().join("out.osm.pbf"));
+    let applied = apply_changes(&base, &osc, out, &ApplyChangesOptions::default(), &host);
+    let compared = diff_stats(&base, &base, &CompareOptions::default(), &host);
+    for err in [applied.map(drop), compared.map(drop)] {
+        let err = err.expect_err("the claims do not fit");
+        assert_eq!(err.source_path(), Some(base.as_path()), "{err}");
+        assert_eq!(err.blob_index(), Some(2), "{err}");
+        assert!(err.byte_offset().is_some(), "{err}");
+    }
+}
+
+/// Claims are added up by kind of element, apart from what was counted. A sum that
+/// does not fit is refused, not wrapped.
+#[test]
+fn apply_changes_refuses_claims_that_do_not_fit() {
+    let dir = common::test_scratch();
+    let base = dir.path().join("base.osm.pbf");
+    let osc = dir.path().join("changes.osc");
+    let out = dir.path().join("out.osm.pbf");
+    let run_on = |host: &pbfhogg::host::Host| {
         let options = ApplyChangesOptions::default();
         apply_changes(&base, &osc, common::out_replace(&out), &options, host)
     };
-    let run = |counts, changes: &str| run_on(counts, changes, &common::test_host());
-    let create = "<create><node id=\"20\" lat=\"1\" lon=\"1\"/></create>";
-    // The first blob is copied, the second one rewritten and counted.
-    let delete = "<delete><node id=\"6\"/></delete>";
+    let check = |new_host: &dyn Fn() -> pbfhogg::host::Host| {
+        write_osc(&osc, "");
+        write_claims(&base, [u64::MAX - 1, 1]);
+        let stats = run_on(&new_host()).expect("the claims fit");
+        assert_eq!(stats.nodes_copied_claimed, u64::MAX);
+        assert_eq!(stats.base_nodes, 0);
 
-    let stats = run([u64::MAX - 1, 1], "").expect("the sum fits");
-    assert_eq!(stats.total_elements(), u64::MAX);
-    std::fs::remove_file(&out).expect("remove");
-    let refused = |result: pbfhogg::Result<ApplyChangesStats>| {
-        let err = result.expect_err("the sum does not fit");
+        // The first blob is copied and the second one rewritten.
+        write_osc(
+            &osc,
+            "<create><node id=\"20\" lat=\"1\" lon=\"1\"/></create>\
+             <delete><node id=\"6\"/></delete>",
+        );
+        write_claims(&base, [u64::MAX, 5]);
+        let stats = run_on(&new_host()).expect("counted elements are apart");
+        assert_eq!(stats.nodes_copied_claimed, u64::MAX);
+        assert_eq!((stats.base_nodes, stats.diff_nodes), (4, 1));
+        let mut summary = Vec::new();
+        stats.write_summary(&mut summary).expect("summary");
+        let summary = String::from_utf8(summary).expect("utf-8");
+        assert!(
+            summary.starts_with(
+                "Merge complete: 5 counted elements written\n  \
+                 plus 18446744073709551615 nodes, 0 ways and 0 relations in blobs copied \
+                 without decoding, per their indexdata (unverified)\n"
+            ),
+            "{summary}"
+        );
+
+        // Another kind has a figure of its own.
+        write_osc(&osc, "");
+        let ways = common::generate_ways(2, 1, 2, 1);
+        write_multi_block_test_pbf(&base, &generate_nodes(5, 1), &ways, &[], 5);
+        let bytes = std::fs::read(&base).expect("read");
+        let bytes = forge_indexdata_range(&bytes, 1, 1, 5, Some(u64::MAX));
+        std::fs::write(&base, bytes).expect("write");
+        let stats = run_on(&new_host()).expect("each kind fits");
+        assert_eq!(
+            (stats.nodes_copied_claimed, stats.ways_copied_claimed),
+            (u64::MAX, 2)
+        );
+
+        std::fs::remove_file(&out).expect("remove");
+        write_claims(&base, [u64::MAX, 1]);
+        let err = run_on(&new_host()).expect_err("the claims do not fit");
         assert!(
             matches!(err.kind(), ErrorKind::InvalidData { .. }),
             "{err:?}"
         );
         assert!(!out.exists(), "nothing is published");
     };
-    refused(run([u64::MAX, 1], ""));
-    refused(run([u64::MAX - 5, 5], create));
-    refused(run([u64::MAX - 3, 5], delete));
-    let stats = run([u64::MAX - 4, 5], delete).expect("four are left");
-    assert_eq!(stats.total_elements(), u64::MAX);
-
+    check(&common::test_host);
     // The route that reads the copied blobs itself.
     #[cfg(pbfhogg_test_hooks)]
-    {
-        std::fs::remove_file(&out).expect("remove");
+    check(&|| {
         let host = common::test_host();
         let owned = &host.invocation.faults().apply_changes_force_owned_route;
         owned.store(true, std::sync::atomic::Ordering::Relaxed);
-        refused(run_on([u64::MAX, 1], "", &host));
-    }
+        host
+    });
 }
 
-/// The same for a comparison, which counts a pair of equal blobs by the claim.
+/// The same for a comparison, which skips pairs of equal blobs. Kinds of elements
+/// are compared one by one, and their claims have one sum.
 #[test]
-fn a_comparison_refuses_counts_that_do_not_fit() {
+fn a_comparison_refuses_claims_that_do_not_fit() {
     let dir = common::test_scratch();
     let (old, new) = (
         dir.path().join("old.osm.pbf"),
@@ -257,19 +331,24 @@ fn a_comparison_refuses_counts_that_do_not_fit() {
         let written = diff(old, new, &mut Vec::new(), &options, &host);
         [counted, written]
     };
-    for jobs in [1, 2] {
-        write_claims(&old, [u64::MAX - 1, 1]);
-        for stats in run(&old, &old, jobs) {
-            assert_eq!(stats.expect("the sum fits").common, u64::MAX);
-        }
-        write_claims(&old, [u64::MAX, 1]);
-        for stats in run(&old, &old, jobs) {
-            let err = stats.expect_err("the sum does not fit");
+    let refused = |old: &Path, jobs| {
+        for stats in run(old, old, jobs) {
+            let err = stats.expect_err("the claims do not fit");
             assert!(
                 matches!(err.kind(), ErrorKind::InvalidData { .. }),
                 "{err:?}"
             );
         }
+    };
+    for jobs in [1, 2] {
+        write_claims(&old, [u64::MAX - 1, 1]);
+        for stats in run(&old, &old, jobs) {
+            let stats = stats.expect("the claims fit");
+            assert_eq!((stats.common, stats.common_claimed), (0, u64::MAX));
+        }
+        write_claims(&old, [u64::MAX, 1]);
+        refused(&old, jobs);
+
         // One equal pair by its claim, then nodes that are counted.
         write_claims(&old, [u64::MAX, 5]);
         let mut nodes = generate_nodes(10, 1);
@@ -279,61 +358,21 @@ fn a_comparison_refuses_counts_that_do_not_fit() {
         let bytes = forge_indexdata_range(&bytes, 1, 1, 5, Some(u64::MAX));
         std::fs::write(&new, bytes).expect("write");
         for stats in run(&old, &new, jobs) {
-            let err = stats.expect_err("the sum does not fit");
-            assert!(
-                matches!(err.kind(), ErrorKind::InvalidData { .. }),
-                "{err:?}"
-            );
+            let stats = stats.expect("counted elements are apart");
+            assert_eq!((stats.common, stats.common_claimed), (4, u64::MAX));
+            assert_eq!((stats.created, stats.modified, stats.deleted), (0, 1, 0));
+            stats.write_summary(&mut Vec::new()).expect("summary");
+            stats
+                .write_osmium_summary(&mut Vec::new())
+                .expect("summary");
         }
-    }
-}
 
-/// What has to fit is what the result and its summaries give: each count, the
-/// elements of either file, and the differences. Not the sum of all four counts.
-/// It holds across the kinds of element too, which are compared one by one.
-#[test]
-fn a_comparison_refuses_only_totals_it_reports() {
-    let dir = common::test_scratch();
-    let write = |name: &str, last: Option<i64>, ways: usize, claimed: u64| {
-        let path = dir.path().join(name);
-        let mut nodes = generate_nodes(5, 1);
-        nodes.extend(last.into_iter().flat_map(|id| generate_nodes(1, id)));
-        let ways = common::generate_ways(ways, 1, 2, 1);
-        write_multi_block_test_pbf(&path, &nodes, &ways, &[], 5);
-        let bytes = std::fs::read(&path).expect("read");
-        let bytes = forge_indexdata_range(&bytes, 1, 1, 5, Some(claimed));
-        std::fs::write(&path, bytes).expect("write");
-        path
-    };
-    for jobs in [1, 2] {
-        let compare = CompareOptions {
-            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-            ..CompareOptions::default()
-        };
-        let run = |old: &Path, new: &Path| diff_stats(old, new, &compare, &common::test_host());
-        let refused = |old: &Path, new: &Path| {
-            let err = run(old, new).expect_err("a total does not fit");
-            assert!(
-                matches!(err.kind(), ErrorKind::InvalidData { .. }),
-                "{err:?}"
-            );
-        };
-
-        let old = write("old.osm.pbf", Some(6), 0, u64::MAX - 1);
-        let new = write("new.osm.pbf", Some(7), 0, u64::MAX - 1);
-        let stats = run(&old, &new).expect("each file has as many as fit");
-        assert_eq!(
-            (stats.common, stats.created, stats.modified, stats.deleted),
-            (u64::MAX - 1, 1, 0, 1)
-        );
-
-        let less = write("less.osm.pbf", None, 0, u64::MAX);
-        let more = write("more.osm.pbf", Some(6), 0, u64::MAX);
-        refused(&less, &more);
-        refused(&more, &less);
-
-        let ways = write("ways.osm.pbf", None, 1, u64::MAX);
-        refused(&ways, &ways);
+        let ways = common::generate_ways(1, 1, 2, 1);
+        write_multi_block_test_pbf(&old, &generate_nodes(5, 1), &ways, &[], 5);
+        let bytes = std::fs::read(&old).expect("read");
+        let bytes = forge_indexdata_range(&bytes, 1, 1, 5, Some(u64::MAX));
+        std::fs::write(&old, bytes).expect("write");
+        refused(&old, jobs);
     }
 }
 

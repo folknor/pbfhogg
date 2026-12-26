@@ -463,13 +463,20 @@ pub(crate) fn element_version(e: &Element<'_>) -> Option<i32> {
 
 /// Actions emitted by both merges, to a [`MergeSink`].
 pub(crate) enum BlockMergeAction<'a> {
-    /// All elements in this blob are unchanged (count from indexdata).
+    /// All elements in this blob are unchanged. `count` is its claim, and
+    /// `blob_index` and `frame_offset` say where the old file has it.
     /// Emitted by the compressed-byte comparison when `skip_equal_blobs` is
     /// true and a fresh old/new blob pair has identical compressed bytes.
-    /// `first` and `last` are the pair's first and last IDs in OSM order,
-    /// from its claim, which is exact because a mixed-sign claim (whose
-    /// first ID the range cannot name) is never skipped.
-    BlobEqual { count: u64, first: i64, last: i64 },
+    /// `first` and `last` are the pair's first and last IDs in OSM order, as
+    /// its claim has them, believed like the count. The claim names them because
+    /// a mixed-sign one (whose first ID the range cannot name) is never skipped.
+    BlobEqual {
+        count: u64,
+        first: i64,
+        last: i64,
+        blob_index: u64,
+        frame_offset: u64,
+    },
     /// Every element of the run exists only in old.
     BlobOldOnly(BlockRun<'a>),
     /// Every element of the run exists only in new.
@@ -895,7 +902,8 @@ pub(crate) struct BlockPairMergeStats {
     /// Blob pairs that matched via compressed-byte equality (no decode).
     pub pairs_byte_equal: u64,
     /// By the claims of the blobs, so this stops at the largest number: it is
-    /// for the sidecar alone, and `DiffState` checks what the caller gets.
+    /// for the sidecar alone. The caller gets a sum that is checked
+    /// (`DiffStats::common_claimed`).
     pub elements_byte_equal: u64,
     /// Overlapping blob pairs that required decoding both sides for element merge.
     pub pairs_overlapping_decoded: u64,
@@ -1742,6 +1750,8 @@ pub(crate) fn block_pair_merge_phase<S: MergeSink>(
                                     op.index.max_id,
                                 ),
                                 last: blob_last(&op.index),
+                                blob_index: op.blob_index,
+                                frame_offset: op.frame_offset,
                             },
                         )?;
                         continue;

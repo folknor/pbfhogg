@@ -112,7 +112,8 @@ impl<'a> CreateEncoder<'a> {
                 writer.write_raw_owned(frame)
             },
         )?;
-        stats.record_created(kind, added)
+        stats.record_created(kind, added);
+        Ok(())
     }
 }
 

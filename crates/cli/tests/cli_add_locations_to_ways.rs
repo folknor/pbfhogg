@@ -231,10 +231,10 @@ fn out_of_domain_node_coordinates_are_refused_by_both_backends() {
 }
 
 /// A node blob holding only untagged non-member nodes is dropped whole by
-/// the external join without a decode; its nodes still count as read and
-/// dropped, exactly as sparse counts them one by one.
+/// the external join without a decode. The summary has its nodes on the line for
+/// claims, where sparse counts them one by one.
 #[test]
-fn wholly_dropped_node_blob_is_counted_by_both_backends() {
+fn wholly_dropped_node_blob_is_in_the_summary_of_both_backends() {
     let nodes: Vec<TestNode> = (1..=3)
         .map(|id| TestNode {
             id,
@@ -250,7 +250,17 @@ fn wholly_dropped_node_blob_is_counted_by_both_backends() {
         tags: vec![("highway", "residential")],
         meta: None,
     }];
-    for backend in [IndexBackend::Sparse, IndexBackend::External] {
+    for (backend, summary) in [
+        (
+            IndexBackend::Sparse,
+            "counted 3 nodes (0 written, 3 dropped), 1 ways, 0 relations, 0 missing locations\n",
+        ),
+        (
+            IndexBackend::External,
+            "counted 0 nodes (0 written, 0 dropped), 1 ways, 0 relations, 0 missing locations\n  \
+             plus, per blob indexdata (unverified): 3 nodes dropped\n",
+        ),
+    ] {
         let dir = crate::common::test_scratch();
         let input = dir.path().join("input.osm.pbf");
         let output = dir.path().join("output.osm.pbf");
@@ -263,8 +273,7 @@ fn wholly_dropped_node_blob_is_counted_by_both_backends() {
             out.stderr_str(),
         );
         assert!(
-            out.stderr_str()
-                .contains("3 nodes read, 0 written, 3 dropped"),
+            out.stderr_str().contains(summary),
             "{backend:?}: stats counters mismatch; stderr:\n{}",
             out.stderr_str(),
         );
@@ -498,7 +507,7 @@ fn drop_untagged_nodes() {
     // entire point is "untagged nodes are dropped").
     assert!(
         out.stderr_str()
-            .contains("3 nodes read, 2 written, 1 dropped"),
+            .contains("counted 3 nodes (2 written, 1 dropped)"),
         "stats counters mismatch; stderr:\n{}",
         out.stderr_str(),
     );
@@ -518,7 +527,7 @@ fn keep_untagged_nodes() {
 
     assert!(
         out.stderr_str()
-            .contains("3 nodes read, 3 written, 0 dropped"),
+            .contains("counted 3 nodes (3 written, 0 dropped)"),
         "stats counters mismatch; stderr:\n{}",
         out.stderr_str(),
     );
@@ -733,7 +742,7 @@ fn passthrough_drop_untagged_nodes() {
 
     assert!(
         out.stderr_str()
-            .contains("3 nodes read, 2 written, 1 dropped"),
+            .contains("counted 3 nodes (2 written, 1 dropped)"),
         "stats counters mismatch; stderr:\n{}",
         out.stderr_str(),
     );
@@ -750,7 +759,7 @@ fn passthrough_keep_untagged_nodes() {
 
     assert!(
         out.stderr_str()
-            .contains("3 nodes read, 3 written, 0 dropped"),
+            .contains("counted 3 nodes (3 written, 0 dropped)"),
         "stats counters mismatch; stderr:\n{}",
         out.stderr_str(),
     );

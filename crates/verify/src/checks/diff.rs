@@ -7,7 +7,9 @@
 //! with or without `--verbose`. The indexed verbose listing is judged record
 //! by record against osmium's content; the stripped verbose listing must
 //! equal it byte for byte; each plain listing must equal its header lines;
-//! every run's summary must carry the expected class and common counts and
+//! every run's summary must carry the expected class and common counts, the
+//! common ones being those it counted and those it took from the indexdata of
+//! blobs it skipped, which a stripped run cannot have, and
 //! its exit status must say whether anything differs. Every run passes a
 //! fixed worker count above one, and the stripped runs' stderr must carry
 //! pbfhogg's sequential-fallback note and the indexed runs' must not
@@ -36,7 +38,7 @@ use std::path::{Path, PathBuf};
 
 use crate::argv::PbfArgv;
 use crate::diff_summary::{
-    Counts, JOBS, fallback_note, parse_pbfhogg_summary, record_fallback_note,
+    Counts, JOBS, Summary, fallback_note, parse_pbfhogg_summary, record_fallback_note,
 };
 use crate::error::Error;
 use crate::harness::{Harness, Verdict};
@@ -73,7 +75,7 @@ struct DiffRun {
     label: &'static str,
     listing: PathBuf,
     code: Option<i32>,
-    summary: Option<Counts>,
+    summary: Option<Summary>,
     fallback_note: bool,
 }
 
@@ -261,13 +263,15 @@ impl DiffRuns {
     fn check(&self, harness: &mut Harness, expected: Counts) -> Result<(), Error> {
         let expected_code =
             i32::from((expected.created + expected.modified + expected.deleted) > 0);
-        for run in [
-            &self.indexed_verbose,
-            &self.indexed_plain,
-            &self.unindexed_verbose,
-            &self.unindexed_plain,
-        ] {
-            let ok = run.summary == Some(expected) && run.code == Some(expected_code);
+        let runs = [
+            (&self.indexed_verbose, false),
+            (&self.indexed_plain, false),
+            (&self.unindexed_verbose, true),
+            (&self.unindexed_plain, true),
+        ];
+        for (run, stripped) in runs {
+            let ok = run.summary.is_some_and(|s| s.agrees(&expected, stripped))
+                && run.code == Some(expected_code);
             harness.msg(&format!(
                 "  {}: exit {:?}, summary {:?}: {}",
                 run.label,
@@ -280,12 +284,7 @@ impl DiffRuns {
                 Verdict::from_pass(ok),
             );
         }
-        for (run, stripped) in [
-            (&self.indexed_verbose, false),
-            (&self.indexed_plain, false),
-            (&self.unindexed_verbose, true),
-            (&self.unindexed_plain, true),
-        ] {
+        for (run, stripped) in runs {
             record_fallback_note(harness, run.label, stripped, run.fallback_note);
         }
 
@@ -747,36 +746,6 @@ fn header_projection_difference(verbose: &Path, plain: &Path) -> Result<Option<u
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    #[test]
-    fn pbfhogg_summaries_parse_strictly() {
-        assert_eq!(
-            parse_pbfhogg_summary(
-                "note: something\n10321 differences: 5589 created, 3489 modified, 1243 deleted (59147550 common)\n"
-            ),
-            Some(Counts {
-                created: 5589,
-                modified: 3489,
-                deleted: 1243,
-                common: 59_147_550
-            })
-        );
-        assert_eq!(
-            parse_pbfhogg_summary("Files are identical (59152282 common elements)"),
-            Some(Counts {
-                common: 59_152_282,
-                ..Counts::default()
-            })
-        );
-        for text in [
-            "10 differences: 5 created, 3 modified, 1 deleted (5 common)",
-            "Files are identical (1 common elements)\nFiles are identical (1 common elements)",
-            "0 differences: 0 created, 0 modified, 0 deleted (5 common)",
-            "",
-        ] {
-            assert_eq!(parse_pbfhogg_summary(text), None, "{text}");
-        }
-    }
 
     #[test]
     fn headers_name_kind_and_signed_id() {

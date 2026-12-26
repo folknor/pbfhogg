@@ -2169,8 +2169,11 @@ fn write_frame(
 /// fit are refused.
 fn count_passthrough(entry: &BlobEntry, counts: &mut WriteCounts) -> Result<()> {
     if !entry.index_scanned {
-        counts.passthrough_claimed =
-            crate::blob_meta::add_counts(counts.passthrough_claimed, entry.index.count)?;
+        counts.passthrough_claimed = crate::blob_meta::add_claimed(
+            counts.passthrough_claimed,
+            entry.index.count,
+            "copied blobs",
+        )?;
         return Ok(());
     }
     match entry.index.kind {

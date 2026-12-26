@@ -176,18 +176,54 @@ impl Lookup<'_> {
     }
 }
 
-/// What a join read and wrote, summed blob by blob. The public result of
-/// `add_locations_to_ways` is worked out from it once, after the run, which is
-/// when it separates counted elements from claimed ones: which blobs of a run
-/// were credited unchecked follows from its route and options.
-///
-/// Every input node is counted once in `nodes_read` and once in either
-/// `nodes_written` or `nodes_dropped`. A node blob copied raw or dropped
-/// whole without a decode is credited by its indexdata `count` claim
-/// (reference/indexdata-trust.md); decoded blobs are counted per element.
+/// What a join wrote, summed blob by blob: what was counted, and apart from it
+/// what blobs claim that the run did not make sure of. `add_locations_to_ways`
+/// returns the two as they are.
+#[derive(Default)]
+pub(in crate::commands::altw) struct JoinTotals {
+    pub(in crate::commands::altw) counted: JoinStats,
+    pub(in crate::commands::altw) claimed: JoinClaims,
+}
+
+/// The elements of blobs that a join copied or left out on the word of their
+/// indexdata. The code that knows why a blob was not taken apart credits it here
+/// or to [`JoinStats`]: here unless its route holds the claim of every such blob
+/// exact (reference/indexdata-trust.md).
+#[derive(Default)]
+pub(in crate::commands::altw) struct JoinClaims {
+    pub(in crate::commands::altw) nodes_copied: u64,
+    pub(in crate::commands::altw) nodes_dropped: u64,
+    pub(in crate::commands::altw) relations_copied: u64,
+}
+
+impl JoinClaims {
+    /// Credit a node blob copied whole. Claims that do not fit are refused; the
+    /// caller locates the refusal at the blob, here and below.
+    pub(in crate::commands::altw) fn copy_nodes(&mut self, count: u64) -> Result<()> {
+        credit(&mut self.nodes_copied, count, "copied node blobs")
+    }
+
+    /// Credit a node blob left out whole.
+    pub(in crate::commands::altw) fn drop_nodes(&mut self, count: u64) -> Result<()> {
+        credit(&mut self.nodes_dropped, count, "omitted node blobs")
+    }
+
+    /// Credit a relation blob copied whole.
+    pub(in crate::commands::altw) fn copy_relations(&mut self, count: u64) -> Result<()> {
+        credit(&mut self.relations_copied, count, "copied relation blobs")
+    }
+}
+
+fn credit(total: &mut u64, count: u64, what: &str) -> Result<()> {
+    *total = crate::blob_meta::add_claimed(*total, count, what)?;
+    Ok(())
+}
+
+/// What a join counted, of one blob or of a run. No claim is added here, but one
+/// that was held exact, so no sum can overflow. Every node that was read is in
+/// either `nodes_written` or `nodes_dropped`.
 #[derive(Default)]
 pub(in crate::commands::altw) struct JoinStats {
-    pub(in crate::commands::altw) nodes_read: u64,
     pub(in crate::commands::altw) nodes_written: u64,
     pub(in crate::commands::altw) nodes_dropped: u64,
     pub(in crate::commands::altw) ways_written: u64,
@@ -198,44 +234,15 @@ pub(in crate::commands::altw) struct JoinStats {
 }
 
 impl JoinStats {
-    /// Accumulate stats from another `JoinStats` instance into this one.
-    ///
-    /// Claimed indexdata counts feed these sums unbounded, so a sum that
-    /// does not fit is refused as invalid data rather than wrapped or
-    /// saturated into a wrong summary. On error `self` is unchanged.
-    pub(in crate::commands::altw) fn merge(&mut self, src: &JoinStats) -> crate::Result<()> {
-        fn add(a: u64, b: u64, field: &str) -> crate::Result<u64> {
-            a.checked_add(b).ok_or_else(|| {
-                crate::Error::invalid_data(format!(
-                    "add-locations-to-ways statistics overflow in {field} \
-                     (indexdata count claims too large)"
-                ))
-            })
-        }
-        let merged = JoinStats {
-            nodes_read: add(self.nodes_read, src.nodes_read, "nodes_read")?,
-            nodes_written: add(self.nodes_written, src.nodes_written, "nodes_written")?,
-            nodes_dropped: add(self.nodes_dropped, src.nodes_dropped, "nodes_dropped")?,
-            ways_written: add(self.ways_written, src.ways_written, "ways_written")?,
-            relations_written: add(
-                self.relations_written,
-                src.relations_written,
-                "relations_written",
-            )?,
-            missing_locations: add(
-                self.missing_locations,
-                src.missing_locations,
-                "missing_locations",
-            )?,
-            blobs_passthrough: add(
-                self.blobs_passthrough,
-                src.blobs_passthrough,
-                "blobs_passthrough",
-            )?,
-            blobs_decoded: add(self.blobs_decoded, src.blobs_decoded, "blobs_decoded")?,
-        };
-        *self = merged;
-        Ok(())
+    /// Add what another blob gave.
+    pub(in crate::commands::altw) fn add(&mut self, blob: &JoinStats) {
+        self.nodes_written += blob.nodes_written;
+        self.nodes_dropped += blob.nodes_dropped;
+        self.ways_written += blob.ways_written;
+        self.relations_written += blob.relations_written;
+        self.missing_locations += blob.missing_locations;
+        self.blobs_passthrough += blob.blobs_passthrough;
+        self.blobs_decoded += blob.blobs_decoded;
     }
 }
 
@@ -391,9 +398,9 @@ pub(in crate::commands::altw) fn run_join(
     input: &PinnedInput,
     options: &JoinOptions,
     shared: Option<&IdSet>,
-    write: impl FnOnce(JoinSets<'_>) -> Result<JoinStats>,
+    write: impl FnOnce(JoinSets<'_>) -> Result<JoinTotals>,
     host: &crate::host::Entered<'_>,
-) -> Result<JoinStats> {
+) -> Result<JoinTotals> {
     // Relation members are collected before any node is read: the node pass
     // writes retained nodes as it stores coordinates, and a relation member
     // is retained whatever its tags. Nothing in the scan depends on the
@@ -429,7 +436,7 @@ pub(in crate::commands::altw) fn run_join(
         inject_metrics.emit(member_ways, &host.invocation);
     }
     enforce_missing_locations_policy(
-        stats.missing_locations,
+        stats.counted.missing_locations,
         options.ignore_missing_nodes,
         options.locations_on_ways,
     )?;
@@ -448,7 +455,7 @@ pub(in crate::commands::altw) fn write_indexed(
     options: &JoinOptions,
     host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
-) -> Result<JoinStats> {
+) -> Result<JoinTotals> {
     let store = NodeStoreBuild::create(nodes, scratch, host)?;
     write_output_passthrough(
         input,
@@ -605,12 +612,23 @@ pub(in crate::commands::altw) mod inject_metrics {
     }
 }
 
-fn emit_stats_counters(stats: &JoinStats, invocation: &crate::host::Recorder) {
-    invocation.counter("altw_nodes_read", stats.nodes_read);
-    invocation.counter("altw_nodes_written", stats.nodes_written);
-    invocation.counter("altw_nodes_dropped", stats.nodes_dropped);
+/// The sidecar counters. Those of elements have counted and claimed ones together,
+/// as in earlier records, so they are estimates and saturate.
+fn emit_stats_counters(totals: &JoinTotals, invocation: &crate::host::Recorder) {
+    let JoinTotals {
+        counted: stats,
+        claimed,
+    } = totals;
+    let written = stats.nodes_written.saturating_add(claimed.nodes_copied);
+    let dropped = stats.nodes_dropped.saturating_add(claimed.nodes_dropped);
+    let relations = stats
+        .relations_written
+        .saturating_add(claimed.relations_copied);
+    invocation.counter("altw_nodes_read", written.saturating_add(dropped));
+    invocation.counter("altw_nodes_written", written);
+    invocation.counter("altw_nodes_dropped", dropped);
     invocation.counter("altw_ways_written", stats.ways_written);
-    invocation.counter("altw_relations_written", stats.relations_written);
+    invocation.counter("altw_relations_written", relations);
     invocation.counter("altw_missing_locations", stats.missing_locations);
     invocation.counter("altw_blobs_passthrough", stats.blobs_passthrough);
     invocation.counter("altw_blobs_decoded", stats.blobs_decoded);
@@ -708,7 +726,6 @@ pub(in crate::commands::altw) fn rebuild_kept_nodes(
         },
     )?;
     Ok(JoinStats {
-        nodes_read: read,
         nodes_written: written,
         nodes_dropped: read - written,
         ..JoinStats::default()
@@ -787,7 +804,6 @@ pub(in crate::commands::altw) fn process_block(
         }
         crate::Result::Ok(())
     })?;
-    stats.nodes_read = nodes_read;
     stats.nodes_dropped = nodes_read - stats.nodes_written;
 
     Ok(stats)
@@ -907,8 +923,8 @@ mod tests {
                 assert_eq!(seen, nodes, "{name}");
                 let read = nodes.len() as u64;
                 assert_eq!(
-                    (stats.nodes_read, stats.nodes_written, stats.nodes_dropped),
-                    (read, written, read - written),
+                    (stats.nodes_written, stats.nodes_dropped),
+                    (written, read - written),
                     "{name}"
                 );
                 let bytes = |blocks: &[OwnedBlock]| -> Vec<Vec<u8>> {
@@ -919,31 +935,17 @@ mod tests {
         }
     }
 
-    /// A claimed count that overflows a statistic is refused, and the
-    /// refused merge leaves the receiver as it was.
+    /// Each claimed figure has to fit on its own, whatever the others are.
     #[test]
-    fn stats_merge_refuses_overflow_and_leaves_receiver_intact() {
-        let mut stats = super::JoinStats {
-            nodes_read: 1,
-            ways_written: 7,
-            ..super::JoinStats::default()
-        };
-        let claim = super::JoinStats {
-            nodes_read: u64::MAX,
-            ways_written: 1,
-            ..super::JoinStats::default()
-        };
+    fn claims_have_to_fit_one_by_one() {
+        let mut claims = super::JoinClaims::default();
+        claims.copy_nodes(u64::MAX).expect("fits");
+        claims.drop_nodes(u64::MAX).expect("fits");
+        claims.copy_relations(u64::MAX).expect("fits");
         crate::test_support::assert_err_kind!(
-            stats.merge(&claim),
-            crate::ErrorKind::InvalidData { msg, .. } if msg.contains("overflow in nodes_read"),
+            claims.drop_nodes(1),
+            crate::ErrorKind::InvalidData { msg, .. } if msg.contains("omitted node blobs"),
         );
-        assert_eq!((stats.nodes_read, stats.ways_written), (1, 7));
-        stats
-            .merge(&super::JoinStats {
-                nodes_dropped: 2,
-                ..super::JoinStats::default()
-            })
-            .expect("fits");
-        assert_eq!(stats.nodes_dropped, 2);
+        assert_eq!(claims.nodes_dropped, u64::MAX);
     }
 }

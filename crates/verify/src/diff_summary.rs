@@ -58,17 +58,68 @@ pub(crate) struct Counts {
     pub deleted: u64,
     pub common: u64,
 }
-pub(crate) fn parse_pbfhogg_summary(text: &str) -> Option<Counts> {
-    let mut found = None;
+
+/// What a summary says: what pbfhogg counted, and apart from it the common
+/// elements that it took from the indexdata of blobs it skipped, where the
+/// summary has a line for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Summary {
+    pub counted: Counts,
+    pub skipped: Option<u64>,
+}
+
+impl Summary {
+    /// Whether the summary gives the expected counts. The two kinds of common
+    /// elements together are the expected ones, and a run on files without
+    /// indexdata (`stripped`) has nothing to skip a blob by.
+    pub(crate) fn agrees(&self, expected: &Counts, stripped: bool) -> bool {
+        let counted = Counts {
+            common: expected.common,
+            ..self.counted
+        };
+        counted == *expected
+            && !(stripped && self.skipped.is_some())
+            && expected.common.checked_sub(self.counted.common) == Some(self.skipped.unwrap_or(0))
+    }
+}
+
+/// The one summary in `text`. `None` if there is none or a second one, or if
+/// the line for skipped blobs is malformed or anywhere but right after it.
+pub(crate) fn parse_pbfhogg_summary(text: &str) -> Option<Summary> {
+    let mut found: Option<Summary> = None;
+    let mut after_summary = false;
     for line in text.lines() {
-        if let Some(counts) = parse_summary_line(line.trim()) {
+        if line.starts_with(SKIPPED_START) {
+            let summary = found.as_mut().filter(|_| after_summary)?;
+            summary.skipped = Some(parse_skipped_line(line)?);
+            after_summary = false;
+            continue;
+        }
+        after_summary = false;
+        if let Some(counted) = parse_summary_line(line) {
             if found.is_some() {
                 return None;
             }
-            found = Some(counts);
+            found = Some(Summary {
+                counted,
+                skipped: None,
+            });
+            after_summary = true;
         }
     }
     found
+}
+
+/// How the line for skipped blobs starts, and nothing else on stderr.
+const SKIPPED_START: &str = "  plus ";
+
+/// pbfhogg leaves the line out where it has no number for it.
+fn parse_skipped_line(line: &str) -> Option<u64> {
+    number(line.strip_prefix(SKIPPED_START)?.strip_suffix(
+        " common elements in blob pairs skipped without decoding, per their indexdata \
+         (unverified)",
+    )?)
+    .filter(|&n| n > 0)
 }
 
 fn number(text: &str) -> Option<u64> {
@@ -78,8 +129,8 @@ fn number(text: &str) -> Option<u64> {
 }
 
 fn parse_summary_line(line: &str) -> Option<Counts> {
-    if let Some(rest) = line.strip_prefix("Files are identical (") {
-        let common = number(rest.strip_suffix(" common elements)")?)?;
+    if let Some(rest) = line.strip_prefix("No differences in what was compared (") {
+        let common = number(rest.strip_suffix(" common elements counted)")?)?;
         return Some(Counts {
             common,
             ..Counts::default()
@@ -93,7 +144,7 @@ fn parse_summary_line(line: &str) -> Option<Counts> {
         created: number(created)?,
         modified: number(modified)?,
         deleted: number(deleted)?,
-        common: number(rest.strip_suffix(" common)")?)?,
+        common: number(rest.strip_suffix(" common elements counted)")?)?,
     };
     let total = number(total)?;
     (total > 0
@@ -112,32 +163,92 @@ mod tests {
 
     #[test]
     fn pbfhogg_summaries_parse_strictly() {
+        const NONE: &str = "No differences in what was compared (1 common elements counted)";
+        let plus = |n: &str| {
+            format!(
+                "  plus {n} common elements in blob pairs skipped without decoding, per their \
+                 indexdata (unverified)"
+            )
+        };
+        let counted = Counts {
+            created: 5589,
+            modified: 3489,
+            deleted: 1243,
+            common: 7550,
+        };
+        let some = "note: something\n10321 differences: 5589 created, 3489 modified, 1243 deleted \
+                    (7550 common elements counted)\n";
         assert_eq!(
-            parse_pbfhogg_summary(
-                "note: something\n10321 differences: 5589 created, 3489 modified, 1243 deleted (59147550 common)\n"
-            ),
-            Some(Counts {
-                created: 5589,
-                modified: 3489,
-                deleted: 1243,
-                common: 59_147_550
+            parse_pbfhogg_summary(some),
+            Some(Summary {
+                counted,
+                skipped: None
             })
         );
         assert_eq!(
-            parse_pbfhogg_summary("Files are identical (59152282 common elements)"),
-            Some(Counts {
-                common: 59_152_282,
-                ..Counts::default()
+            parse_pbfhogg_summary(&format!("{some}{}\nnote: more\n", plus("59140000"))),
+            Some(Summary {
+                counted,
+                skipped: Some(59_140_000)
             })
         );
+        assert_eq!(
+            parse_pbfhogg_summary(NONE),
+            Some(Summary {
+                counted: Counts {
+                    common: 1,
+                    ..Counts::default()
+                },
+                skipped: None
+            })
+        );
+        let line = plus("3");
         for text in [
-            "10 differences: 5 created, 3 modified, 1 deleted (5 common)",
-            "Files are identical (1 common elements)\nFiles are identical (1 common elements)",
-            "0 differences: 0 created, 0 modified, 0 deleted (5 common)",
+            "10 differences: 5 created, 3 modified, 1 deleted (5 common elements counted)",
+            "0 differences: 0 created, 0 modified, 0 deleted (5 common elements counted)",
+            "Files are identical (1 common elements)",
             "",
+            &format!("{NONE}\n{NONE}"),
+            // The line alone, before its summary, apart from it, and twice.
+            &line,
+            &format!("{line}\n{NONE}"),
+            &format!("{NONE}\nnote\n{line}"),
+            &format!("{NONE}\n{line}\n{line}"),
+            &format!("{NONE}\n{line} or so"),
+            &format!("{NONE}\n{}", plus("0")),
+            &format!("{NONE}\n{}", plus("x")),
+            &format!("{NONE}\n{}", plus("99999999999999999999")),
         ] {
             assert_eq!(parse_pbfhogg_summary(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_summary_agrees_in_every_count() {
+        let expected = Counts {
+            created: 1,
+            modified: 2,
+            deleted: 3,
+            common: 10,
+        };
+        let summary = |common, skipped| Summary {
+            counted: Counts { common, ..expected },
+            skipped,
+        };
+        for (summary, indexed, stripped) in [
+            (summary(10, None), true, true),
+            (summary(4, Some(6)), true, false),
+            (summary(4, None), false, false),
+            (summary(4, Some(5)), false, false),
+            (summary(11, None), false, false),
+            (summary(10, Some(u64::MAX)), false, false),
+        ] {
+            assert_eq!(summary.agrees(&expected, false), indexed, "{summary:?}");
+            assert_eq!(summary.agrees(&expected, true), stripped, "{summary:?}");
+        }
+        let mut other = summary(10, None);
+        other.counted.modified += 1;
+        assert!(!other.agrees(&expected, false));
     }
 
     #[test]

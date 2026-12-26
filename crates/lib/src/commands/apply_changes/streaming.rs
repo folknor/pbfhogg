@@ -1112,8 +1112,8 @@ fn handle_candidate(
                     frame_bytes,
                     kind: effective_kind,
                     id_range: (effective_min_id, effective_max_id),
-                    observed_first: Some(first),
-                    count: index.count,
+                    // The index was just derived from the payload.
+                    elements: desc.copied_elements(index, Some(first)),
                     verbatim: false,
                 },
             );
@@ -1324,11 +1324,9 @@ fn handle_owned_passthrough(
 /// copies its frame (`CopyRange`); on the owned route `read_buf` must hold
 /// that whole frame, which moves into a verbatim `OwnedBytes` without
 /// another read, leaving `read_buf` empty for the next pread. Either way
-/// the drain credits the blob's indexdata `count` to `base_<kind>` (a zero
-/// would make the per-kind totals drift, gap #7), and counts it as an index
-/// hit. `observed_first` is the first element of a blob a worker decoded,
-/// whose claim, `count` included, its walk has verified; `None` for one
-/// never decoded, whose claim is believed (reference/indexdata-trust.md).
+/// the drain counts it as an index hit. `observed_first` decides whether the
+/// blob's elements are counted or claimed
+/// ([`BlobDescriptor::copied_elements`], reference/indexdata-trust.md).
 fn pass_through_indexed(
     desc: &mut BlobDescriptor,
     drain_tx: &mpsc::SyncSender<DrainMessage>,
@@ -1364,8 +1362,7 @@ fn pass_through_indexed(
             frame_bytes: read_buf.take(),
             kind: desc.kind,
             id_range,
-            observed_first,
-            count: index.count,
+            elements: desc.copied_elements(index, observed_first),
             verbatim: true,
         },
     )
@@ -1485,11 +1482,21 @@ fn send_drain(drain_tx: &mpsc::SyncSender<DrainMessage>, item: DrainItem) -> Res
 /// walker's blob ordinal and the frame offset. `source` is captured once per
 /// pool, so there is no per-blob reference counting.
 fn blob_err(desc: &BlobDescriptor, source: &Arc<Path>, e: Error) -> Error {
+    base_blob_err(source, desc.blob_index, desc.frame_start, e)
+}
+
+/// [`blob_err`] for the drain, which has no descriptor.
+pub(super) fn base_blob_err(
+    source: &Arc<Path>,
+    blob_index: u64,
+    frame_start: u64,
+    e: Error,
+) -> Error {
     e.context("apply-changes: base blob")
         .locate(crate::error::Location::new(
             Some(source),
-            Some(desc.blob_index),
-            Some(crate::ByteOffset(desc.frame_start)),
+            Some(blob_index),
+            Some(crate::ByteOffset(frame_start)),
         ))
 }
 

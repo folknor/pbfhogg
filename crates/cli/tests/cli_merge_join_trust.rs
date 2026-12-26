@@ -26,7 +26,7 @@
 //! That is history, not thoroughness: `-j 1` used to run a separate
 //! streaming engine, and that divergence is how this bug hid. Before the
 //! guard, `pbfhogg diff` returned exit 2 with "not in canonical order" at
-//! `-j 1` and exit 0 with "Files are identical" at the default `-j`, on the
+//! `-j 1` and exit 0 with "No differences in what was compared" at the default `-j`, on the
 //! same pair of files - and the suite's one seq-vs-parallel parity test used
 //! an honestly-sorted fixture, so it had no power against the only case
 //! where the two paths disagreed.
@@ -425,8 +425,20 @@ fn valid_mixed_sign_blob_layouts_are_accepted() {
     write_blobs(&old, &[Blob::Nodes(&[-1]), Blob::Nodes(&[-2, 1])]);
     write_blobs(&new, &[Blob::Nodes(&[-1, -2]), Blob::Nodes(&[1])]);
 
-    assert_both_paths(&old, &new, &[], 0, Some("Files are identical"));
-    assert_both_paths(&new, &old, &[], 0, Some("Files are identical"));
+    assert_both_paths(
+        &old,
+        &new,
+        &[],
+        0,
+        Some("No differences in what was compared"),
+    );
+    assert_both_paths(
+        &new,
+        &old,
+        &[],
+        0,
+        Some("No differences in what was compared"),
+    );
 }
 
 /// The same order check guards what `apply-changes` writes under its sorted
@@ -458,7 +470,13 @@ fn apply_changes_writes_a_valid_mixed_sign_layout() {
         "apply-changes must write a valid mixed-sign layout; stderr:\n{}",
         applied.stderr_str()
     );
-    assert_both_paths(&out, &base, &[], 0, Some("Files are identical"));
+    assert_both_paths(
+        &out,
+        &base,
+        &[],
+        0,
+        Some("No differences in what was compared"),
+    );
 }
 
 /// Frame `idx` of `bytes` with every byte of its Blob body set to 0xff,
@@ -556,21 +574,21 @@ fn excluded_kind_bodies_are_never_interpreted() {
         &base,
         &["-t", "node"],
         0,
-        Some("Files are identical"),
+        Some("No differences in what was compared"),
     );
     assert_both_paths(
         &bad_way,
         &base,
         &["-t", "relation"],
         0,
-        Some("Files are identical"),
+        Some("No differences in what was compared"),
     );
     assert_both_paths(
         &bad_node,
         &base,
         &["-t", "way"],
         0,
-        Some("Files are identical"),
+        Some("No differences in what was compared"),
     );
     // Selected, the same blob is refused.
     assert_both_paths(&bad_way, &base, &["-t", "way"], 2, None);
@@ -625,7 +643,7 @@ fn unindexed_block_of_an_earlier_kind_is_refused_not_dropped() {
         &honest,
         &["-t", "node"],
         0,
-        Some("Files are identical"),
+        Some("No differences in what was compared"),
     );
 }
 
@@ -782,7 +800,7 @@ fn honestly_sorted_misaligned_blob_boundaries_still_diff_clean() {
         "same elements in different blob layouts must compare identical; stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("Files are identical"),
+        stderr.contains("No differences in what was compared"),
         "expected an identical verdict, not merely a zero exit; got:\n{stderr}"
     );
 }
@@ -926,7 +944,13 @@ fn repeated_ids_pair_in_order_whatever_the_blob_layout() {
         for b in all {
             for (old, new) in [(&a[0], &b[0]), (&a[1], &b[1]), (&a[0], &b[1])] {
                 for args in [&[][..], &["-c"][..]] {
-                    assert_both_paths(old, new, args, 0, Some("Files are identical"));
+                    assert_both_paths(
+                        old,
+                        new,
+                        args,
+                        0,
+                        Some("No differences in what was compared"),
+                    );
                 }
                 // Unchanged repeats need no OSC statement, so derive answers
                 // them, with no change.

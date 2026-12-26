@@ -139,6 +139,9 @@ fn merge_reports_its_block_and_writes_the_output() {
             "base_nodes",
             "base_ways",
             "base_relations",
+            "nodes_copied_claimed",
+            "ways_copied_claimed",
+            "relations_copied_claimed",
             "diff_nodes",
             "diff_ways",
             "diff_relations",
@@ -154,7 +157,9 @@ fn merge_reports_its_block_and_writes_the_output() {
             assert!(keys.contains_key(key), "{codec}: no {key}: {}", ran.stderr);
         }
         assert_eq!(keys["diff_nodes"], "2", "{}", ran.stderr);
-        assert_eq!(keys["base_ways"], "40", "{}", ran.stderr);
+        // No change is to a way, so their blobs are copied.
+        assert_eq!(keys["base_ways"], "0", "{}", ran.stderr);
+        assert_eq!(keys["ways_copied_claimed"], "40", "{}", ran.stderr);
         let mut nodes = 0;
         pbfhogg::ElementReader::from_path(&out)
             .expect("the output")

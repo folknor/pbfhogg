@@ -640,10 +640,20 @@ fn diff_tool(args: &[&str], fault: &str, check: &str) -> i32 {
     assert!(args.contains(&"--direct-io"));
     let verbose = args.contains(&"--verbose");
     if fault == "summary" {
-        eprintln!("Files are identical (1 common elements)");
+        eprintln!("No differences in what was compared (1 common elements counted)");
     } else {
-        // n2 and w1 are common, as osmium's content gives them.
-        eprintln!("1 differences: 0 created, 1 modified, 0 deleted (2 common)");
+        // n2 and w1 are common, as osmium's content gives them. The blob of w1
+        // is skipped by its indexdata.
+        let counted = if raw { 2 } else { 1 };
+        eprintln!(
+            "1 differences: 0 created, 1 modified, 0 deleted ({counted} common elements counted)"
+        );
+        if !raw {
+            eprintln!(
+                "  plus 1 common elements in blob pairs skipped without decoding, per their \
+                 indexdata (unverified)"
+            );
+        }
     }
     println!("*n1 v1");
     if verbose {

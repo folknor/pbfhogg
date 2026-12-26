@@ -927,6 +927,12 @@ impl DigestState {
 
     /// Check one blob's indexdata against its decoded block. Whether the
     /// file is indexed throughout is the partial-index guard's question.
+    ///
+    /// This is why equal content digests and a diff without differences are the
+    /// same statement although `diff --suppress-common` skips equal blobs by
+    /// their claims, and refuses claims that do not add up: a file with a false
+    /// claim has no digest, and among true claims neither can go wrong. It holds
+    /// for what the comparison takes, regular files, with every kind compared.
     fn check_index(index: Option<BlobIndex>, content: Option<&BlockContent>) -> crate::Result<()> {
         let Some(index) = index else {
             return Ok(());

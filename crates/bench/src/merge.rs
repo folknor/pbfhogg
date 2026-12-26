@@ -83,6 +83,12 @@ pub(crate) fn merge(
     eprintln!("base_nodes={}", stats.base_nodes);
     eprintln!("base_ways={}", stats.base_ways);
     eprintln!("base_relations={}", stats.base_relations);
+    eprintln!("nodes_copied_claimed={}", stats.nodes_copied_claimed);
+    eprintln!("ways_copied_claimed={}", stats.ways_copied_claimed);
+    eprintln!(
+        "relations_copied_claimed={}",
+        stats.relations_copied_claimed
+    );
     eprintln!("diff_nodes={}", stats.diff_nodes);
     eprintln!("diff_ways={}", stats.diff_ways);
     eprintln!("diff_relations={}", stats.diff_relations);

@@ -297,13 +297,63 @@ fn location_figures_keep_claims_apart_from_counts() {
                 .expect("summary");
             assert_eq!(
                 String::from_utf8(summary).expect("utf-8"),
-                "add-locations-to-ways: 30 nodes read, 30 written, 0 dropped, 4 ways, 2 relations, \
-             0 missing locations\n  \
-             Included above, per blob indexdata (unverified): 30 nodes written, 2 relations\n  \
+                "add-locations-to-ways: counted 0 nodes (0 written, 0 dropped), 4 ways, \
+             0 relations, 0 missing locations\n  \
+             plus, per blob indexdata (unverified): 30 nodes written, 2 relations\n  \
              Blobs: 4 passthrough, 1 decoded\n"
             );
         },
     );
+}
+
+/// A claim is not added to what was counted, however large it is, and claims of
+/// one kind that do not fit are refused at the blob, for nodes that are copied and
+/// for nodes that are left out.
+#[test]
+fn location_claims_that_do_not_fit_are_located() {
+    with_heavy_ticket(1, "location_claims_that_do_not_fit_are_located", |ticket| {
+        let fixture = Located::new();
+        let input = fixture.dir.path().join("claims.osm.pbf");
+        // The second and third blob of nodes, which no way refers to.
+        let run = |counts: [u64; 2], keep_untagged_nodes| {
+            let mut bytes = std::fs::read(&fixture.indexed).expect("read");
+            for (blob, (first, last), count) in [(2, (11, 20), counts[0]), (3, (21, 30), counts[1])]
+            {
+                bytes = crate::common::adversarial::forge_indexdata_range(
+                    &bytes,
+                    blob,
+                    first,
+                    last,
+                    Some(count),
+                );
+            }
+            std::fs::write(&input, bytes).expect("write");
+            add_locations_to_ways(
+                &input,
+                crate::common::out_replace(fixture.dir.path().join("out.osm.pbf")),
+                crate::common::scratch_in(fixture.dir.path()),
+                &AddLocationsToWaysOptions {
+                    keep_untagged_nodes,
+                    index: LocationIndex::External,
+                    ..AddLocationsToWaysOptions::default()
+                },
+                &heavy_host(ticket),
+            )
+        };
+        let stats = run([u64::MAX - 1, 1], false).expect("the claims fit");
+        assert_eq!(stats.nodes_dropped_claimed, u64::MAX);
+        assert_eq!((stats.nodes_written, stats.nodes_dropped), (1, 9));
+        stats.write_summary(&mut Vec::new()).expect("summary");
+        for keep in [false, true] {
+            let err = run([u64::MAX, 1], keep).expect_err("the claims do not fit");
+            assert!(
+                matches!(err.kind(), ErrorKind::InvalidData { .. }),
+                "{err:?}"
+            );
+            assert_eq!(err.source_path(), Some(input.as_path()), "{err}");
+            assert!(err.byte_offset().is_some(), "{err}");
+        }
+    });
 }
 
 /// The maximum holds for every blob, an input blob over it keeps its remainder

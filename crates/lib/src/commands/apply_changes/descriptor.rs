@@ -129,13 +129,7 @@ pub(super) enum DrainItem {
         frame_len: usize,
         kind: ElementKind,
         id_range: (i64, i64),
-        /// The decoded blob's first element (see [`Placement::first`]):
-        /// `Some` for a worker's false positive or clean refresh scan, `None`
-        /// for the scanner's splice of a blob no one decoded.
-        observed_first: Option<i64>,
-        /// Indexdata for the output blob. Preserved byte-for-byte from
-        /// the input BlobHeader indexdata field.
-        index: BlobIndex,
+        elements: CopiedElements,
     },
     /// A complete frame held in memory, which the drain writes via
     /// its passthrough chunk buffer. Two producers, both workers:
@@ -148,18 +142,14 @@ pub(super) enum DrainItem {
     ///   alone, its original body under a rebuilt header carrying the
     ///   sidecars derived from its payload (not `verbatim`).
     ///
-    /// `count` is the element count the blob contributes to the output; the
-    /// drain credits it to `base_<kind>`, as it does a `CopyRange`'s, so the
-    /// stats do not depend on the route.
+    /// The drain credits `elements` as it does a `CopyRange`'s, so the stats
+    /// do not depend on the route.
     OwnedBytes {
         seq: u64,
         frame_bytes: Vec<u8>,
         kind: ElementKind,
         id_range: (i64, i64),
-        /// The decoded blob's first element, `None` for an owned-route
-        /// passthrough read but never decoded (see [`Placement::first`]).
-        observed_first: Option<i64>,
-        count: u64,
+        elements: CopiedElements,
         /// The bytes are the input blob's own indexed frame, unchanged: the
         /// drain counts the blob as an index hit, as it counts a
         /// `CopyRange`.
@@ -180,7 +170,7 @@ pub(super) enum DrainItem {
         /// The input blob's first element, whether or not the rewrite kept
         /// it (see [`Placement::first`]).
         observed_first: i64,
-        stats: super::stats::MergeStats,
+        stats: super::stats::ElementCounts,
     },
     /// An unindexed input blob (`--force`) whose payload holds no element.
     /// No index can describe it, so it is left out of the output rather
@@ -188,6 +178,33 @@ pub(super) enum DrainItem {
     /// so the reorder buffer advances, but it has no kind: it must not
     /// move the drain's type transitions, gap creates or order watermark.
     Omitted { seq: u64 },
+}
+
+/// What is known of the elements of a blob that is copied. The one place that
+/// says whether a worker decoded it, for the blob's placement and for the
+/// statistics alike.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CopiedElements {
+    /// A worker decoded the blob and found nothing to change. `first` is its
+    /// first element (see [`Placement::first`]), and `count` was counted, or is
+    /// the blob's claim after a complete walk has held it exact.
+    Counted { first: i64, count: u64 },
+    /// No one decoded it: `count` is what its indexdata claims, believed. The
+    /// rest says where the blob is, for the refusal of claims that do not add up.
+    Claimed {
+        count: u64,
+        blob_index: u64,
+        frame_start: u64,
+    },
+}
+
+impl CopiedElements {
+    fn first(&self) -> Option<i64> {
+        match self {
+            Self::Counted { first, .. } => Some(*first),
+            Self::Claimed { .. } => None,
+        }
+    }
 }
 
 /// A rewritten blob's frames: held in the item, or streamed by its worker.
@@ -276,10 +293,8 @@ impl BlobDescriptor {
     }
 
     /// Convert an indexed descriptor into a [`DrainItem::CopyRange`]: the
-    /// drain splices the raw frame via `copy_file_range`, header included,
-    /// and credits the index's `count` to the run's statistics.
-    /// `observed_first` is the decoded blob's first element, `None` when no
-    /// one decoded it.
+    /// drain splices the raw frame via `copy_file_range`, header included.
+    /// `observed_first` is as in [`Self::copied_elements`].
     ///
     /// `None` when the descriptor carries no indexdata. Copying such a frame
     /// would put an unindexed blob in the output beside the indexed ones the
@@ -295,9 +310,28 @@ impl BlobDescriptor {
             frame_len: self.frame_len,
             kind: self.kind,
             id_range,
-            observed_first,
-            index,
+            elements: self.copied_elements(&index, observed_first),
         })
+    }
+
+    /// What is known of the elements of this blob, whose claim is `index`, when
+    /// it is copied. `observed_first` is the first element of a blob a worker
+    /// decoded, whose claim, `count` included, its complete walk has held exact;
+    /// `None` when no one decoded it.
+    pub(super) fn copied_elements(
+        &self,
+        index: &BlobIndex,
+        observed_first: Option<i64>,
+    ) -> CopiedElements {
+        let count = index.count;
+        match observed_first {
+            Some(first) => CopiedElements::Counted { first, count },
+            None => CopiedElements::Claimed {
+                count,
+                blob_index: self.blob_index,
+                frame_start: self.frame_start,
+            },
+        }
     }
 }
 
@@ -363,18 +397,18 @@ impl DrainItem {
             DrainItem::CopyRange {
                 kind,
                 id_range,
-                observed_first,
+                elements,
                 ..
             }
             | DrainItem::OwnedBytes {
                 kind,
                 id_range,
-                observed_first,
+                elements,
                 ..
             } => Some(Placement {
                 kind: *kind,
                 id_range: *id_range,
-                first: *observed_first,
+                first: elements.first(),
             }),
             DrainItem::Rewritten {
                 kind,

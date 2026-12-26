@@ -1535,9 +1535,14 @@ zstd and uncompressed blobs. Every compressed read decompresses.
 
 ## Apply-changes passthrough accounting
 
-The apply-changes summary reports source blob counts and output data bytes
-separately.
+The apply-changes summary reports elements, source blob counts and output data
+bytes separately.
 
+- **Elements** are counted, or claimed by the indexdata of a blob that was
+  copied and never decoded, and the two are never added. `CopiedElements`
+  (`descriptor.rs`) carries which of them a copied blob has, on the splice and
+  the owned route alike: counted where a worker decoded the blob and held its
+  claim exact, or derived its index from the payload.
 - **Source blobs** counts input blobs by disposition: passthrough or
   rewritten. `blobs_rewritten` counts each rewritten source blob once,
   even if it yields zero or several output frames.

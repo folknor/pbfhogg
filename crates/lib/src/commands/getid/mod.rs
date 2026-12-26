@@ -587,8 +587,12 @@ pub(crate) fn remove_by_id_to<'a>(
 /// What a removal did with one data blob.
 enum Removed {
     /// Its claim holds no requested ID: the frame, whole and never decoded,
-    /// and the elements it claims.
-    Copied { frame: Vec<u8>, claimed: u64 },
+    /// the elements it claims, and where it is.
+    Copied {
+        frame: Vec<u8>,
+        claimed: u64,
+        id: crate::read::frame::FrameId,
+    },
     /// Decoded, and what is left of it framed.
     Rewritten {
         frames: Vec<crate::writer::EncodedFrame>,
@@ -626,6 +630,7 @@ impl Removal<'_> {
                 Routed::Ready(Removed::Copied {
                     frame: frame.frame_bytes,
                     claimed: index.count,
+                    id: frame.id,
                 })
             }
             _ => Routed::Work(frame),
@@ -677,6 +682,8 @@ impl Removal<'_> {
 
 /// A removal's counts, folded in frame order.
 struct RemovalTally {
+    /// The input, to locate the blob whose claim does not fit.
+    source: std::sync::Arc<std::path::Path>,
     stats: RemoveByIdStats,
     blobs_copied: u64,
     osmdata_blobs: u64,
@@ -686,11 +693,21 @@ impl RemovalTally {
     fn fold(&mut self, done: Removed, writer: &mut PbfWriter<FileWriter>) -> Result<()> {
         self.osmdata_blobs += 1;
         match done {
-            Removed::Copied { frame, claimed } => {
+            Removed::Copied { frame, claimed, id } => {
                 // The count is what the file says about itself, not something
                 // this command observed, so it stays apart from `*_written`.
-                self.stats.elements_copied_claimed =
-                    crate::blob_meta::add_counts(self.stats.elements_copied_claimed, claimed)?;
+                self.stats.elements_copied_claimed = crate::blob_meta::add_claimed(
+                    self.stats.elements_copied_claimed,
+                    claimed,
+                    "copied blobs",
+                )
+                .map_err(|e| {
+                    e.locate(crate::error::Location::new(
+                        Some(&self.source),
+                        id.ordinal,
+                        id.start.map(crate::ByteOffset),
+                    ))
+                })?;
                 self.blobs_copied += 1;
                 writer.write_raw_owned(frame)
             }
@@ -779,6 +796,7 @@ fn remove_indexed(
     };
 
     let mut tally = RemovalTally {
+        source: input.path().into(),
         stats: RemoveByIdStats::default(),
         blobs_copied: 0,
         osmdata_blobs: 0,

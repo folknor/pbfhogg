@@ -65,6 +65,7 @@
 //! past Node all reach every upsert.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, mpsc};
 
@@ -170,6 +171,8 @@ pub(super) struct DrainConfig<'a> {
     /// publish-before-disconnect protocol that makes the final check
     /// conclusive.
     pub failure: Arc<FailureSlot>,
+    /// The base, to locate the copied blob whose claim does not fit.
+    pub source: &'a Arc<Path>,
 }
 
 /// Drain channels.
@@ -255,7 +258,7 @@ pub(super) fn run_drain(
         CreateEncoder::new(cfg.create_executor, cfg.compression),
         locations.map(DrainLoc::Pending),
     );
-    let mut stats = MergeStats::new();
+    let mut stats = MergeStats::default();
     // The scanner's node boundary under `--locations-on-ways`, once
     // received: the exclusive end of the node seqs.
     let mut node_end_seq: Option<u64> = None;
@@ -894,8 +897,7 @@ fn dispatch_variant(
             frame_len,
             kind,
             id_range: _,
-            observed_first: _,
-            index,
+            elements,
         } => {
             if !cfg.route.is_splice() {
                 return Err(Error::internal(
@@ -925,24 +927,14 @@ fn dispatch_variant(
             stats.blobs_index_hit += 1;
             // One original input frame, not the coalesced copy range.
             stats.record_data_frame(frame_len);
-            // The element count is the indexdata `count` claim, folded into
-            // the observed `base_*` totals. A worker's copy (a decoded false
-            // positive or clean refresh scan, `observed_first` set) has had
-            // that claim verified exact by its walk. The scanner's splice is
-            // never decoded, so a false claim there moves the headline with
-            // nothing to show it. Deliberate: claims are believed, not
-            // verified, and counting here would cost the decode the splice
-            // exists to skip (reference/indexdata-trust.md). `check --index`
-            // verifies.
-            stats.record_copied(kind, index.count)?;
+            stats.record_copied(kind, elements, cfg.source)?;
         }
         DrainItem::OwnedBytes {
             seq: _,
             frame_bytes,
             kind,
             id_range: _,
-            observed_first: _,
-            count,
+            elements,
             verbatim,
         } => {
             state.rewrites.flush(writer, counters)?;
@@ -972,16 +964,8 @@ fn dispatch_variant(
             if verbatim {
                 stats.blobs_index_hit += 1;
             }
-            // Credit per-kind base_* stats the same way the CopyRange arm
-            // above does. Before this line `OwnedBytes` dropped per-kind
-            // counts entirely, so any merge that routed passthroughs
-            // through this arm (`--direct-io`, or a
-            // false-positive on `Route::Owned`) reported
-            // `base_nodes=base_ways=base_relations=0` for the
-            // passthrough portion even though the output contained the
-            // elements correctly. For an indexed blob `count` is the
-            // indexdata claim, believed as in the CopyRange arm.
-            stats.record_copied(kind, count)?;
+            // As in the CopyRange arm: the figures do not depend on the route.
+            stats.record_copied(kind, elements, cfg.source)?;
         }
         DrainItem::Rewritten {
             seq: _,
@@ -1040,10 +1024,7 @@ fn dispatch_variant(
             }
             stats.bytes_rewritten += rewrite_bytes;
             stats.blobs_rewritten += 1;
-            // Merge per-blob counters (deleted, diff_*, base_*) into
-            // the run accumulator. This preserves the legacy stats
-            // shape that callers + tests assert on.
-            stats.merge_from(&per_blob_stats)?;
+            stats.add_counts(&per_blob_stats);
 
             // Cursor-rule invariant (see the Correctness invariants
             // section in the plan doc): Rewrite advances the cursor

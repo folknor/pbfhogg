@@ -197,8 +197,8 @@ pub(in crate::commands::altw) struct JoinClaims {
 }
 
 impl JoinClaims {
-    /// Credit a node blob copied whole. Claims that do not fit are refused; the
-    /// caller locates the refusal at the blob, here and below.
+    /// Credit a node blob copied whole. Claims that do not fit together are
+    /// refused, here and below; the caller names the input.
     pub(in crate::commands::altw) fn copy_nodes(&mut self, count: u64) -> Result<()> {
         credit(&mut self.nodes_copied, count, "copied node blobs")
     }

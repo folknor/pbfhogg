@@ -2355,8 +2355,9 @@ fn both_backends_refuse_a_node_blob_claiming_ways() {
 
 /// A way blob holding no way under a way claim: the reframe used to write
 /// it back as Way, count 0, IDs 0..0, whatever the claim said. No index
-/// describes a blob without elements, so even a claim of exactly that is
-/// refused, and nothing writes that index.
+/// describes a blob without elements, so any claim is refused, and nothing writes
+/// that index. A claim of no element is no indexdata at all, which the readers'
+/// refusal of a partially indexed file covers.
 #[test]
 fn both_backends_refuse_a_way_claim_over_no_way() {
     let dir = crate::common::test_scratch();
@@ -2365,7 +2366,7 @@ fn both_backends_refuse_a_way_claim_over_no_way() {
         let emptied = crate::common::adversarial::mutate_blob_payload(b, WAY_BLOB, |payload| {
             *payload = vec![0x0A, 0x00, 0x12, 0x00];
         });
-        crate::common::adversarial::forge_indexdata_range(&emptied, WAY_BLOB, 0, 0, Some(0))
+        crate::common::adversarial::forge_indexdata_range(&emptied, WAY_BLOB, 0, 0, Some(1))
     });
     assert_both_backends_refuse(&input, "no element");
 }

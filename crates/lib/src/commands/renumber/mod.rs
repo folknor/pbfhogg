@@ -346,9 +346,9 @@ trait RewriteWorker {
 ///
 /// The counts are indexdata claims, verified per blob after decode. What is
 /// checked here is that the *last* ID handed out fits an `i64`; the
-/// one-past-the-end cursor never has to. An empty blob's base is never used
-/// for an ID (an empty blob is not written, and a decoded count that
-/// disagrees with its claim of zero is an error), so it may saturate.
+/// one-past-the-end cursor never has to. Every indexed blob claims at least
+/// one element (`BlobIndex::deserialize`). The base of a count of zero would be
+/// used for no ID, so it may saturate.
 fn positional_bases(start: i64, schedule: &[BlobTask], kind: &'static str) -> Result<Vec<i64>> {
     let mut cursor = BaseCursor::new(start, kind);
     schedule

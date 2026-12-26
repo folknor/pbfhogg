@@ -463,20 +463,13 @@ pub(crate) fn element_version(e: &Element<'_>) -> Option<i32> {
 
 /// Actions emitted by both merges, to a [`MergeSink`].
 pub(crate) enum BlockMergeAction<'a> {
-    /// All elements in this blob are unchanged. `count` is its claim, and
-    /// `blob_index` and `frame_offset` say where the old file has it.
+    /// All elements in this blob are unchanged. `count` is its claim.
     /// Emitted by the compressed-byte comparison when `skip_equal_blobs` is
     /// true and a fresh old/new blob pair has identical compressed bytes.
     /// `first` and `last` are the pair's first and last IDs in OSM order, as
     /// its claim has them, believed like the count. The claim names them because
     /// a mixed-sign one (whose first ID the range cannot name) is never skipped.
-    BlobEqual {
-        count: u64,
-        first: i64,
-        last: i64,
-        blob_index: u64,
-        frame_offset: u64,
-    },
+    BlobEqual { count: u64, first: i64, last: i64 },
     /// Every element of the run exists only in old.
     BlobOldOnly(BlockRun<'a>),
     /// Every element of the run exists only in new.
@@ -851,6 +844,14 @@ impl BlockState {
 /// order the way `osm_id_cmp` orders them everywhere else, and only disorder
 /// the ranges prove is refused (`OrderWatermark`): every valid layout passes,
 /// mixed-sign ones included.
+///
+/// It goes by what the blobs claim, where `check --ids` goes by the elements, so
+/// a false range is refused here in a file that passes that check. This is
+/// deliberate on both sides: the merge relies on the claims, and a check of the
+/// elements that judged claims too would do `check --index`'s work by halves.
+/// A file that passes both checks, every kind included, never fails here: each
+/// blob then holds its claimed lowest and highest ID, which are all that the
+/// watermark compares, and they are in order.
 pub(crate) struct BlobOrderGuard {
     watermark: crate::osm_id::OrderWatermark,
 }
@@ -940,7 +941,7 @@ pub(crate) fn missing_index_error() -> crate::Error {
     crate::error::new_missing_indexdata(
         "block-pair merge requires readable indexdata on every data blob \
          (this blob has none, or its indexdata has an unknown version, \
-         an unknown kind or an inverted id range)",
+         an unknown kind, an inverted id range or a count that no blob can have)",
     )
 }
 
@@ -1750,8 +1751,6 @@ pub(crate) fn block_pair_merge_phase<S: MergeSink>(
                                     op.index.max_id,
                                 ),
                                 last: blob_last(&op.index),
-                                blob_index: op.blob_index,
-                                frame_offset: op.frame_offset,
                             },
                         )?;
                         continue;

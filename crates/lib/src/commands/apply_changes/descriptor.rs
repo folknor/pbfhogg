@@ -189,13 +189,8 @@ pub(super) enum CopiedElements {
     /// first element (see [`Placement::first`]), and `count` was counted, or is
     /// the blob's claim after a complete walk has held it exact.
     Counted { first: i64, count: u64 },
-    /// No one decoded it: `count` is what its indexdata claims, believed. The
-    /// rest says where the blob is, for the refusal of claims that do not add up.
-    Claimed {
-        count: u64,
-        blob_index: u64,
-        frame_start: u64,
-    },
+    /// No one decoded it: `count` is what its indexdata claims, believed.
+    Claimed { count: u64 },
 }
 
 impl CopiedElements {
@@ -326,11 +321,7 @@ impl BlobDescriptor {
         let count = index.count;
         match observed_first {
             Some(first) => CopiedElements::Counted { first, count },
-            None => CopiedElements::Claimed {
-                count,
-                blob_index: self.blob_index,
-                frame_start: self.frame_start,
-            },
+            None => CopiedElements::Claimed { count },
         }
     }
 }

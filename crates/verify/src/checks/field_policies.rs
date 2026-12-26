@@ -489,7 +489,7 @@ fn first_ids(pbf: &Path, per_kind: usize) -> Result<[Vec<i64>; 3], Error> {
             break;
         }
         if let Some(claim) = blob.claim
-            && (seen[claim.kind] || claim.count == 0)
+            && seen[claim.kind]
         {
             continue;
         }

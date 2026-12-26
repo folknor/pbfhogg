@@ -34,9 +34,7 @@ pub struct ClaimedIdRange {
     /// its IDs are. So `None`, not known, is the usual answer for a good file.
     ///
     /// `Some(false)` if by the claims an ID is repeated or not higher than one
-    /// before it. `Some(true)` only if no blob claims more than one element. Blobs
-    /// that claim none do not matter, and claims that contradict themselves, such as
-    /// one element with two IDs, decide nothing.
+    /// before it. `Some(true)` only if no blob claims more than one element.
     pub strictly_ascending: Option<bool>,
 }
 
@@ -51,7 +49,7 @@ pub struct BlobIndexTotals {
     pub frame_bytes: u64,
     /// How many elements they claim to hold.
     pub elements_claimed: u64,
-    /// The IDs they claim. `None` if they claim no elements.
+    /// The IDs they claim. `None` if there is no such blob.
     pub ids_claimed: Option<ClaimedIdRange>,
 }
 
@@ -93,8 +91,8 @@ pub struct BlobIndexSummary {
     /// The blobs that claim relations.
     pub relations: BlobIndexTotals,
     /// How the blobs follow each other by the kinds they claim. A blob claims
-    /// one kind, so none is [`Mixed`](BlobRunKind::Mixed), and a blob that claims to hold
-    /// no elements still counts as its kind.
+    /// one kind, so none is [`Mixed`](BlobRunKind::Mixed), and a blob without elements
+    /// counts as the kind it claims.
     pub order_claimed: BlobOrder,
     /// The claims of every blob with data, in the order of the file. `None`
     /// unless [`list_blobs`](SummarizeBlobIndexesOptions::list_blobs) is on.
@@ -127,7 +125,8 @@ impl BlobIndexSummary {
 /// [`check_blob_indexes`](crate::inspect::check_blob_indexes) does that.
 ///
 /// The result is `None` if there is a blob with data that has no indexdata, or
-/// none that pbfhogg can read: what the others claim does not add up to the file.
+/// none that pbfhogg can read, or indexdata that no blob can be right for, such as a
+/// claim of no elements: what the others claim does not add up to the file.
 /// The first such blob ends the search. So `None` tells neither whether others
 /// have indexdata, nor whether the rest of the file is sound. A file without any
 /// data has no such blob, and its summary has no blobs and no elements.
@@ -147,9 +146,8 @@ impl BlobIndexSummary {
 ///   a regular file.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData), besides malformed input:
 ///   the numbers of elements that the blobs claim add up to more than fits into a
-///   `u64`. That counts only at the end of the file: where a later blob has no
-///   indexdata the result is `None` all the same, and where the file is broken
-///   further on, that is the error.
+///   `u64`, which takes a file of many terabytes. Where a later blob has no
+///   indexdata the result is `None` all the same.
 ///
 /// No blob is decoded but the header, so damage inside one is not noticed.
 ///
@@ -191,9 +189,9 @@ pub fn summarize_blob_indexes<'a>(
 
 /// The claims added up so far.
 struct Accum {
-    /// Every element claimed, of all kinds. Checked before any other sum, so that
-    /// each of them fits too.
-    elements: u64,
+    /// Every element claimed, of all kinds. The other sums are parts of it, so
+    /// they fit if it does. An error once it does not.
+    elements: Result<u64>,
     nodes: (BlobIndexTotals, ClaimedIds),
     ways: (BlobIndexTotals, ClaimedIds),
     relations: (BlobIndexTotals, ClaimedIds),
@@ -205,7 +203,7 @@ impl Accum {
     fn new(list_blobs: bool) -> Self {
         let kind = || (BlobIndexTotals::default(), ClaimedIds::new());
         Self {
-            elements: 0,
+            elements: Ok(0),
             nodes: kind(),
             ways: kind(),
             relations: kind(),
@@ -214,14 +212,13 @@ impl Accum {
         }
     }
 
-    /// Add one blob, unless the count it claims makes the sum of all overflow.
-    fn add(&mut self, number: u64, index: &BlobIndex, frame: u64, body: u64) -> Result<()> {
-        self.elements = self.elements.checked_add(index.count).ok_or_else(|| {
-            crate::Error::invalid_data(
-                "the element counts that the blobs claim in their indexdata add up to more \
-                 than 64 bits hold, so at least one of them is false",
-            )
-        })?;
+    /// Add one blob, unless the sum of all has overflowed.
+    fn add(&mut self, number: u64, index: &BlobIndex, frame: u64, body: u64) {
+        let Ok(elements) = self.elements else { return };
+        self.elements = crate::blob_meta::add_claimed(elements, index.count, "blobs");
+        if self.elements.is_err() {
+            return;
+        }
         let (totals, ids) = match index.kind {
             ElementKind::Node => &mut self.nodes,
             ElementKind::Way => &mut self.ways,
@@ -243,7 +240,6 @@ impl Accum {
                 body_bytes: body,
             });
         }
-        Ok(())
     }
 }
 
@@ -263,7 +259,8 @@ impl Accum {
 ///
 /// Counts whose sum overflows refuse the file only once the walk has seen that
 /// every blob has indexdata. Until then the caller may still get `None` and
-/// decode, which does not depend on the counts.
+/// decode, which does not depend on the counts: a file with a blob without
+/// indexdata has no sum that would have to fit.
 pub(super) fn walk_claims(
     input: &PinnedInput,
     options: &SummarizeBlobIndexesOptions,
@@ -276,7 +273,6 @@ pub(super) fn walk_claims(
     let file_size = walker.file_size();
     let mut file_header = None;
     let mut accum = Accum::new(options.list_blobs);
-    let mut overflow = None;
 
     let complete = walker.with_header_helpers(&host.invocation, |walker| -> Result<bool> {
         while let Some(header) = walker.next_header()? {
@@ -314,13 +310,8 @@ pub(super) fn walk_claims(
                     let Some(index) = header.index else {
                         return Ok(false);
                     };
-                    if overflow.is_none() {
-                        let (frame, body) = (header.frame_size as u64, header.data_size as u64);
-                        overflow = accum
-                            .add(header.blob_index, &index, frame, body)
-                            .map_err(|e| walker.locate_meta(&header, e))
-                            .err();
-                    }
+                    let (frame, body) = (header.frame_size as u64, header.data_size as u64);
+                    accum.add(header.blob_index, &index, frame, body);
                 }
                 BlobKind::Unknown(_) => {
                     // Already skipped by the walker's offset advance.
@@ -332,9 +323,9 @@ pub(super) fn walk_claims(
     if !complete {
         return Ok(None);
     }
-    if let Some(overflow) = overflow {
-        return Err(overflow);
-    }
+    accum
+        .elements
+        .map_err(|e| e.locate(crate::error::Location::in_file(path)))?;
     // A zero-byte file (or one too short for a frame) yields no frame.
     let header = file_header.ok_or_else(|| crate::error::new_missing_header(path))?;
     let finish = |(mut totals, ids): (BlobIndexTotals, ClaimedIds)| {

@@ -754,7 +754,7 @@ mod byte_tests {
                     kind: *kind,
                     min_id: 1,
                     max_id: 500,
-                    count: 1,
+                    count: 499,
                     bbox: None,
                 };
                 let frame = crate::writer::frame_blob_pipelined(

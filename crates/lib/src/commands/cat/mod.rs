@@ -672,13 +672,13 @@ impl CatFrame {
         match self {
             Self::Raw(frame) => (
                 frame.blob_type == BlobKind::OsmData,
-                frame.index.is_some(),
+                frame.index().is_some(),
                 frame.id,
             ),
             #[cfg(feature = "linux-direct-io")]
             Self::Leased(frame) => (
                 frame.blob_type == BlobKind::OsmData,
-                frame.index.is_some(),
+                frame.index().is_some(),
                 frame.id,
             ),
         }
@@ -1689,12 +1689,9 @@ mod tests {
         let filter = filter.map(|tf| BlobFilter::new(tf.nodes, tf.ways, tf.relations));
         while let Some(frame) = frames.next_raw()? {
             if matches!(frame.blob_type, BlobKind::OsmData)
-                && filter.as_ref().is_none_or(|filter| {
-                    frame
-                        .index
-                        .as_ref()
-                        .is_some_and(|idx| filter.wants_index(idx))
-                })
+                && filter
+                    .as_ref()
+                    .is_none_or(|filter| frame.index().is_some_and(|idx| filter.wants_index(&idx)))
             {
                 bytes.extend_from_slice(&frame.frame_bytes);
             }

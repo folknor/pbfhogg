@@ -171,7 +171,7 @@ pub(super) struct DrainConfig<'a> {
     /// publish-before-disconnect protocol that makes the final check
     /// conclusive.
     pub failure: Arc<FailureSlot>,
-    /// The base, to locate the copied blob whose claim does not fit.
+    /// The base, to name it if the claims of copied blobs do not fit together.
     pub source: &'a Arc<Path>,
 }
 

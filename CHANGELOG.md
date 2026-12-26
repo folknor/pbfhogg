@@ -173,8 +173,12 @@ Geocode indexes built with 0.7 can still be read.
   `digest` too. A file that declares history is the new `HistoryNotAccepted` in
   `add_locations_to_ways`, `filter_by_tags`, `apply_changes` and
   `check_way_locations`, where they cannot take it. A blob that is not what its
-  indexdata claims is `IndexdataMismatch` in `digest` too. Converted to a
-  `std::io::Error`, `MissingFeature` is `InvalidData` and no longer `Other`.
+  indexdata claims is `IndexdataMismatch` in `digest` too, except for a claim that
+  no blob can be right for (see below), which counts as none.
+- Converted to a `std::io::Error`, every fault of a file is `InvalidData`, but for a
+  file that is cut short, which stays `UnexpectedEof`. These were `Other`: `Blob`, `MissingFeature`, `MissingHeader`,
+  `StringtableIndexOutOfBounds`, `StringtableUtf8`, `UnsupportedRequiredFeature`
+  and `WireFormat`.
 
 Take care with these. Code that is changed only until it compiles can do something
 else than before:
@@ -475,6 +479,11 @@ In `geojson`:
 - pbfhogg makes no worker pool of more than 1024 threads, whatever `ElementReader::decode_threads`,
   `Parallelism::Fixed` or `-j` asks for. With an enormous number `par_map_reduce`
   could panic, and others tried to start that many.
+- The advice about a file with false indexdata named only `cat --reindex`, which
+  refuses a file that has a blob with several kinds of element or none. It now says
+  so, and names `sort --distrust-metadata` for such a file. `tags-filter` and
+  `sort` also say that they can go on with `--distrust-metadata`. The advice about
+  a file with indexdata on only some blobs says what to do if `cat` refuses it.
 - An internal error, or a panic, that ends the work on the blobs is no longer hidden
   when the file is also refused for how its blobs are laid out, such as indexdata that
   only some of them have. `check` could say that it had stopped for the second, and
@@ -482,11 +491,15 @@ In `geojson`:
 
 ### Changed
 
-- Every command refuses a file whose blobs claim so many elements in their indexdata
-  that the numbers it reports do not fit in 64 bits, and names the blob where the
-  sum stops fitting. `apply-changes` and `diff -c`
-  could report a wrong number, and `sort`, `cat --dedupe` and `getid --invert`
-  reported the largest one. `diff -q` reports none, and refuses the file too.
+- Indexdata that no blob can be right for counts as none: a claim of no elements, of
+  one element with two IDs, or of more elements than a blob can have bytes. With
+  such a claim a blob could be copied or skipped with no sign that its indexdata
+  was believed, or a reported number could be wrong. Most commands now refuse a
+  file with such a claim, as they do any with indexdata on only some or none of its
+  blobs, and `inspect` decodes it. `check --index` says what is wrong, and
+  `cat` writes true indexdata in its place, except for some files that declare
+  `pbfhogg.WayMembers-v1`, which take `cat --reindex`. `add-locations-to-ways` of pbfhogg 0.5 could write a
+  claim of no ways, for a blob whose indexdata was false before.
 - An element without an ID is refused wherever it is decoded, and so is a node that
   is stored on its own, not packed with others, and lacks its latitude or longitude.
   They were read as 0, so that `add-locations-to-ways` and
@@ -515,9 +528,7 @@ In `geojson`:
 - `inspect --extended` refuses a file if a node has a coordinate that does not fit
   a 32-bit integer of 10^-7 degrees, and so does `--get data.bbox`. The box could
   have a wrong edge from such a coordinate.
-- `inspect` refuses a file whose blobs claim more elements than 64 bits can count,
-  instead of printing a wrong total, if it answers from their indexdata. `--anomalies`
-  compares very high counts exactly.
+- `inspect --anomalies` compares very high counts exactly.
 - `inspect --get` for a header field that the file does not have, beside
   `--extended` or `--locations`, says so. It said that the key is unknown.
 - `inspect --show` and `inspect::find_element` refuse a file if a blob they decode

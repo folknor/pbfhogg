@@ -533,7 +533,7 @@ fn add_self_selects_node_and_way_blobs_by_claimed_range() {
             crate::common::adversarial::mutate_blob_header_indexdata(&bytes, blob, |index| {
                 assert_eq!(index[1], kind, "frame {blob} holds the expected kind");
                 index[2..10].copy_from_slice(&100i64.to_le_bytes());
-                index[10..18].copy_from_slice(&200i64.to_le_bytes());
+                index[10..18].copy_from_slice(&100i64.to_le_bytes());
             });
         let path = dir.path().join(format!("forged-{blob}.osm.pbf"));
         std::fs::write(&path, lying).expect("write the forged file");

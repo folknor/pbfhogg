@@ -382,7 +382,7 @@ fn repair_decoded_frame(
     let decoded = decompress_blob_raw(frame.blob_bytes(), &mut scratch.payload)?;
     let refused = scratch.parse.validate(decoded.as_bytes(), None).err();
     let Some(err) = refused else {
-        if frame.index.is_some() {
+        if frame.index().is_some() {
             return Ok(Repaired {
                 frames: vec![std::mem::take(&mut frame.frame_bytes)],
                 outcome: Outcome::Copied,
@@ -447,7 +447,7 @@ fn unindexed(
             merged,
         });
     };
-    if frame.index.is_none() && declared.way_members && index.kind == crate::ElementKind::Way {
+    if frame.index().is_none() && declared.way_members && index.kind == crate::ElementKind::Way {
         return Err(declared.broken_by_unindexed_way_blob("adding its indexdata"));
     }
     let tagdata = tagdata

@@ -1914,7 +1914,8 @@ fn mixed_holds(
                     "[{label}] wanted {wanted:?}; output:\n{text}"
                 );
             }
-            for unwanted in ["Error:", "--force", "--reindex"] {
+            // The last is of the note for a false kind claim.
+            for unwanted in ["Error:", "--force", "disagrees with its contents"] {
                 ensure!(
                     !text.contains(unwanted),
                     "[{label}] has {unwanted:?}; output:\n{text}"

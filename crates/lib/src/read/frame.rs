@@ -1012,8 +1012,9 @@ impl<S: FrameSource> Frames<S> {
             return Err(truncated(TruncatedPart::Payload, data_size, payload_start));
         }
         // The partial-index observation: readable means a claim a consumer
-        // could act on (an unknown version or kind, an inverted range or a
-        // repeated field read as absent), not merely a present field.
+        // could act on (an unknown version or kind, an inverted range, a count
+        // that no blob can hold or a repeated field read as absent), not
+        // merely a present field.
         let readable_index =
             (refusing && matches!(header.blob_type, BlobKind::OsmData)).then(|| {
                 header
@@ -1132,8 +1133,7 @@ impl<S: FrameSource> Frames<S> {
             frame_bytes,
             blob_type,
             blob_offset,
-            index: indexdata.and_then(|data| BlobIndex::deserialize(&data)),
-            index_present: indexdata_present,
+            indexdata: IndexField::of(indexdata.as_ref().map(|d| &d[..]), indexdata_present),
             tagdata,
             tagdata_present,
             id: header.id,
@@ -1402,6 +1402,61 @@ fn check_header_position(blob_type: &BlobKind, at_start: bool) -> Result<()> {
     Ok(())
 }
 
+/// What a blob header's indexdata field amounts to.
+///
+/// To a reader all but the last are the same: an index it cannot go by is an
+/// index it must not act on. They are apart for `check --index`, whose entire
+/// job is to notice that the file claims something it cannot back up, and to
+/// say what.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexField {
+    /// No field, or an empty one.
+    Absent,
+    /// Bytes that no record can be read from, or several fields.
+    Unreadable,
+    /// A record that no blob can be true to, which readers do not take for an
+    /// index ([`BlobIndex::deserialize`]).
+    Impossible(BlobIndex),
+    /// An index.
+    Readable(BlobIndex),
+}
+
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
+impl IndexField {
+    /// The field of a header that was parsed with its indexdata: the carrier,
+    /// and whether there was a field at all.
+    fn of(carrier: Option<&[u8]>, present: bool) -> Self {
+        match carrier.and_then(BlobIndex::parse) {
+            Some(index) if index.is_possible() => Self::Readable(index),
+            Some(record) => Self::Impossible(record),
+            None if present => Self::Unreadable,
+            None => Self::Absent,
+        }
+    }
+
+    /// The index that readers go by.
+    pub(crate) fn index(&self) -> Option<BlobIndex> {
+        match self {
+            Self::Readable(index) => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// What the field claims, whether or not a blob can be true to it.
+    pub(crate) fn record(&self) -> Option<BlobIndex> {
+        match self {
+            Self::Readable(record) | Self::Impossible(record) => Some(*record),
+            Self::Absent | Self::Unreadable => None,
+        }
+    }
+
+    /// Whether the header has a field that is not empty.
+    pub(crate) fn is_present(&self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+}
+
 /// A raw blob frame for passthrough or selective decode.
 ///
 /// The Blob protobuf bytes are a suffix of `frame_bytes` starting at
@@ -1412,16 +1467,8 @@ pub(crate) struct RawBlobFrame {
     pub(crate) blob_type: BlobKind,
     /// Byte offset within `frame_bytes` where the Blob protobuf starts.
     pub(crate) blob_offset: usize,
-    /// Blob-level index from BlobHeader indexdata, if present *and* readable.
-    pub(crate) index: Option<BlobIndex>,
-    /// Whether the header carried a non-empty indexdata field at all.
-    ///
-    /// `index` collapses "absent" and "present but unreadable" into `None`,
-    /// which is correct for every reader - an index it cannot read is an index
-    /// it must not act on - and wrong for `check --index`, whose entire job is
-    /// to notice that the file claims something it cannot back up. Malformed
-    /// indexdata was passing verification silently until this field existed.
-    pub(crate) index_present: bool,
+    /// The BlobHeader's indexdata. Readers go by [`Self::index`].
+    pub(crate) indexdata: IndexField,
     /// Per-blob tag key data from BlobHeader field 4, if present. Retained
     /// so `check --index` can compare the stored claim with decoded tags.
     pub(crate) tagdata: Option<Box<[u8]>>,
@@ -1433,6 +1480,11 @@ pub(crate) struct RawBlobFrame {
 }
 
 impl RawBlobFrame {
+    /// The blob's index, where it has one that readers go by.
+    pub(crate) fn index(&self) -> Option<BlobIndex> {
+        self.indexdata.index()
+    }
+
     /// The raw Blob protobuf message bytes (for selective decoding).
     pub(crate) fn blob_bytes(&self) -> &[u8] {
         &self.frame_bytes[self.blob_offset..]
@@ -1459,10 +1511,8 @@ pub(crate) struct LeasedFrame {
     /// The raw Blob protobuf message bytes.
     pub(crate) body: bytes::Bytes,
     pub(crate) blob_type: BlobKind,
-    /// As [`RawBlobFrame::index`].
-    pub(crate) index: Option<BlobIndex>,
-    /// As [`RawBlobFrame::index_present`].
-    pub(crate) index_present: bool,
+    /// As [`RawBlobFrame::indexdata`].
+    pub(crate) indexdata: IndexField,
     /// As [`RawBlobFrame::tagdata`].
     pub(crate) tagdata: Option<Box<[u8]>>,
     /// As [`RawBlobFrame::tagdata_present`].
@@ -1471,6 +1521,12 @@ pub(crate) struct LeasedFrame {
 }
 
 impl LeasedFrame {
+    /// As [`RawBlobFrame::index`].
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
+    pub(crate) fn index(&self) -> Option<BlobIndex> {
+        self.indexdata.index()
+    }
+
     #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
     fn new(
         header: WireBlobHeader,
@@ -1492,8 +1548,7 @@ impl LeasedFrame {
             backing_capacity,
             body,
             blob_type,
-            index: indexdata.and_then(|data| BlobIndex::deserialize(&data)),
-            index_present: indexdata_present,
+            indexdata: IndexField::of(indexdata.as_ref().map(|d| &d[..]), indexdata_present),
             tagdata,
             tagdata_present,
             id,
@@ -1517,8 +1572,7 @@ impl From<RawBlobFrame> for LeasedFrame {
             backing_capacity: frame.frame_bytes.capacity(),
             body: bytes::Bytes::from(frame.frame_bytes).slice(frame.blob_offset..),
             blob_type: frame.blob_type,
-            index: frame.index,
-            index_present: frame.index_present,
+            indexdata: frame.indexdata,
             tagdata: frame.tagdata,
             tagdata_present: frame.tagdata_present,
             id: frame.id,

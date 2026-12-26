@@ -478,7 +478,7 @@ fn refuses_indexdata_that_misdescribes_its_block() {
     assert_refused(&path, "an index claiming ids the block does not hold");
 
     // The count alone: diff adds the counts of skipped blobs up.
-    let lying = crate::common::adversarial::forge_indexdata_range(&bytes, 1, 1, 1, Some(u64::MAX));
+    let lying = crate::common::adversarial::forge_indexdata_range(&bytes, 1, 1, 1, Some(2));
     std::fs::write(&path, lying).expect("write");
     assert_refused(
         &path,

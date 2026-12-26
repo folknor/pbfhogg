@@ -361,7 +361,8 @@ pub struct DegradeFlags {
     /// `--strip-tagdata`: both target field 4.
     pub corrupt_tagdata: bool,
     /// Replace every blob's `BlobHeader.indexdata` (field 2) with a *valid but
-    /// wrong* index: same element kind, inflated `count`, widened `max_id`.
+    /// wrong* index: same element kind, inflated `count` (lowered where more
+    /// would be no index to a reader), widened `max_id`.
     ///
     /// The counterpart of `corrupt_tagdata` for the other sidecar hint, and
     /// the fixture `inspect --distrust-metadata` exists for. `inspect`
@@ -777,7 +778,7 @@ fn degrade_passthrough(
                 // untouched indexdata byte-identical - a v1 index stays v1 -
                 // and carries WayMembers-v1 and any unknown header fields
                 // through unchanged.
-                let corrupt_index = corrupted_index(frame.index, flags);
+                let corrupt_index = corrupted_index(frame.index(), flags);
                 // A blob with no readable indexdata (absent, or bytes the
                 // reader treats as absent) has nothing to corrupt: refuse
                 // rather than write it back honest while the flag reads as
@@ -851,9 +852,13 @@ fn corrupted_index(
     }
     let mut index = base?;
     if flags.corrupt_indexdata {
-        index.count = index
-            .count
-            .saturating_add(CORRUPT_INDEXDATA_INFLATION.cast_unsigned());
+        // Down where up would be more than any reader takes for a claim.
+        let by = CORRUPT_INDEXDATA_INFLATION.cast_unsigned();
+        index.count = if index.count + by <= crate::MAX_BLOB_MESSAGE_SIZE {
+            index.count + by
+        } else {
+            index.count - by
+        };
         index.max_id = index.max_id.saturating_add(CORRUPT_INDEXDATA_INFLATION);
     }
     if flags.corrupt_indexdata_kind {

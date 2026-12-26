@@ -912,7 +912,8 @@ offset); inspect does not present the blocks it did read as whole-file totals.
 A successful report is not an integrity verdict either: the construction
 checks do not resolve user names, for one. The default index-only report
 decodes no payload but the header's and reports the stored claims, so it can succeed on the same
-file. It refuses claimed element counts that add up to more than 64 bits hold.
+file. Indexdata that no blob can be true to counts as none, so a file with some is
+decoded (see [Index verification](#index-verification)).
 
 On indexed PBFs, uses an index-only fast path that reads blob headers without decompression. On Denmark (487 MB indexed), this took 36 ms at commit `0fcba49c` on bygg (2026-12-09, median of three cold-input runs); see [reference/performance/cross-command.md, README campaign](https://github.com/folknor/pbfhogg/blob/main/reference/performance/cross-command.md#readme-campaign-bygg-2026-12-09-at-0fcba49c).
 
@@ -927,7 +928,7 @@ pbfhogg inspect tags [OPTIONS] <FILE> [EXPRESSIONS]...
 | `--nodes` | Analyze node coordinate statistics for FOR compression sizing. A FOR block is up to 128 consecutive coordinates of one blob in element order; blocks never span blobs, so each blob's last block is partial unless its node count is a multiple of 128, and the report is the same at any `-j`. The size estimate packs each block's offsets at its bit width for the values it holds, rounded up to a byte, plus a 4-byte base per block and axis; bit-width and framing metadata are not counted. The mean bit width counts every block the same, partial ones included. Every node record counts, each version in a history file and deleted ones too, at the coordinates stored for it. A coordinate that does not fit a 32-bit integer of 10^-7 degrees is refused (exit 2). For a file without nodes the report is the node count alone. The blobs to read are chosen by the kind their indexdata claims, so nodes in a blob claiming ways or relations are missing from the statistics; `check --index` finds such a blob |
 | `-j, --jobs <N>` | Worker threads for `--nodes` (see [Worker threads](#worker-threads)). **Requires `--nodes`**: passing it elsewhere is an error rather than a no-op. The full-decode modes (`--extended`, `--locations`, `--distrust-metadata`, a report on an unindexed file) decode on the read pipeline's own pool, sized from the machine, which `-j` does not set. |
 | `--blocks [N]` | Show per-block distribution stats and optional block listing (N limits to first/last N blocks). A block's number is its place in the file, the header being 0, as in error messages |
-| `--id-ranges` | Show the numeric min/max element IDs per type, and whether each type's IDs strictly ascend numerically (`monotonic: yes`, `no` or `unknown`; `true`, `false` or `null` in `--json`). A decoding report judges the decoded elements. The index-only report says only what the blobs' claimed `[min, max, count]` prove, since a claim cannot say in what order a blob holds its IDs: `no` when a blob's minimum does not exceed the previous blob's maximum or a blob claims more elements than its range holds IDs, `yes` only when every blob of that type claims a single element (or none), `unknown` otherwise, also for a claim that contradicts itself, such as one element with two IDs (`--distrust-metadata` decodes and answers). Numeric ascent is not canonical OSM order once a file holds negative IDs; `check --ids` and `--extended`'s `data.objects_ordered` judge canonical order |
+| `--id-ranges` | Show the numeric min/max element IDs per type, and whether each type's IDs strictly ascend numerically (`monotonic: yes`, `no` or `unknown`; `true`, `false` or `null` in `--json`). A decoding report judges the decoded elements. The index-only report says only what the blobs' claimed `[min, max, count]` prove, since a claim cannot say in what order a blob holds its IDs: `no` when a blob's minimum does not exceed the previous blob's maximum or a blob claims more elements than its range holds IDs, `yes` only when every blob of that type claims a single element, `unknown` otherwise (`--distrust-metadata` decodes and answers). Numeric ascent is not canonical OSM order once a file holds negative IDs; `check --ids` and `--extended`'s `data.objects_ordered` judge canonical order |
 | `--locations` | Show how many ways carry locations, and among those the distribution of how many |
 | `--anomalies` | Show blocks outside inspect's per-type median thresholds, plus mixed and empty blocks |
 | `--extended` | Extended scan: timestamp range, data bbox, metadata coverage, ordering. Coverage counts objects whose field carries an available value, as `osmium fileinfo -e`: version 1 or more, non-zero timestamp, positive changeset and uid, a user name resolving to a non-empty string; each field is judged on its own value whatever the version, so a present uid 0 or empty user is no uid or user, and a user index past the string table counts as no user. The timestamp range covers non-zero timestamps only, and prints as `YYYY-MM-DDTHH:MM:SSZ`, with the exact `.SSS` milliseconds after the second holding the instant only when an extreme is not a whole second; a year outside 0000 to 9999 prints with more digits or a sign rather than refusing the file. A timestamp whose millisecond scaling by the block's `date_granularity` overflows refuses the blob as invalid data, and so does a node coordinate that does not fit a 32-bit integer of 10^-7 degrees. With no objects, "All objects have" and "Some objects have" are both `(none)`. It also reports whether any decoded element ID is negative (`Negative IDs:`, `data.has_negative_ids` in `--json` and as a `--get` key), a property of the input, not a fault. `Ordered:` (`data.objects_ordered`) says whether the decoded elements strictly ascend by type (nodes, ways, relations) and then by ID in canonical OSM order (0, then negative IDs by magnitude, then positive IDs), the order `sort` writes and `check --ids` judges; a repeated ID within a type is not ordered. It reads the element stream, not the block layout, so a block holding a node group followed by a way group is ordered although the ordering analysis counts it as a mixed segment. CORRECTNESS.md "Metadata coverage in inspect --extended" lists the boundaries against fileinfo. (`-e` used to be its short; `-e` now refuses here, naming `--extended`.) |
@@ -1152,7 +1153,8 @@ relation pass finds the lie), its JSON section is `{"complete": false,
 "passed": false, "kind_contradiction": {"claimed", "found", "blob",
 "offset"}}`, and `check` exits `1`, the same verdict `--index` gives the
 file. Other selected checks still run and print. A `Note:` names `check
---index` and [`cat --reindex`](#cat), the repair. The test is for a foreign
+--index` and the repairs, [`cat --reindex`](#cat) and, for a file that this
+refuses, [`sort --distrust-metadata`](#sort). The test is for a foreign
 kind only, decided on the decoded elements (an empty dense-node message is
 no node): an empty blob under any claim passes it. What no pass decodes is
 not seen: without `--check-relations` the ref check never reads a blob
@@ -1170,11 +1172,12 @@ readable indexdata), its JSON section `{"complete": false, "passed": false,
 "partially_indexed": {"blob", "offset"}}`. Other selected checks still run
 and print, so `check --ids --index` reports the index check beside it. A
 `Note:` names [`cat`](#cat), which indexes every blob that lacks
-indexdata. The judgement is made on blob headers only, so a data blob no index
+indexdata, and what to do if `cat` refuses the file. The judgement is made on blob headers only, so a data blob no index
 can describe (empty, or mixed kinds) carrying no indexdata among indexed
 ones stops these checks too. `--index` reports it as a violation. Indexdata
 that is there but cannot be read counts as none here; `--index` reports it as
-malformed, unless it is empty, which counts as none there too.
+malformed, unless it is empty, which counts as none there too. So does indexdata
+that no blob can be true to; `--index` reports what is false in it.
 
 **A wholly unindexed input is checked, not refused.** With no claims to read blobs by,
 `--ids` and `--refs` read each blob once and judge every kind it holds in
@@ -1219,9 +1222,13 @@ files whose hints are well-formed and false.
 
 `check --index` does not verify order: a file whose header claims
 `Sort.Type_then_ID` with a blob internally out of order passes it. Combine it
-with `--ids`, which checks ID and type order.
+with `--ids`, which checks ID and type order. That one goes by the elements, not
+by the ranges that blobs claim, so a file with a false range can pass it and be
+refused by `diff`, which orders blobs by their claims. If a fully indexed file
+passes both, `--ids` without `-t`, its claims give `diff` no reason to call it
+unsorted.
 
-The CLI names `check --index` alongside the repair for missing indexdata
+The CLI names `check --index` alongside the repairs for missing indexdata
 (whole or partial) and contradictory indexdata. For an unsorted refusal it
 names `check --index --ids` alongside `sort --distrust-metadata`: diagnosing
 order requires `--ids`. These checks report defects; they do not repair them.
@@ -1265,6 +1272,11 @@ or element-kind byte the reader does not recognise is reported as a violation
 even though every *reader* collapses it to "no index" and decodes the blob.
 The safe reading is right for a reader and wrong for a verifier: a file that
 claims something it cannot back up is not a file that claims nothing.
+Readers also take indexdata for none if no blob can be true to it: it claims no
+element, one element with two IDs, or more elements than the 32 MiB that a blob
+may decompress to have bytes. The check compares such a record field by field
+like any other, so the report says what it claims. On a blob that no index can
+describe, such as an empty one, any indexdata is one violation, without the fields.
 Malformed tagdata is reported the same way - including a key list that is
 out of order, repeats a key, or is followed by stray bytes, which readers
 also treat as no tagdata - and so is a well-formed tagdata
@@ -1486,7 +1498,9 @@ such frames for a tool that refuses them, osmium and `digest` among them.
 `--reindex` copies such a frame as it is (see DEVIATIONS.md).
 
 A blob that already carries indexdata is passed through with it, unchecked,
-so plain `cat` cannot repair false indexdata; `--reindex` (below) does.
+so plain `cat` cannot repair false indexdata; `--reindex` (below) does. Only
+indexdata that every reader takes for none (see
+[Index verification](#index-verification)) is replaced here too.
 `--type` copies a blob raw on its indexdata kind and `--dedupe` passes blobs
 through on their kind and range, both believed without a decode. See
 [indexdata-trust.md](https://github.com/folknor/pbfhogg/blob/main/reference/indexdata-trust.md).
@@ -1515,7 +1529,8 @@ the input: blobs that gain tagdata the input never had were not wrong, and
 more than one element field, or kinds mixed across groups) is refused (exit
 2, nothing published) rather than left unindexed, which would make the
 output partially indexed, or re-encoded, which is not lossless; such a file
-is repaired only by a re-encoding mode. A rebuilt header that would reach
+is repaired by [`sort --distrust-metadata`](#sort), which encodes such a block
+anew, or leaves it out if it has no element, and puts the file in order. A rebuilt header that would reach
 the 64 KiB `BlobHeader` limit is written without its tag index, as the
 writer does, and refused if it still would. It takes exactly one input and
 is refused with `--type`, `--clean`, `--dedupe`, `--force`, `--generator` and
@@ -1714,7 +1729,7 @@ pbfhogg degrade [OPTIONS] --output <OUTPUT> <FILE>
 | `--strip-indexdata` | Clear `BlobHeader.indexdata` on every OsmData blob. Forces commands into their `--force` / non-indexed fallback paths (`sort`, `getid`, `tags-filter`). Blob payloads are not decompressed. |
 | `--strip-tagdata` | Clear `BlobHeader.tagdata` (the per-blob tag key index) on every OsmData blob, forcing `tags-filter`'s no-hint fallback path. Leaves `indexdata` intact - a tagdata-stripped file is still indexed. |
 | `--corrupt-tagdata` | Replace `BlobHeader.tagdata` on every OsmData blob with a well-formed tag key index naming one key (`pbfhogg:degrade:no-such-key`) the blob does not carry. The result parses cleanly and lies, so `tags-filter` skips blobs whose elements match and emits a short answer. This is the adversarial case `--strip-tagdata` cannot produce: a *missing* index is decoded rather than trusted, so stripping only exercises the slow path. Mutually exclusive with `--strip-tagdata`, and with every blob-re-encoding flag (which would rebuild the index correctly). `tags-filter --distrust-metadata` is what reads such a file correctly. |
-| `--corrupt-indexdata` | Replace `BlobHeader.indexdata` on every OsmData blob with a well-formed index that overstates the blob: same element kind, `count` and `max_id` inflated by 1,000,000. The kind is preserved deliberately, so per-kind classify schedules still route correctly and the lie is confined to the counts. Produces the file `inspect` reports from without decoding anything - see `inspect --distrust-metadata`. Mutually exclusive with `--strip-indexdata` and with every blob-re-encoding flag. |
+| `--corrupt-indexdata` | Replace `BlobHeader.indexdata` on every OsmData blob with a well-formed index that is false: same element kind, `count` and `max_id` inflated by 1,000,000 (`count` lowered by as much where it would pass what a reader takes for a claim). The kind is preserved deliberately, so per-kind classify schedules still route correctly and the lie is confined to the count and the highest ID. Produces the file `inspect` reports from without decoding anything - see `inspect --distrust-metadata`. Mutually exclusive with `--strip-indexdata` and with every blob-re-encoding flag. |
 | `--corrupt-indexdata-kind` | Rotate the element *kind* declared by `BlobHeader.indexdata` on every OsmData blob - node to way to relation to node - leaving `min_id`, `max_id`, `count` and the bbox honest. The kind is what per-kind blob schedules (`build_classify_schedule`) select on, so unlike `--corrupt-indexdata` this is the corruption that makes a consumer skip a blob *outright* rather than misreport it, which is why the two are separate flags. It is what makes `tags-filter --distrust-metadata` testable through relation closure and way-dependency collection rather than only through the direct-match pass. Mutually exclusive with `--strip-indexdata`, combinable with `--corrupt-indexdata`, and rejected alongside every blob-re-encoding flag. |
 | `--strip-bbox` | Clear `HeaderBlock.bbox` (field 1). Header-only change; no OsmData blob is touched. Exercises `inspect`'s bbox handling (`extract_header_metadata`, the `inspect --get header.bbox` fast path) and downstream/external-consumer tolerance of a file with no declared extent. Does not affect `extract --bbox`, which derives its region from the CLI argument and prunes via per-blob `indexdata` bboxes rather than reading the header. |
 | `--drop-ids <N:SEED>` | Deterministically remove exactly N distinct IDs selected globally by kind, ID, and seed, every record of each: on unique-ID input that is N elements, on input repeating an ID (one record per version) more. The summary's `dropped M elements` is the measured number of records removed. N above the input's distinct-ID count is refused before any output is written. Surviving references to removed elements intentionally dangle. |
@@ -2213,20 +2228,19 @@ same in what was not compared: kinds that `-t` leaves out, metadata, and way
 coordinates without `--locations`. The elements of skipped pairs are not counted.
 They are on a line of their own, in either form of the summary, by the number
 that the indexdata claims: `plus N common elements in blob pairs skipped
-without decoding, per their indexdata (unverified)`. If the claims of the
-skipped pairs add up to more than 64 bits hold, the run is refused (exit `2`),
-naming the blob of the old file where they stop fitting, also under `-q`.
+without decoding, per their indexdata (unverified)`. Without that line no
+pair was skipped.
 Run `check --index` on both inputs to validate the claims a skip
 believes; use `check --index --ids` to check their order too. Repair false
-metadata with `cat --reindex`, or order with `sort --distrust-metadata`,
-before comparing again.
+metadata with `cat --reindex`, or order, or metadata in a file that this
+refuses, with `sort --distrust-metadata`, before comparing again.
 
 ### digest
 
 Print a digest of a PBF, in one of three canonical forms. All are independent of compression, blob boundaries, string-table order, granularity and offsets, and indexdata presence. They differ in what they cover, and so in the equality they answer:
 
 - **`--form full` (the default, `v5`).** Two files the command accepts get the same digest exactly when they have the same header and the same elements field for field (barring a 128-bit hash collision). It covers element content as below, with coordinates as exact nanodegrees, plus each element's metadata claims (version, millisecond timestamp, changeset, uid, user and `visible`, each claimed or not, as every metadata printing output reads them (the `inspect --extended` coverage census counts available values instead, see [inspect](#inspect)): a plain element's field is claimed when present on the wire, so an absent timestamp, uid or user differs from a present zero or empty one and an absent `visible` from an explicit `true`; a version of 0 or below is never a claim; a dense node's versionless slot claims only values padding cannot hold, a non-zero timestamp, a positive changeset or uid, a non-empty user, `visible` false), `LocationsOnWays` way coordinates wherever a way carries them, the `pbfhogg.SharedNodePins-v1` pins and `pbfhogg.WayMembers-v1` membership of each way where the header declares those features (and only there: they are authoritative nowhere else), and the header: bbox, required and optional features (each as a set, so order and repetition do not matter), writing program, source and the three replication fields, each with its presence. It is no `diff` relation: it is for checking that two writers of one operation agree, metadata and header included. A dense node and a plain one with the same metadata digest alike, except where the two encodings cannot say the same thing (a dense versioned node claims every metadata field its group's `DenseInfo` carries, a changeset of -1 read as 0).
-- **`--form content` (`v1`).** Two files the command accepts get the same digest exactly when a `diff --suppress-common` of the two, without `-t`, finds no difference (barring a hash collision, and as long as both are regular files, the only ones `diff` takes): element content only (node coordinates in decimicrodegrees and tags, way tags and refs, relation tags and members), so dense or plain nodes, header fields, metadata and way coordinates do not change it, as diff ignores them. Element content is defined once, in `crates/lib/src/content.rs`, for both commands. `diff` believes the indexdata of blobs it skips, which this command verifies for every blob: a file with a false claim gets no digest.
+- **`--form content` (`v1`).** Two files the command accepts get the same digest exactly when a `diff --suppress-common` of the two, without `-t`, finds no difference (barring a hash collision, and as long as both are regular files, the only ones `diff` takes): element content only (node coordinates in decimicrodegrees and tags, way tags and refs, relation tags and members), so dense or plain nodes, header fields, metadata and way coordinates do not change it, as diff ignores them. Element content is defined once, in `crates/lib/src/content.rs`, for both commands. `diff` believes the indexdata of blobs it skips, which this command verifies for every blob: a file with a false claim gets no digest. Indexdata that both take for none (see [Index verification](#index-verification)) is no claim.
 - **`--form content-locations` (`v4`).** Two files the command accepts get the same digest exactly when `diff --locations --suppress-common` finds no difference, under the same conditions: element content as in `content`, plus each way's inline location list as [`diff --locations`](#diff) compares it (entry count, then each position at 1e-7 degrees, truncated toward zero). It refuses, exit `2`, a file whose header does not declare `LocationsOnWays`. It is for comparing the inline coordinates of two `LocationsOnWays` producers, such as pbfhogg's and osmium's `add-locations-to-ways` output, without their metadata or header.
 
 ```
@@ -2254,7 +2268,7 @@ The command refuses, in every form, exiting non-zero and printing no digest line
 - no `OsmHeader` as the first blob, a second `OsmHeader`, or a blob of unknown type;
 - a header that does not claim `Sort.Type_then_ID`;
 - a data block without indexdata whose elements are of more than one kind (groups that yield no element, such as an empty dense message or a changeset group, do not count), kinds out of node, way, relation order, or IDs that do not strictly ascend within a kind (duplicates included);
-- indexdata on some data blobs and not others, or indexdata whose kind, minimum ID, maximum ID or count disagrees with its block, or on an empty block. A block with a kind of element that its indexdata does not claim is refused for that, as by other commands;
+- indexdata on some data blobs and not others, or indexdata whose kind, minimum ID, maximum ID or count disagrees with its block, or on an empty block. A block with a kind of element that its indexdata does not claim is refused for that, as by other commands. Indexdata that cannot be read, or that no blob can be true to, counts as none;
 - a tag, role or metadata user name whose string-table index does not resolve;
 - a node coordinate whose exact value does not fit the form's coordinate field (an `i32` decimicrodegree in `content`, an `i64` nanodegree in `full`), or an inline way location that does not fit an `i64` nanodegree (`full` and `content-locations`). A digest of such a file would hash a wrapped value; every record that still serializes has the bytes it had before this check, so the form versions are unchanged.
 
@@ -2387,7 +2401,7 @@ Blobs are found by their indexdata kind, and every blob a backend decodes is
 held to its claim: a blob holding another kind than it claims, or whose
 claimed ID range or count is not exact for what it holds (a way-claimed blob
 with no way included), fails the run with exit 2 on either backend, pointing
-at `check --index` and `cat --reindex`, and nothing is published. Sparse
+at `check --index` and the repairs, and nothing is published. Sparse
 decodes every node and way blob, and the relation blobs unless
 `--keep-untagged-nodes` is given without `--inject-prepass`. `--index-type
 external` also refuses, as unsorted, a decoded blob out of order under the
@@ -2540,8 +2554,7 @@ The elements of a blob that is copied without being decoded are not counted. The
 summary says how many its indexdata claims, by kind and for all such blobs
 together, on a line of its own: `plus N nodes, N ways and N relations in blobs
 copied without decoding, per their indexdata (unverified)`. The other numbers of
-elements are counted. If the claims for a kind add up to more than 64 bits hold,
-the run is refused, naming the blob of the base where they stop fitting. A blob
+elements are counted. A blob
 whose claimed range misses the diff is copied without being
 decoded, so a base whose indexdata understates that range gets the blob
 copied past a change aimed at it. Every blob the run does decode (the ones

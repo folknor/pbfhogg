@@ -33,8 +33,9 @@
 //!    nodes, then ways, then relations. Within a kind, IDs strictly ascend in
 //!    canonical OSM order across the whole file: no duplicates, no disorder.
 //! 3. **Indexdata.** Either every data blob carries readable indexdata or
-//!    none does (presence as diff's own readers see it: an unreadable index
-//!    counts as absent). Where present, every claim diff relies on is exact
+//!    none does (presence as diff's own readers see it: an index that is
+//!    unreadable, or that no blob can be true to, counts as absent, and
+//!    diff relies on none of it). Where present, every claim diff relies on is exact
 //!    against the decoded block: kind, numeric minimum and maximum ID, and
 //!    element count. An empty block carrying indexdata is refused. Diff's
 //!    block-pair engines trust these claims, so a file whose claims lie is
@@ -306,7 +307,8 @@ pub struct DigestOptions {
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a blob does not
 ///   hold what its indexdata claims.
 /// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of the
-///   blobs have indexdata.
+///   blobs have indexdata. Indexdata that cannot be read, or that no blob can be
+///   right for, counts as none here and above.
 /// - [`WireFormat`](crate::ErrorKind::WireFormat), besides malformed input: a
 ///   coordinate is out of range for the form, or in the
 ///   [`Full`](DigestForm::Full) form a timestamp is.
@@ -936,7 +938,8 @@ impl DigestState {
     /// This is why equal content digests and a diff without differences are the
     /// same statement although `diff --suppress-common` skips equal blobs by
     /// their claims, and refuses claims that do not add up: a file with a false
-    /// claim has no digest, and among true claims neither can go wrong. It holds
+    /// claim that a reader takes has no digest, and among true claims neither can
+    /// go wrong. What a reader takes for no index is none to both. It holds
     /// for what the comparison takes, regular files, with every kind compared.
     ///
     /// The kind is not compared here: the decode refused a blob holding any

@@ -306,12 +306,12 @@ fn location_figures_keep_claims_apart_from_counts() {
     );
 }
 
-/// A claim is not added to what was counted, however large it is, and claims of
-/// one kind that do not fit are refused at the blob, for nodes that are copied and
-/// for nodes that are left out.
+/// A claim is not added to what was counted, however large it is, and one that
+/// no blob can be true to is no indexdata, for nodes that are copied and for nodes
+/// that are left out.
 #[test]
-fn location_claims_that_do_not_fit_are_located() {
-    with_heavy_ticket(1, "location_claims_that_do_not_fit_are_located", |ticket| {
+fn location_claims_are_kept_apart_or_refused() {
+    with_heavy_ticket(1, "location_claims_are_kept_apart_or_refused", |ticket| {
         let fixture = Located::new();
         let input = fixture.dir.path().join("claims.osm.pbf");
         // The second and third blob of nodes, which no way refers to.
@@ -340,18 +340,23 @@ fn location_claims_that_do_not_fit_are_located() {
                 &heavy_host(ticket),
             )
         };
-        let stats = run([u64::MAX - 1, 1], false).expect("the claims fit");
-        assert_eq!(stats.nodes_dropped_claimed, u64::MAX);
+        let stats = run([20_000_000, 7], false).expect("run");
+        assert_eq!(stats.nodes_dropped_claimed, 20_000_007);
         assert_eq!((stats.nodes_written, stats.nodes_dropped), (1, 9));
         stats.write_summary(&mut Vec::new()).expect("summary");
         for keep in [false, true] {
-            let err = run([u64::MAX, 1], keep).expect_err("the claims do not fit");
-            assert!(
-                matches!(err.kind(), ErrorKind::InvalidData { .. }),
-                "{err:?}"
-            );
-            assert_eq!(err.source_path(), Some(input.as_path()), "{err}");
-            assert!(err.byte_offset().is_some(), "{err}");
+            for impossible in [0, 1, u64::MAX] {
+                let err = run([10, impossible], keep).expect_err("the claim is false");
+                assert!(
+                    matches!(
+                        err.kind(),
+                        ErrorKind::MissingIndexdata { partial: true, .. }
+                    ),
+                    "{err:?}"
+                );
+                assert_eq!(err.source_path(), Some(input.as_path()), "{err}");
+                assert_eq!(err.blob_index(), Some(3), "{err}");
+            }
         }
     });
 }

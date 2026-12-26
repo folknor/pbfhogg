@@ -585,12 +585,8 @@ pub(crate) fn remove_by_id_to<'a>(
 /// What a removal did with one data blob.
 enum Removed {
     /// Its claim holds no requested ID: the frame, whole and never decoded,
-    /// the elements it claims, and where it is.
-    Copied {
-        frame: Vec<u8>,
-        claimed: u64,
-        id: crate::read::frame::FrameId,
-    },
+    /// and how many elements it claims.
+    Copied { frame: Vec<u8>, claimed: u64 },
     /// Decoded, and what is left of it framed.
     Rewritten {
         frames: Vec<crate::writer::EncodedFrame>,
@@ -623,12 +619,11 @@ impl Removal<'_> {
         if !matches!(frame.blob_type, crate::blob::BlobKind::OsmData) {
             return None;
         }
-        Some(match frame.index {
+        Some(match frame.index() {
             Some(index) if !claims_a_queried_id(self.selection.ids, &index) => {
                 Routed::Ready(Removed::Copied {
                     frame: frame.frame_bytes,
                     claimed: index.count,
-                    id: frame.id,
                 })
             }
             _ => Routed::Work(frame),
@@ -646,7 +641,7 @@ impl Removal<'_> {
         let block =
             scratch
                 .parse
-                .selection(payload, None, frame.index.as_ref().map(|index| index.kind))?;
+                .selection(payload, None, frame.index().map(|index| index.kind))?;
         let mut blocks = Vec::new();
         let outcome = process_selection(
             &block,
@@ -664,7 +659,7 @@ impl Removal<'_> {
         // indexing policy becomes. A header for rewritten ways declares only
         // the coordinates every rewritten way keeps, so it needs none.
         if self.ways_copied
-            && frame.index.is_none()
+            && frame.index().is_none()
             && self.declared.way_enrichment()
             && blocks
                 .iter()
@@ -680,7 +675,7 @@ impl Removal<'_> {
 
 /// A removal's counts, folded in frame order.
 struct RemovalTally {
-    /// The input, to locate the blob whose claim does not fit.
+    /// The input, to name it if its claims do not fit together.
     source: std::sync::Arc<std::path::Path>,
     stats: RemoveByIdStats,
     blobs_copied: u64,
@@ -691,7 +686,7 @@ impl RemovalTally {
     fn fold(&mut self, done: Removed, writer: &mut PbfWriter<FileWriter>) -> Result<()> {
         self.osmdata_blobs += 1;
         match done {
-            Removed::Copied { frame, claimed, id } => {
+            Removed::Copied { frame, claimed } => {
                 // The count is what the file says about itself, not something
                 // this command observed, so it stays apart from `*_written`.
                 self.stats.elements_copied_claimed = crate::blob_meta::add_claimed(
@@ -699,13 +694,7 @@ impl RemovalTally {
                     claimed,
                     "copied blobs",
                 )
-                .map_err(|e| {
-                    e.locate(crate::error::Location::new(
-                        Some(&self.source),
-                        id.ordinal,
-                        id.start.map(crate::ByteOffset),
-                    ))
-                })?;
+                .map_err(|e| e.locate(crate::error::Location::in_file(&self.source)))?;
                 self.blobs_copied += 1;
                 writer.write_raw_owned(frame)
             }

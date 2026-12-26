@@ -30,8 +30,8 @@
 //! the element kind ordinal (node 0, way 1, relation 2), the minimum and
 //! maximum ID as little-endian `i64` at offsets 2 and 10, and the element
 //! count as little-endian `u64` at 18. It refuses every claim pbfhogg cannot
-//! read - an unknown version, an unknown kind, an inverted range - and two it
-//! reads as no index for that blob: a length the version does not declare,
+//! read - an unknown version, an unknown kind, an inverted range, a count no
+//! blob can hold - and two it reads as no index for that blob: a length the version does not declare,
 //! and two non-empty indexdata fields on one header. A verifier treats a
 //! present but unusable claim as a finding, never as absence. Every claim
 //! this walk accepts is one pbfhogg reads on its indexdata path. An unknown
@@ -1172,7 +1172,7 @@ impl PayloadBuffers {
 
 /// Append to the PBF at `path` one `OSMData` blob holding an empty
 /// `PrimitiveBlock` (an empty string table, no groups) whose indexdata
-/// (version 1) claims `kind` with no elements: a fixture whose decoded
+/// (version 1) claims one element of `kind`, with ID 1: a fixture whose decoded
 /// elements can be in order while its kind claims are not. Written raw,
 /// uncompressed.
 pub(crate) fn append_empty_claim(path: &Path, kind: usize) -> Result<(), Error> {
@@ -1188,9 +1188,9 @@ pub(crate) fn append_empty_claim(path: &Path, kind: usize) -> Result<(), Error> 
     varint(2 << 3, &mut blob);
     varint(block.len() as u64, &mut blob);
     let mut index = vec![1, kind];
-    index.extend_from_slice(&0i64.to_le_bytes());
-    index.extend_from_slice(&0i64.to_le_bytes());
-    index.extend_from_slice(&0u64.to_le_bytes());
+    index.extend_from_slice(&1i64.to_le_bytes());
+    index.extend_from_slice(&1i64.to_le_bytes());
+    index.extend_from_slice(&1u64.to_le_bytes());
     let mut header = Vec::new();
     bytes_field(1, b"OSMData", &mut header);
     bytes_field(2, &index, &mut header);
@@ -1232,9 +1232,6 @@ fn bytes_field(number: u64, v: &[u8], out: &mut Vec<u8>) {
 }
 
 fn fold(summary: &mut IndexSummary, index: BlobIndex) -> Result<(), String> {
-    if index.count == 0 {
-        return Ok(());
-    }
     let slot = &mut summary.kinds[index.kind];
     *slot = Some(match *slot {
         None => KindClaim {
@@ -1289,6 +1286,14 @@ fn decode_index(bytes: &[u8]) -> Result<BlobIndex, String> {
     let count = u64::from_le_bytes(word(18));
     if min_id > max_id {
         return Err(format!("indexdata range {min_id}..{max_id} inverted"));
+    }
+    // What no blob can be true to, pbfhogg reads as no indexdata: no element,
+    // one element with two IDs, or more elements than the 32 MiB that a blob
+    // may decompress to have bytes.
+    if count == 0 || (count == 1 && min_id != max_id) || count > 32 * 1024 * 1024 {
+        return Err(format!(
+            "indexdata claims {count} elements with ids {min_id}..{max_id}, which no blob holds"
+        ));
     }
     Ok(BlobIndex {
         kind,
@@ -1953,12 +1958,11 @@ mod tests {
     }
 
     #[test]
-    fn folds_endpoints_per_kind_and_skips_empty_claims() {
+    fn folds_endpoints_per_kind() {
         let bytes = file(
             &[
                 vec![index(3, 0, 5, 90, 10)],
                 vec![index(1, 0, 100, 200, 4)],
-                vec![index(3, 0, -7, 1_000_000, 0)],
                 vec![index(2, 2, 3, 3, 1)],
             ],
             &["OsmSchema-V0.6", "DenseNodes"],
@@ -2015,6 +2019,18 @@ mod tests {
             ),
             (vec![index(3, 3, 1, 2, 2)], "indexdata kind 3 unknown"),
             (vec![index(3, 1, 9, 2, 2)], "indexdata range 9..2 inverted"),
+            (
+                vec![index(3, 0, 1, 2, 0)],
+                "indexdata claims 0 elements with ids 1..2, which no blob holds",
+            ),
+            (
+                vec![index(3, 0, 1, 2, 1)],
+                "indexdata claims 1 elements with ids 1..2, which no blob holds",
+            ),
+            (
+                vec![index(3, 0, 1, 2, 33_554_433)],
+                "indexdata claims 33554433 elements with ids 1..2, which no blob holds",
+            ),
             (
                 vec![good.clone(), good.clone()],
                 "data blob has two indexdata fields",
@@ -2097,13 +2113,13 @@ mod tests {
                 claims_in_kind_order: true
             }
         );
-        // An empty node claim after a way claim is out of order, though no
-        // element is.
+        // A node claim after a way claim is out of order, whether its blob
+        // holds a node or none: no payload is read.
         let empty_after = file(
             &[
                 vec![index(3, 0, 1, 2, 2)],
                 vec![index(3, 1, 5, 5, 1)],
-                vec![index(1, 0, 0, 0, 0)],
+                vec![index(1, 0, 1, 1, 1)],
             ],
             &[],
         );
@@ -2359,7 +2375,7 @@ mod tests {
             }
         );
         let summary = super::walk(&path, super::Origin::Other).unwrap();
-        assert_eq!(summary.count(0), 0);
+        assert_eq!(summary.count(0), 1);
         assert_eq!(summary.count(1), 1);
         crate::test_support::refused(
             super::append_empty_claim(&path, 3),

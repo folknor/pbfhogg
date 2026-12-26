@@ -32,8 +32,11 @@
 //! `TagIndex::deserialize` both return `None` for unreadable bytes, and every
 //! reader is right to treat that as "no metadata, decode the blob". Inheriting
 //! that collapse is how a verifier ends up passing the most obviously broken
-//! input it can be handed, so this module reads the raw field's presence
-//! separately from its parsed value. The same reasoning covers a well-formed
+//! input it can be handed, so this module keeps the states apart
+//! ([`IndexField`](crate::read::frame::IndexField)). A record that no blob can be
+//! true to, which readers take for none, is compared field by field like any
+//! other where the payload has an index to compare with, so the report says what
+//! it claims. The same reasoning covers a well-formed
 //! tag index attached to a blob whose group mixes element fields: the format
 //! allows one, a reader that takes a group for the kind of its first field
 //! misses the rest, and the scanner refuses to describe such a blob - while
@@ -176,8 +179,14 @@ pub enum BlobIndexViolationKind {
     /// group.
     IndexOnUnindexableBlob,
     /// The indexdata cannot be read: its length, its version or its kind of
-    /// element is unknown, or its lowest ID is above its highest. Readers go
-    /// on as if there was none.
+    /// element is unknown, its lowest ID is above its highest, or it is there
+    /// more than once. Readers go on as if there was none.
+    ///
+    /// They do so too for indexdata that no blob can be right for, because it
+    /// claims no element, one element with two IDs, or more elements than a blob
+    /// can have bytes. That is reported as what is wrong with it, such as
+    /// [`Count`](Self::Count), or as
+    /// [`IndexOnUnindexableBlob`](Self::IndexOnUnindexableBlob).
     MalformedIndexdata,
     /// The list of tag keys cannot be read. Readers go on as if there was none.
     MalformedTagKeys,
@@ -605,6 +614,8 @@ fn verify_blob(frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> 
     let blob = frame.id.ordinal.ok_or_else(|| {
         crate::Error::internal("the blob index check read a frame without a blob number")
     })?;
+    // What the field claims, also where readers take it for no index.
+    let record = frame.indexdata.record();
     // Unconditional decode: the stored metadata is under test, so it must
     // not be allowed to decide which blobs get looked at.
     // A raw payload is scanned where it lies (a lease on direct input), a
@@ -621,10 +632,7 @@ fn verify_blob(frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> 
     let (observed, observed_tags) = crate::blob_meta::scan_index_claims(
         payload,
         frame.tagdata.is_some(),
-        frame
-            .index
-            .as_ref()
-            .is_some_and(|index| index.bbox.is_some()),
+        record.is_some_and(|index| index.bbox.is_some()),
     )
     .map_err(malformed)?;
 
@@ -634,8 +642,8 @@ fn verify_blob(frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> 
     };
     let mut found = Vec::new();
     diff_blob(
-        frame.index.as_ref(),
-        frame.index_present,
+        record.as_ref(),
+        frame.indexdata.is_present(),
         observed.as_ref(),
         boxes.as_ref(),
         &mut found,
@@ -648,11 +656,11 @@ fn verify_blob(frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> 
     Ok(BlobVerdict {
         blob,
         offset: ByteOffset(frame.file_offset()),
-        indexed: frame.index.is_some(),
-        index_present: frame.index_present,
+        indexed: frame.index().is_some(),
+        index_present: frame.indexdata.is_present(),
         tagdata_present: frame.tagdata_present,
         unindexable: observed.is_none(),
-        unindexed_candidate: !frame.index_present,
+        unindexed_candidate: !frame.indexdata.is_present(),
         found,
     })
 }
@@ -673,7 +681,8 @@ fn verify_blob(frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> 
 /// It does not check that the elements are in order, which is what
 /// [`check_ids`](crate::inspect::check_ids) is for, or what the header claims.
 /// To repair a file, write it anew with `pbfhogg::transform::reindex`. That
-/// refuses a file with a blob that no indexdata can be right for.
+/// refuses a file with a blob that no indexdata can be right for, which
+/// `pbfhogg::transform::sort` takes if it is told not to believe the indexdata.
 ///
 /// # Input
 ///
@@ -1179,9 +1188,8 @@ mod tests {
     /// Indexdata the reader cannot read is a claim the file cannot back up,
     /// and it must not be excused as "this blob makes no claim".
     ///
-    /// `Frames::next_raw` deserializes the raw field into an `Option<BlobIndex>`,
-    /// so invalid bytes reach `diff_blob` as `None` - byte-identical, at this
-    /// boundary, to a file that carries no indexdata at all. Without the
+    /// Invalid bytes reach `diff_blob` as `None` - the same, at this boundary, as
+    /// a file that carries no indexdata at all. Without the
     /// separate presence flag the verifier silently passed the single most
     /// obviously broken input it can be handed.
     #[test]

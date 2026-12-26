@@ -527,8 +527,41 @@ impl BlobIndex {
         buf
     }
 
-    /// Deserialize from indexdata bytes. Accepts v1 (26 bytes), v2, v3 and
-    /// v4 (42 bytes).
+    /// The indexdata of a blob as every reader takes it: [`parse`](Self::parse)
+    /// and then admission.
+    ///
+    /// `None` also for a record that parses but that no framed blob can be true
+    /// to, as for an inverted ID range. Elements were counted for the blob or
+    /// they were not, so a reader has nothing to believe in such a claim:
+    ///
+    /// - it claims no element: no index describes a blob without any, and a run
+    ///   that copied or skipped the blob would report no number that it did not
+    ///   verify;
+    /// - it claims one element with two IDs;
+    /// - it claims more elements than a decompressed blob may have bytes
+    ///   ([`MAX_BLOB_MESSAGE_SIZE`](crate::MAX_BLOB_MESSAGE_SIZE)), where every
+    ///   element takes some. The bound is generous on purpose: it catches what
+    ///   cannot be, not what is unlikely.
+    ///
+    /// `check --index` reads the record all the same
+    /// ([`IndexField`](crate::read::frame::IndexField)), to say what is wrong
+    /// with it. The verifier (`crates/verify`) has the same rule in its own
+    /// decoder.
+    pub fn deserialize(data: &[u8]) -> Option<Self> {
+        Self::parse(data).filter(Self::is_possible)
+    }
+
+    /// Whether nothing in the record itself rules out that a framed blob is true
+    /// to it; see [`deserialize`](Self::deserialize). That none is can still be.
+    pub(crate) fn is_possible(&self) -> bool {
+        match self.count {
+            0 => false,
+            1 => self.min_id == self.max_id,
+            count => count <= crate::read::blob_wire::MAX_BLOB_MESSAGE_SIZE,
+        }
+    }
+
+    /// Parse indexdata bytes. Accepts v1 (26 bytes), v2, v3 and v4 (42 bytes).
     ///
     /// `data` is either a field of exactly the length its version declares, or
     /// the 42-byte reader carrier built by [`classify_wire_indexdata`]. The
@@ -542,11 +575,9 @@ impl BlobIndex {
     /// max_id`). An inverted range cannot describe any set of elements, and
     /// every range-based skip would act on it in the skipping direction.
     ///
-    /// It does not bound `count`: a count no blob could hold parses, and the
-    /// readers size nothing from `count` unclamped; `check --index` reports a
-    /// claim its payload contradicts. An ID range of either sign is valid for
-    /// every kind (ADR-0028).
-    pub fn deserialize(data: &[u8]) -> Option<Self> {
+    /// It does not judge `count`, which [`deserialize`](Self::deserialize) does.
+    /// An ID range of either sign is valid for every kind (ADR-0028).
+    pub(crate) fn parse(data: &[u8]) -> Option<Self> {
         let version = *data.first()?;
         let declared = version_size(version)?;
         if data.len() != declared && data.len() != INDEX_SIZE {
@@ -604,18 +635,23 @@ impl BlobIndex {
 /// `total` and the `count` that one more blob claims. `what` names the blobs
 /// that are added up, such as "copied blobs".
 ///
-/// Nothing bounds a claimed count, so a sum of claims that a run reports is
-/// checked: one that does not fit is refused, never wrapped or cut off. The
-/// caller locates the refusal at the blob. `inspect` does the same with a message
-/// of its own. A claim is never added to a counted number, which cannot
-/// overflow. An estimate that only sizes or schedules work, or a diagnostic
-/// counter, saturates instead.
-#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
+/// A sum of claims that a run reports is checked: one that does not fit is
+/// refused, never wrapped or cut off. An admitted claim is bounded
+/// ([`BlobIndex::deserialize`]), so that takes tens of terabytes of small blobs
+/// with false claims, and no fixture reaches it. The sum says nothing of which blob
+/// lies, so the caller names the input, where all the claims are of one, and no
+/// blob. A claim is never added to a counted number. An estimate that only
+/// sizes or schedules work, or a diagnostic counter, saturates instead.
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect"
+))]
 pub(crate) fn add_claimed(total: u64, count: u64, what: &str) -> crate::Result<u64> {
     total.checked_add(count).ok_or_else(|| {
         crate::Error::invalid_data(format!(
-            "by their indexdata, the {what} up to this one hold more elements than 64 bits \
-             can count"
+            "by their indexdata, the {what} hold more elements together than 64 bits can count"
         ))
     })
 }
@@ -1166,6 +1202,59 @@ mod tests {
             panic!("unknown versions are deserialize's to reject");
         };
         assert!(BlobIndex::deserialize(&c).is_none());
+    }
+
+    /// A record that rules itself out parses and is not admitted, and the bounds
+    /// of what is.
+    #[test]
+    fn deserialize_admits_no_record_that_rules_itself_out() {
+        let most = crate::MAX_BLOB_MESSAGE_SIZE;
+        for (ids, count, admitted) in [
+            ((1, 5), 0, false),
+            ((0, 0), 0, false),
+            ((1, 5), 1, false),
+            ((i64::MIN, i64::MAX), 1, false),
+            ((5, 5), 1, true),
+            // Two versions of one node.
+            ((5, 5), 2, true),
+            ((1, 5), 2, true),
+            // Several versions again: more elements than IDs.
+            ((1, 5), most, true),
+            ((1, 5), most + 1, false),
+            ((1, 5), u64::MAX, false),
+        ] {
+            let index = BlobIndex {
+                kind: ElementKind::Way,
+                min_id: ids.0,
+                max_id: ids.1,
+                count,
+                bbox: None,
+            };
+            let bytes = index.serialize();
+            assert_eq!(BlobIndex::parse(&bytes), Some(index));
+            assert_eq!(
+                BlobIndex::deserialize(&bytes),
+                admitted.then_some(index),
+                "{ids:?} {count}"
+            );
+        }
+    }
+
+    /// Claims that do not fit together are refused, not wrapped or cut off.
+    #[cfg(any(
+        feature = "changes",
+        feature = "subset",
+        feature = "transform",
+        feature = "inspect"
+    ))]
+    #[test]
+    fn a_sum_of_claims_has_to_fit() {
+        let most = add_claimed(u64::MAX - 1, 1, "blobs").expect("fits");
+        assert_eq!(most, u64::MAX);
+        crate::test_support::assert_err_kind!(
+            add_claimed(u64::MAX, 1, "copied blobs"),
+            crate::ErrorKind::InvalidData { msg, .. } if msg.contains("the copied blobs hold"),
+        );
     }
 
     /// An inverted ID range describes no set of elements, and every

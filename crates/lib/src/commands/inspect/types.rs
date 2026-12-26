@@ -115,12 +115,13 @@ impl OrderBuilder {
 /// claims more elements than its range holds IDs (one repeats). They prove ascent
 /// only when every blob claims a single element: one that claims more can hold its
 /// IDs in any order under the same claims. So any other blob leaves the answer
-/// undecided unless descent is proven.
+/// undecided unless descent is proven. An index claims at least one element, and
+/// one that claims exactly one has one ID (`BlobIndex::deserialize`).
 pub(super) struct ClaimedIds {
     range: Option<(i64, i64)>,
     descends: bool,
     undecided: bool,
-    /// The maximum of the last blob whose claims place its elements.
+    /// The maximum of the last blob.
     last: Option<i64>,
 }
 
@@ -135,22 +136,11 @@ impl ClaimedIds {
     }
 
     pub(super) fn add_blob(&mut self, min: i64, max: i64, count: u64) {
-        if count == 0 {
-            // No element, so no position: the previous blob's maximum stays
-            // the boundary.
-            return;
-        }
         self.range = Some(
             self.range
                 .map_or((min, max), |(lo, hi)| (lo.min(min), hi.max(max))),
         );
         let span = i128::from(max) - i128::from(min) + 1;
-        if span <= 0 || (count == 1 && min != max) {
-            // No payload has these claims, so they place no element: the
-            // verdict is undecided and the boundary stays where it was.
-            self.undecided = true;
-            return;
-        }
         if i128::from(count) > span {
             self.descends = true;
         } else if count > 1 {
@@ -162,7 +152,7 @@ impl ClaimedIds {
         self.last = Some(max);
     }
 
-    /// `None` if no blob claimed an element.
+    /// `None` without a blob.
     pub(super) fn finish(self) -> Option<super::blob_indexes::ClaimedIdRange> {
         let (min, max) = self.range?;
         let strictly_ascending = match (self.descends, self.undecided) {
@@ -909,9 +899,7 @@ mod tests {
         assert_eq!(verdict(&[(-1, 1, 3), (7, 11, 3)]), None);
         assert_eq!(verdict(&[(1, 5, 3), (5, 9, 3)]), Some(false));
         assert_eq!(verdict(&[(7, 7, 2)]), Some(false));
-        assert_eq!(verdict(&[(9, 9, 1), (0, 0, 0), (7, 7, 1)]), Some(false));
-        // A claim no payload has proves nothing and places no element.
-        assert_eq!(verdict(&[(1, 1, 1), (2, 9, 1), (3, 3, 1)]), None);
+        assert_eq!(verdict(&[(9, 9, 1), (7, 7, 1)]), Some(false));
         assert_eq!(
             verdict(&[(i64::MIN, i64::MIN, 1), (i64::MIN, i64::MIN, 1)]),
             Some(false)

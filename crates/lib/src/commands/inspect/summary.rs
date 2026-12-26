@@ -94,7 +94,7 @@ const _: () = assert!(
 /// In which order the blobs of nodes, ways and relations come, as runs of
 /// blobs of one sort. A [`FileSummary`] leaves out the blobs without elements. A
 /// [`BlobIndexSummary`](crate::inspect::BlobIndexSummary) takes each blob as the
-/// kind it claims, even if it claims no elements.
+/// kind it claims, even if it has no elements.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlobOrder {

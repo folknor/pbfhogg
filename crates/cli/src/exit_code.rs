@@ -179,18 +179,38 @@ pub struct Advice {
     /// (`apply-changes --locations-on-ways`), where unresolved node
     /// locations most often mean a base that lost its untagged nodes.
     pub merge_locations: bool,
-    /// Whether `--distrust-metadata` is on offer for looking an element up
-    /// (`inspect --show`).
-    pub search_every_blob: bool,
+    /// How to go on without belief in the indexdata, where the command has
+    /// `--distrust-metadata` for the part of it that can meet a false claim.
+    pub distrust: Option<&'static str>,
     /// What to do with a file with history that the command line does not
     /// take.
     pub history: Option<&'static str>,
 }
 
-/// What `cat --reindex` does for a file with false indexdata, and when it
-/// is the repair. Shared by the error hint and `check`'s stopped note.
-pub(crate) const REINDEX_ADVICE: &str = "rewrites the indexdata from the blobs' payloads, which repairs it when every data block \
-     can be described by one index";
+/// The two commands that repair false indexdata of `input`, a shell word:
+/// the one that keeps the data as it is, and the one that takes a file that the
+/// first refuses. The error cannot say which it takes, since a decoded element
+/// of another kind can be all that a mislabelled blob holds or one of several
+/// kinds. Shared by the error hints and `check`'s stopped notes.
+pub(crate) fn repair_advice(input: &str) -> String {
+    format!(
+        "`pbfhogg cat --reindex {input} -o reindexed.osm.pbf` rewrites the indexdata and the \
+         lists of tag keys from the data, which it copies as it is, but refuses a blob that no \
+         indexdata can describe, such as one with several kinds of element or none. `pbfhogg \
+         sort --distrust-metadata {input} -o sorted.osm.pbf` takes such a blob too, and puts \
+         the file in order"
+    )
+}
+
+/// What to do where plain `cat`, the way to index the rest of a partially
+/// indexed file, refuses it.
+pub(crate) fn if_cat_refuses(input: &str) -> String {
+    format!(
+        "If it refuses, because the header declares something about the ways that indexing a \
+         blob would drop: {}",
+        repair_advice(input)
+    )
+}
 
 /// `path` as a shell word: bare when it is plain, single-quoted otherwise.
 pub(crate) fn shell_word(path: &std::path::Path) -> String {
@@ -219,16 +239,19 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
     match error.kind() {
         // A partially indexed file has no fallback to grant, so the escape
         // switch is not advice there.
-        ErrorKind::MissingIndexdata { partial, .. } => Some(format!(
-            "\n\nGenerate an indexed PBF first:\n\n  pbfhogg cat {} -o indexed.osm.pbf{}\n\nInspect missing or contradictory blob metadata with:\n\n  pbfhogg check --index {}",
-            input_word(error, "input.osm.pbf"),
-            if *partial {
-                ""
+        ErrorKind::MissingIndexdata { partial, .. } => {
+            let input = input_word(error, "input.osm.pbf");
+            let otherwise = if *partial {
+                format!("\n\n{}.", if_cat_refuses(&input))
             } else {
-                advice.indexdata.unwrap_or("")
-            },
-            input_word(error, "input.osm.pbf")
-        )),
+                advice.indexdata.unwrap_or("").to_owned()
+            };
+            Some(format!(
+                "\n\nGenerate an indexed PBF first:\n\n  pbfhogg cat {input} -o \
+                 indexed.osm.pbf{otherwise}\n\nInspect missing or contradictory blob metadata \
+                 with:\n\n  pbfhogg check --index {input}"
+            ))
+        }
         // One remedy for every Unsorted: a header without the sorted claim
         // sorts the same either way, and one whose claim the file
         // contradicts is copied unchanged by plain `sort`, which believes
@@ -253,14 +276,11 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
         ErrorKind::HistoryNotAccepted { .. } => advice.history.map(str::to_owned),
         ErrorKind::IndexdataMismatch { .. } => {
             let input = input_word(error, "input.osm.pbf");
-            let search = if advice.search_every_blob {
-                "; pass --distrust-metadata to look in every blob, whatever its indexdata claims"
-            } else {
-                ""
-            };
             Some(format!(
-                "{search}; `pbfhogg check --index {input}` reports which blobs disagree with their \
-                 contents, and `pbfhogg cat --reindex {input} -o reindexed.osm.pbf` {REINDEX_ADVICE}"
+                "{}; `pbfhogg check --index {input}` reports which blobs disagree with their \
+                 contents. {}",
+                advice.distrust.unwrap_or(""),
+                repair_advice(&input)
             ))
         }
         // To ignore the missing nodes would put (0, 0) in the place of

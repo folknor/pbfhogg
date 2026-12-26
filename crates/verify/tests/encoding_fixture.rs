@@ -381,7 +381,7 @@ fn assert_encoding(fault: &str, arms: &[(&str, u32)], judged: &super::Judged) {
             "content" | "metadata" | "out-coords" => vec![format!("{arm} elements")],
             "layout" => vec![
                 format!("{arm} indexdata against the verifier's blob decode"),
-                format!("{arm} block sizes: blob 0 holds 0 nodes, cap {cap}"),
+                format!("{arm} block sizes: blob 0 holds 1000000 nodes, cap {cap}"),
             ],
             "header" => vec![format!("{arm} header LocationsOnWays")],
             _ => vec![],
@@ -511,7 +511,7 @@ pub fn tool(args: &[OsString]) -> i32 {
             write_pbf(
                 output,
                 true,
-                if fault == "layout" { 0 } else { 3 },
+                if fault == "layout" { 1_000_000 } else { 3 },
                 required,
                 optional,
             );

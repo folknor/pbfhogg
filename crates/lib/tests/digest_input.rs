@@ -121,12 +121,18 @@ fn a_false_claim_is_an_indexdata_mismatch() {
     let bytes = std::fs::read(&input).expect("read fixture");
     let claim =
         |at: usize, value: u8| mutate_blob_header_indexdata(&bytes, 2, |index| index[at] = value);
+    let ids = |only: u8| {
+        mutate_blob_header_indexdata(&bytes, 2, |index| {
+            index[2] = only;
+            index[10] = only;
+        })
+    };
     // Blob 2 holds node 2 alone. An empty table and no group is a blob
     // without elements.
     let forged = [
         ("kind", claim(1, 1)),
-        ("minimum", claim(2, 1)),
-        ("maximum", claim(10, 3)),
+        ("lower ID", ids(1)),
+        ("higher ID", ids(3)),
         ("count", claim(18, 2)),
         (
             "empty",

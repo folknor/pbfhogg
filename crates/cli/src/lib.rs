@@ -1682,8 +1682,9 @@ enum Command {
         )]
         corrupt_tagdata: bool,
         /// Replace `BlobHeader.indexdata` on every OsmData blob with a
-        /// well-formed index that overstates the blob: same element kind,
-        /// inflated count, widened max ID. Produces the file `inspect`
+        /// well-formed index that is false: same element kind,
+        /// inflated count (lowered where more would be no index to a
+        /// reader), widened max ID. Produces the file `inspect`
         /// reports from without decoding anything, which is what
         /// `inspect --distrust-metadata` exists to see through.
         #[arg(
@@ -2783,6 +2784,29 @@ fn element_cap_advice(command: &Command) -> Option<&'static str> {
     lowerable.then_some("--elements-per-blob")
 }
 
+/// How this command line goes on without belief in the indexdata. Not for a
+/// report of `inspect` beside `--nodes`, whose node statistics the switch does
+/// not reach.
+fn distrust_advice(command: &Command, leaf: &clap::ArgMatches) -> Option<&'static str> {
+    if !switch_on_offer(leaf, "distrust_metadata") {
+        return None;
+    }
+    match command {
+        Command::Inspect { show: Some(_), .. } => {
+            Some("; pass --distrust-metadata to look in every blob, whatever its indexdata claims")
+        }
+        // The two switches exclude each other.
+        Command::TagsFilter { force: true, .. } => {
+            Some("; pass --distrust-metadata in place of --force to filter by the elements alone")
+        }
+        Command::TagsFilter { .. } => {
+            Some("; pass --distrust-metadata to filter by the elements alone")
+        }
+        Command::Sort { .. } => Some("; pass --distrust-metadata to sort by the elements alone"),
+        _ => None,
+    }
+}
+
 /// What this command line can be advised to do after a typed refusal; see
 /// [`exit_code::Advice`].
 fn advice(command: &Command, matches: &clap::ArgMatches) -> exit_code::Advice {
@@ -2809,8 +2833,7 @@ fn advice(command: &Command, matches: &clap::ArgMatches) -> exit_code::Advice {
             .ok()
             .flatten()
             .is_some_and(|on| *on),
-        search_every_blob: matches!(command, Command::Inspect { show: Some(_), .. })
-            && switch_on_offer(leaf, "distrust_metadata"),
+        distrust: distrust_advice(command, leaf),
         history: match command {
             Command::AddLocationsToWays { .. } => Some("; pass --keep-untagged-nodes"),
             Command::TagsFilter { .. } => Some(
@@ -4251,8 +4274,9 @@ fn run_check(
                 "cli.check_stopped_on_partial_index",
                 format_args!(
                     "`pbfhogg cat {path} -o indexed.osm.pbf` indexes every blob that lacks \
-                     indexdata",
+                     indexdata. {otherwise}",
                     path = exit_code::shell_word(path),
+                    otherwise = exit_code::if_cat_refuses(&exit_code::shell_word(path)),
                 ),
             );
         }
@@ -4261,10 +4285,9 @@ fn run_check(
                 "cli.check_stopped_on_kind_claim",
                 format_args!(
                     "`pbfhogg check --index {path}` reports every blob whose indexdata \
-                     disagrees with its contents; `pbfhogg cat --reindex {path} -o \
-                     reindexed.osm.pbf` {repair}",
+                     disagrees with its contents. {repair}",
                     path = exit_code::shell_word(path),
-                    repair = exit_code::REINDEX_ADVICE,
+                    repair = exit_code::repair_advice(&exit_code::shell_word(path)),
                 ),
             );
         }

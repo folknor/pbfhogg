@@ -1585,6 +1585,16 @@ impl Sources {
             .map(|f| f.input.direct_align().is_some())
             .collect()
     }
+
+    /// Locate a refusal of claims that do not fit together: at the input, if
+    /// there is but one that can have made them.
+    #[cold]
+    fn locate_claims(&self, err: Error) -> Error {
+        match &self.files[..] {
+            [only] => err.locate(crate::error::Location::in_file(only.input.path())),
+            _ => err,
+        }
+    }
 }
 
 impl std::ops::Index<usize> for Sources {
@@ -2012,7 +2022,7 @@ impl PlanWriter<'_> {
                 }
             }
             count_passthrough(entry, &mut self.counts)
-                .map_err(|e| self.sources[frame.source].locate_at(frame.file_offset, e))?;
+                .map_err(|e| self.sources.locate_claims(e))?;
             self.counts.blobs_passthrough += 1;
             self.cursor += 1;
         }
@@ -2155,7 +2165,7 @@ fn write_frame(
 
 /// Count a passthrough blob: observed when pass 1 scanned its payload, a
 /// claim when its count is the blob's own indexdata. Claims whose sum does not
-/// fit are refused.
+/// fit are refused; the caller locates that.
 fn count_passthrough(entry: &BlobEntry, counts: &mut WriteCounts) -> Result<()> {
     if !entry.index_scanned {
         counts.passthrough_claimed = crate::blob_meta::add_claimed(

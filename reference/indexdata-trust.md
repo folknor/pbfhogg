@@ -60,7 +60,8 @@ blob, after decoding it, when it holds an element of another kind: the phase
 would drop that element, and the phase that needs it never reads the blob.
 The refusal is `ErrorKind::IndexdataMismatch` carrying a
 `KindContradiction { claimed, found }`, located at the blob; the CLI's
-advice names `check --index` and `cat --reindex`. It costs one compare per
+advice names `check --index` and the two repairs ("The repair for a false
+claim", below). It costs one compare per
 decoded blob and decodes nothing the phase would not.
 
 It is a foreign-kind test, deliberately weaker than `check --index`: an
@@ -142,6 +143,18 @@ blob; a verifier must not, and `check --index` reports them (ADR-0013,
 consequence 3). Tagdata has one accepted encoding because the skip test
 binary-searches its key list: a list naming the right keys out of order
 would make a present key look absent.
+
+Indexdata that parses but that no blob can be true to makes no claim to a
+reader either (`BlobIndex::deserialize`): it claims no element, one element
+with two IDs, or more elements than a decompressed blob may have bytes
+(`MAX_BLOB_MESSAGE_SIZE`). There is nothing in it to believe, and to copy or
+skip a blob that claims 0 elements would hide that a claim was used: the run
+would report no unverified number. So a file with such indexdata on some
+blobs is partially indexed, and one with it on every blob is not indexed.
+The bound catches what cannot be, not what is unlikely. `check --index` takes
+the record for what it says all the same and reports the fields that are
+false, or, on a blob that no index can describe, that there is one at all. pbfhogg 0.5 could write such indexdata (Way, count 0, IDs 0..0) from
+`add-locations-to-ways` for a blob that did not hold what it claimed.
 
 ## Range, count and order claims refused at decode
 
@@ -296,6 +309,18 @@ What stays believed: every blob none of these decodes, which the table
 below records (the splice and passthrough fast paths, the sorted fast path's
 non-overlapping blobs, and their copied headers).
 
+### The repair for a false claim
+
+Every `IndexdataMismatch` refusal's advice names two commands, since the error
+cannot say which of them takes the file: a decoded element of another kind can
+be all that a mislabelled blob holds, or one of several kinds. `cat --reindex`
+copies the data as it is and refuses a blob that no index describes (mixed
+kinds, or no element). `sort --distrust-metadata` encodes the first anew,
+leaves out the second, and puts the file in order. Where the command itself has `--distrust-metadata` for
+the part that met the false claim (`inspect --show`, `tags-filter`, `sort`), the
+advice names that too. The advice for a partially indexed file is plain `cat`,
+and these two for a file that plain `cat` refuses.
+
 ### The remedy for `Unsorted`
 
 Every `Unsorted` refusal's advice is `sort --distrust-metadata`. Plain `sort`
@@ -318,7 +343,7 @@ keys of indexed blobs.
 |-------|-----------------------------------|-----------------------|-------------|
 | kind | Every per-kind schedule: a blob labelled with the wrong kind is invisible to the phase that needs its elements; the phase that does read it refuses it where the decode-time refusal is adopted ("Kind claims refused at decode") and drops elements of the unclaimed kind silently where it is not. That covers `repack`, `degrade`'s decode path, `tags-filter`, `tags-count`, `getparents`, ordinary `export` (a blob claiming relations, or under `--type` the other kind, is skipped undecoded, so a node or way inside it vanishes from the output and the summary, as does a damaged payload, which goes unseen), `inspect tags` / `--nodes` / `--show`, the `extract` schedules, `add-locations-to-ways` (every scan), `export --resolve-way-locations` (every blob is held to its kind) and the geocode builder. `cat --type` copies a matching blob raw, so a mislabelled blob leaks off-kind elements or vanishes. `cat --clean` keeps every decoded element of a selected kind whatever its blob claims, so with every kind selected the kind claim decides nothing; with `--type` a blob labelled with an unselected kind is skipped whole. `apply-changes` with `--locations-on-ways` extracts coordinates only from blobs claimed as nodes, and searches for surviving ways with stale inline coordinates only in blobs claimed as ways, so a way blob labelled with another kind can be passed through with its stale coordinates. `check --locations` reads a blob claiming ways only in its way passes; every other blob it decodes once and routes on what it holds. `check --ids` / `--refs` judge each blob as its claimed kind (`--refs` in that kind's phase, `--ids` with or without `--full` in one pass over the header walk's stream, `--full`'s duplicate reread in that kind's phase) and judge type order from the claims; a blob claiming relations is read by `--refs` only under `--check-relations`, and `--ids -t` reads only the selected kinds' blobs, so a lie in a blob no phase reads passes them. | `renumber` (its wire rewrite refuses an element of another kind in a blob scheduled for one kind); `check --ids`, `check --refs` and `check --locations` (a blob claiming ways) stop and fail the file on a decoded element of another kind; every other adopting command refuses it ("Kind claims refused at decode") | `check --index` |
 | `min_id` / `max_id` | `apply-changes` routes a blob whose range misses the diff to the splice fast path and copies it unchanged; under `--locations-on-ways` a node blob additionally goes to a worker for coordinates only when its range holds a node a changed way needs from the base, so a range that understates can hide that node's record (refused as missing at the barrier unless another copy resolves it or `--ignore-missing-nodes` is given) or one of two conflicting records of it, unless another request or an edit opens the blob anyway. `getid` skips a blob whose range holds no requested ID; `getid --add-referenced` reads in each phase only the blobs whose range holds an ID that phase needs (requested or pulled in), except its first relation read, which reads every relation blob; `getid --invert` copies it raw. `getparents --add-self` reads a node blob only when its range holds a queried node, and, when no node is queried, a way blob only when its range holds a queried way, so a range that understates hides the queried element; way blobs with a node queried, and relation blobs, are read whatever their range. `diff` cuts its work units from ranges, decides from them which blob pairs overlap, and can skip decoding a pair with `-c`, `-q` or `--format osc` when both blobs are fresh and wholly inside the work unit, their claimed range (which cannot span negative and positive IDs) and count match, and their compression, declared `raw_size` and compressed bytes match. `sort` (declared-sorted fast path) and `cat --dedupe` analyse overlap from ranges and copy non-overlapping blobs raw. `add-locations-to-ways --index-type external` partitions node blobs by range, so a node blob no ID bucket with references reaches is never decoded (`check --locations` partitions them by the range it decoded, not the claimed one). `inspect --show` skips on range. `extract` complete-ways and `--smart`, on sorted and unsorted input alike, single region or through `--config`, write only the node blobs whose claimed range may hold a node they selected (in the region, from a matched way, or, under smart, from a completed relation), so a range that understates drops selected nodes, in the region or not. Through `--config` the range test is exact per region, as each single extract makes it: a node blob is read only when its claimed range holds a node some region selected, and every element in it (whatever its kind) is written only to the regions whose own selected nodes the range holds, so a range that understates reaches each region as it reaches that region's single extract. The claim decides even for an indexed node blob node classify decoded and saw contradict it: the write cut takes no observed node extent for an indexed blob, keeping one for that was measured (`WriteSpan`, `extract/common.rs`) to cost more than the check is worth, and the observed extent node classify does tally (for retained frames) only bars the blob's speculative frame. (On a file without indexdata there is no claim, and every strategy cuts its writes by the extents node classify observed of every kind each blob holds.) Their way and relation blobs are cut by the ID extents the classify phases observed in every such blob, not by the claim. | `apply-changes` (every blob a worker decodes) and the `sort` / `cat --dedupe` sweep (every believed overlap-run entry) refuse a range that is not exact ("Range, count and order claims refused at decode"); `diff` refuses ranges that break canonical order, and a range that is not exact on every blob it decodes (a byte-identical pair it skips is believed); `add-locations-to-ways` (both index types) refuses a range that is not exact on every blob it decodes, and `--index-type external` refuses reversed and out-of-order ranges, including an overstated `max_id` overlapping the next blob, and decodes the one node blob whose range reaches both below and above zero to place it (its key families' ranges and its first element); `getid --add-referenced` refuses a range or count that is not exact on every relation blob its first relation read decodes, since its later relation reads select relation blobs by range; the geocode builder's Pass 2a refuses any decoded node above the largest claimed node `max_id` (a global bound, not each blob's range) | `check --index` |
-| `count` | `apply-changes`, `sort`, `getid --invert` and `cat --dedupe` report the `count` of a blob passed through undecoded separately, as claimed. `inspect` reports counts from indexdata if every data blob has some and no flag or key needs a decode (`--distrust-metadata`, `--extended`, `--locations`, `--get data.*` and `metadata.*` do), and refuses counts whose sum overflows (as every operation does: below). In the library, `summarize_blob_indexes` reports the claims, and `summarize` takes no count from them. `renumber` assigns node and way ID blocks from it; a relation blob's count takes no part in numbering or output (relations are numbered by observed rank and indexed by their decoded count). `add-locations-to-ways` reports the count of a passed-through blob, and with `--index-type external` that of a node blob it drops whole, without decoding it for the output, separately, as claimed, unless the route holds every such claim exact (the node blobs the sparse index stores, and the relations wherever their members are scanned). `diff -c` and `diff_stats` report the count of a byte-identical pair they skip separately, as claimed (`diff -q` prints none). | `renumber` (refuses a node or way blob whose decoded count disagrees); `apply-changes`, `add-locations-to-ways`, `diff` and the `sort` / `cat --dedupe` sweep, on the blobs they decode, as for the range, so a passed-through blob `apply-changes` decoded is credited a verified count | `check --index` |
+| `count` | `apply-changes`, `sort`, `getid --invert` and `cat --dedupe` report the `count` of a blob passed through undecoded separately, as claimed. `inspect` reports counts from indexdata if every data blob has some and no flag or key needs a decode (`--distrust-metadata`, `--extended`, `--locations`, `--get data.*` and `metadata.*` do), and refuses counts whose sum does not fit 64 bits (as every operation does: below). In the library, `summarize_blob_indexes` reports the claims, and `summarize` takes no count from them. `renumber` assigns node and way ID blocks from it; a relation blob's count takes no part in numbering or output (relations are numbered by observed rank and indexed by their decoded count). `add-locations-to-ways` reports the count of a passed-through blob, and with `--index-type external` that of a node blob it drops whole, without decoding it for the output, separately, as claimed, unless the route holds every such claim exact (the node blobs the sparse index stores, and the relations wherever their members are scanned). `diff -c` and `diff_stats` report the count of a byte-identical pair they skip separately, as claimed (`diff -q` prints none). | `renumber` (refuses a node or way blob whose decoded count disagrees); `apply-changes`, `add-locations-to-ways`, `diff` and the `sort` / `cat --dedupe` sweep, on the blobs they decode, as for the range, so a passed-through blob `apply-changes` decoded is credited a verified count | `check --index` |
 | bbox | `extract` and the public `BlobFilter::with_node_bbox` skip a blob claimed as nodes whose bbox misses the region, without decoding it; the bbox is consulted only when the claimed kind is node, so a mislabelled blob skipped this way loses everything in it, on the unsorted `extract --simple` path too. A v4 box covers the blob's visible records only (see "Verification"), so a skipped blob's deleted records go with it. Multi-extract reads a node blob whose bbox meets any region and selects and writes its nodes for only the regions its bbox meets, so each region believes the claim exactly as its single extract does. `extract` also nominates a node blob whose bbox lies inside the region for a raw copy. | `extract` decodes a nominated blob and copies it raw only when its payload is DenseNodes alone and every node lies in the region, counting the nodes it decoded. That is selection and structural verification, not verification of the copied header. | `check --index` (containment) |
 | tagdata | `tags-filter` and `tags-count` skip a blob whose key set lacks every required key (an exact key, a key under a required prefix, or a key containing a required non-empty substring such as `*:name`; a `*` key or empty substring disables the skip): a key set omitting a key its elements carry drops matches. One exception: a filter requiring the empty key (a key list such as `,highway`) or an empty prefix never rejects a blob through tagdata, because pbfhogg 0.5.0 and earlier dropped an explicit empty key from the tagdata they wrote and raw copies carry that tagdata forward. `add-locations-to-ways --index-type external`, removing untagged nodes, drops a whole node blob whose key set is empty and whose claimed range holds no retained relation member, so a false empty key set deletes tagged nodes and a false range hides members; this includes a legacy node blob whose only tag key is the empty string, which the empty-key exception cannot cover since its zero-key set is indistinguishable from an untagged blob's. | - | `check --index` (missing and surplus keys, and tagdata on a blob no index can describe) |
 | `Sort.Type_then_ID` | Every command that requires sorted input reads the flag alone. `sort` takes its header-only fast path exactly when the header claims sorted and the blob has readable indexdata, and copies non-overlapping blobs raw, so an internally unsorted blob under the claim passes through under the sorted stamp ([CORRECTNESS.md](../CORRECTNESS.md), "`sort`: intra-blob disorder"); `sort` also takes such a blob's versions of one ID to ascend, which the claim's name does not state. `diff` trusts order inside a blob pair it skips as byte-identical. | `renumber` and `digest` check order while reading; `sort` and `cat --dedupe` (one shared pass 1) check intra-blob ID order on every blob outside the header-only fast path, and `sort` also the version order of a repeated ID there; `apply-changes` refuses disorder inside every blob a worker decodes, and a decoded blob whose first element sorts before what it has written (its output order guard checks claimed ranges for the rest); `add-locations-to-ways --index-type external` refuses disorder inside every blob it decodes and across way and relation blobs, and node blobs whose range reaches both below and above zero, by their decoded first elements (it merge-walks node tuples against ID-sorted records, where disorder lost present locations); `time-filter` refuses an element below its predecessor on both paths; indexed `diff` refuses disorder inside every blob it decodes, and a decoded blob whose range spans negative and positive IDs starting before the blob preceding it ends | `check --ids`, partly (below) |
@@ -345,13 +370,16 @@ The worst of these, stated plainly:
 
 Believed and unchecked, with no wrong answer worth a refusal:
 
-- `BlobIndex::deserialize` does not bound `count`: an absurd count parses,
+- A `count` that a blob could have by its size but does not have is believed,
   and nothing sizes an allocation from it unclamped. No result or summary adds
   a claimed count to a counted one: claims that no route has held exact have
-  numbers of their own. What is refused is a sum of claims that does not fit
-  64 bits: the run fails as invalid data at the blob where the sum stops
-  fitting (which need not be the blob whose claim is false), and publishes no
-  output, whatever the operation (a text diff may have
+  numbers of their own. Such a number of 0 means that no unverified count went
+  into the result, not that no claim was relied on: a kind or a range can have
+  decided which blobs were read. A sum of claims that does not fit 64 bits,
+  which takes tens of terabytes of small blobs with false claims, is refused as
+  invalid data. The error names the input, if the claims are all of one, and no
+  blob, since the sum does not show whose claim is false. No output is published
+  (a text diff may have
   written lines to its caller by then). An estimate that only sizes or
   schedules work, or a sidecar counter, stops
   at the largest number instead. An ID range of either sign is valid for every
@@ -359,7 +387,7 @@ Believed and unchecked, with no wrong answer worth a refusal:
   ([ADR-0028](../decisions/0028-negative-ids-are-handled-like-any-other-id.md)).
   An index whose bytes do not parse at all counts as absent (above).
 - `degrade --corrupt-indexdata` and `--corrupt-indexdata-kind` refuse a
-  blob whose indexdata does not parse, since there is nothing to corrupt.
+  blob without indexdata that a reader takes, since there is nothing to corrupt.
 
 ## Raw copies carry claims forward
 
@@ -367,7 +395,8 @@ A blob copied raw keeps its `BlobHeader`, claims included: the `apply-changes`
 splice, `sort` and `cat --dedupe` passthrough, `cat --type`, `getid --invert`,
 the `extract` raw copy (verified for region membership, not for its header),
 and plain `cat`, which passes an already indexed blob through as-is and
-indexes only blobs that carry no indexdata. A false claim in the input
+indexes only blobs that carry no indexdata, or some that a reader takes for
+none. A false claim in the input
 therefore reaches the output, where the next pbfhogg run believes it again;
 plain `cat` cannot repair it. `cat --reindex` can: it replaces every data
 blob's indexdata and tagdata with ones scanned from its payload, copies
@@ -453,7 +482,8 @@ ID-bitset callers take the bound from `IdSet::file_bounded_max_id`.
   a tag key set missing a key the blob carries and one listing a key it
   lacks are both reported, as distinct violations. It also reports unreadable sidecars, tagdata on a blob no index
   can describe, and a file indexed on some blobs and not others. It never
-  routes on what it verifies. It does not check order: the intra-blob
+  routes on what it verifies, and a record that no blob can be true to is
+  held to the payload like any other. It does not check order: the intra-blob
   sortedness its scanner computes is discarded. The field-by-field contract
   is in the [CLI reference](../docs/cli/commands.md#index-verification).
 - **`check --ids`** checks ID order within each blob and across blobs, per
@@ -478,6 +508,13 @@ ID-bitset callers take the bound from `IdSet::file_bounded_max_id`.
   (`distrust_blob_indexes`): they then take the unindexed route
   (`KindClaims::Ignored`), so they see such a blob, and an empty blob counts
   as no kind.
+- **`diff` needs both.** `check --ids` judges the elements, and `diff` orders
+  blobs by the ranges they claim, so a file with a false range (on an empty
+  blob, say) can pass `check --ids` and be refused by `diff` as unsorted.
+  `check --index` is what reports such a blob. On a fully indexed file that passes
+  `check --index` and `check --ids` over every kind (without `-t`), the claimed
+  ranges of blobs cannot establish an order violation in `diff`. The header
+  must declare `Sort.Type_then_ID` besides, which neither check asks for.
 
 How `check --index` is built, so its verdict means what it says:
 
@@ -569,10 +606,12 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   frame that shows the mixture is the truncation error, and the
   observation precedes any blob filter (a blob a kind, tag or bbox filter
   skips still counts). An armed walk parses indexdata to observe it even
-  where its caller does not keep it. Indexdata present but unreadable
+  where its caller does not keep it. Indexdata present but unreadable, or that
+  no blob can be true to,
   counts as absent, here and in `ErrorKind::MissingIndexdata`. `check --index`
-  is the one that tells the two apart: it reports such a blob as malformed, and
-  not as one missing its indexdata as well. A move of the walk (`reposition`) restarts the
+  is the one that tells them apart: it reports the first as malformed and the
+  second by what is false in it, and
+  neither as missing its indexdata as well. A move of the walk (`reposition`) restarts the
   observation; each input of a multi-input command is judged alone. The
   public library constructors (`BlobReader::new`, `new_named`,
   `from_path`, `open`, `ElementReader::new`, `from_path`, and the like) are
@@ -613,7 +652,7 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   block-pair paths refuse any unindexed blob with their own reason, which
   comes first when the first data blob is unindexed; behind an indexed one
   the partial refusal comes first. Each way, the run fails and the advice
-  is `pbfhogg cat`. `crates/cli/tests/cli_input_contract.rs` pins both orders.
+  is `pbfhogg cat` first. `crates/cli/tests/cli_input_contract.rs` pins both orders.
 - **`cat`'s own refusals are not about indexing** but about way
   enrichments the header already declared and a re-encode would break:
   `--type` refuses an unindexed blob that yields ways, and plain `cat` a

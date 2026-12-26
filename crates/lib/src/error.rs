@@ -835,7 +835,8 @@ pub enum ErrorKind {
     /// run without it. `reason` is a complete sentence saying why it
     /// matters. Whether the caller can grant a slower fallback, and how, is
     /// the caller's business: the text names no flag and no command.
-    /// Indexdata that cannot be read counts as none.
+    /// Indexdata that cannot be read, or that no blob can be true to, counts
+    /// as none.
     /// `partial` is set when the file carries indexdata on some data blobs
     /// and not others; no fallback runs on such a file, so a caller has no
     /// slower path to grant and only re-indexing helps. Unset, it says only
@@ -859,8 +860,11 @@ pub enum ErrorKind {
     HistoryNotAccepted { reason: Cow<'static, str> },
     /// A blob's indexdata (the `BlobHeader` element-kind and ID-range
     /// claim, including its element count) disagrees with what the blob
-    /// holds. `reason` says how. Checking metadata diagnoses the disagreement;
-    /// re-indexing repairs the claim, without sorting the elements.
+    /// holds. `reason` says how. Checking metadata diagnoses the disagreement.
+    /// Re-indexing repairs the claim without encoding or sorting the elements,
+    /// but refuses a blob that no indexdata can describe, such as one with
+    /// several kinds of element or none. Sorting without belief in the claims
+    /// encodes the first anew and leaves out the second.
     /// `contradiction` is set when the disagreement is a decoded element of
     /// a kind other than the claimed one, which a run that already decoded
     /// the blob establishes for free.
@@ -1482,11 +1486,22 @@ impl From<Error> for io::Error {
         // StorageFull, Interrupted and BrokenPipe for an `Io` error. The
         // outer error has no raw OS error: decisions on errno must look at
         // the original syscall error before converting.
+        //
+        // Every fault of the input is `InvalidData`, a file that is sound but
+        // that pbfhogg or the operation cannot take included, except that a
+        // truncated one is an `Io` of `UnexpectedEof`. The match has no
+        // wildcard, so that a new kind is put in its place.
         let kind = match err.kind() {
             ErrorKind::Io(inner) => inner.kind(),
             ErrorKind::PlatformUnsupported { .. } => io::ErrorKind::Unsupported,
             ErrorKind::InvalidData { .. }
+            | ErrorKind::StringtableUtf8 { .. }
+            | ErrorKind::StringtableIndexOutOfBounds { .. }
+            | ErrorKind::Blob(_)
+            | ErrorKind::WireFormat { .. }
+            | ErrorKind::MissingHeader
             | ErrorKind::MissingFeature(_)
+            | ErrorKind::UnsupportedRequiredFeature(_)
             | ErrorKind::MissingIndexdata { .. }
             | ErrorKind::Unsorted { .. }
             | ErrorKind::HistoryNotAccepted { .. }
@@ -1509,7 +1524,24 @@ impl From<Error> for io::Error {
                 | OutputError::ReservedName { .. }
                 | OutputError::StagingDir { .. },
             ) => io::ErrorKind::InvalidInput,
-            _ => io::ErrorKind::Other,
+            ErrorKind::Output(
+                OutputError::ExclusivePublishUnsupported { .. }
+                | OutputError::Unsynced { .. }
+                | OutputError::HoldsLeftovers { .. }
+                | OutputError::HoldsInput { .. }
+                | OutputError::HoldsMount { .. }
+                | OutputError::RollbackIncomplete { .. }
+                | OutputError::Unfinished { .. }
+                | OutputError::StagingReplaced { .. },
+            )
+            | ErrorKind::SparseExportOverBudget { .. }
+            | ErrorKind::Internal { .. }
+            | ErrorKind::Panicked { .. }
+            | ErrorKind::External { .. }
+            // Not `Interrupted`, which `Read` and `Write` callers answer by
+            // trying again.
+            | ErrorKind::Cancelled
+            | ErrorKind::Sealed => io::ErrorKind::Other,
         };
         io::Error::new(kind, err)
     }
@@ -2102,6 +2134,30 @@ mod tests {
                 io::ErrorKind::Other,
             ),
             (Error::external(ForeignRoot), io::ErrorKind::Other),
+            (new_cancelled(), io::ErrorKind::Other),
+            (
+                new_missing_header(Path::new("a.pbf")),
+                io::ErrorKind::InvalidData,
+            ),
+            (new_wire_error("w"), io::ErrorKind::InvalidData),
+            (new_blob_error(BlobError::Empty), io::ErrorKind::InvalidData),
+            (
+                new_stringtable_utf8(
+                    String::from_utf8(vec![0xff])
+                        .expect_err("invalid")
+                        .utf8_error(),
+                    1,
+                ),
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                new_stringtable_index_out_of_bounds(1),
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                new_unsupported_required_feature("X".to_owned()),
+                io::ErrorKind::InvalidData,
+            ),
         ];
         for (err, expected) in cases {
             let original = err.clone();

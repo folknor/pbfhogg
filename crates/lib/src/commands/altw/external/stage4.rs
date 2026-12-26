@@ -267,7 +267,7 @@ impl S4Consumer<'_> {
                 Ok(())
             }
         };
-        credited.map_err(|e| e.locate(crate::error::Location::at_offset(self.input, frame_offset)))
+        credited.map_err(|e| e.locate(crate::error::Location::in_file(self.input)))
     }
 }
 
@@ -404,12 +404,10 @@ pub(super) fn stage4_assembly(
                 if !has_members {
                     // Sparse decodes such a blob and counts its nodes.
                     skipped_node_blobs += 1;
-                    totals.claimed.drop_nodes(meta.count).map_err(|e| {
-                        e.locate(crate::error::Location::at_offset(
-                            input.path(),
-                            meta.frame_offset,
-                        ))
-                    })?;
+                    totals
+                        .claimed
+                        .drop_nodes(meta.count)
+                        .map_err(|e| e.locate(crate::error::Location::in_file(input.path())))?;
                     continue;
                 }
             }

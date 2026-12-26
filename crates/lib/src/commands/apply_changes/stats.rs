@@ -346,7 +346,7 @@ impl MergeStats {
     /// Credit the elements of a base blob copied whole: to the counted figures
     /// if a worker decoded it, else to the claimed ones. Counting the rest would
     /// take the decode that the copy exists to skip. Claims of a kind that do not
-    /// fit are refused, at the blob of `source`, the base, where the sum overflows.
+    /// fit together are refused; the error names `source`, the base.
     pub(super) fn record_copied(
         &mut self,
         kind: ElementKind,
@@ -359,11 +359,7 @@ impl MergeStats {
                 ElementKind::Way => self.counts.base_ways += count,
                 ElementKind::Relation => self.counts.base_relations += count,
             },
-            CopiedElements::Claimed {
-                count,
-                blob_index,
-                frame_start,
-            } => {
+            CopiedElements::Claimed { count } => {
                 let (total, what) = match kind {
                     ElementKind::Node => (&mut self.nodes_copied_claimed, "copied node blobs"),
                     ElementKind::Way => (&mut self.ways_copied_claimed, "copied way blobs"),
@@ -371,9 +367,8 @@ impl MergeStats {
                         (&mut self.relations_copied_claimed, "copied relation blobs")
                     }
                 };
-                *total = crate::blob_meta::add_claimed(*total, count, what).map_err(|e| {
-                    super::streaming::base_blob_err(source, blob_index, frame_start, e)
-                })?;
+                *total = crate::blob_meta::add_claimed(*total, count, what)
+                    .map_err(|e| e.locate(crate::error::Location::in_file(source)))?;
             }
         }
         Ok(())

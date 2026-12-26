@@ -1056,3 +1056,232 @@ fn a_bare_check_fails_a_file_whose_kind_claims_are_false() {
         .arg(&input)
         .assert_success();
 }
+
+/// `check --ids` goes by the elements and `diff` by the ranges that the blobs
+/// claim, so a false range can pass the one and fail the other, whether its blob
+/// holds an element or not. `check --index` is what finds it.
+#[test]
+fn a_false_range_passes_the_id_check_and_is_refused_by_diff() {
+    use crate::common::adversarial::{forge_indexdata_range, mutate_blob_payload};
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let nodes = [10, 20].map(|id| generate_nodes(1, id).remove(0));
+    write_multi_block_test_pbf(&input, &nodes, &[], &[], 1);
+    let honest = std::fs::read(&input).expect("read");
+    let check = |selector: &str| {
+        CliInvoker::new(&invocation_scratch)
+            .args(["check", selector])
+            .arg(&input)
+            .run()
+    };
+    let diff = || {
+        CliInvoker::new(&invocation_scratch)
+            .arg("diff")
+            .arg(&input)
+            .arg(&input)
+            .run()
+    };
+    assert_eq!(check("--index").status.code(), Some(0));
+    assert_eq!(diff().status.code(), Some(0));
+
+    let holding = forge_indexdata_range(&honest, 2, 5, 5, Some(1));
+    let empty = mutate_blob_payload(&holding, 2, |payload| {
+        *payload = vec![0x0a, 0x02, 0x0a, 0x00];
+    });
+    for bytes in [holding, empty] {
+        std::fs::write(&input, bytes).expect("write");
+        let ids = check("--ids");
+        assert_eq!(ids.status.code(), Some(0), "{}", ids.stdout_str());
+        let index = check("--index");
+        assert_eq!(index.status.code(), Some(EXIT_ANSWER_NEGATIVE));
+        let refused = diff();
+        assert_eq!(refused.status.code(), Some(crate::invoker::EXIT_FAILED));
+        assert!(
+            refused.stderr_str().contains("check --index --ids"),
+            "{}",
+            refused.stderr_str()
+        );
+    }
+}
+
+/// Indexdata that no blob can be true to counts as none for whoever reads the
+/// file, but the check still says what it claims and in what it is wrong.
+#[test]
+fn an_impossible_claim_is_reported_with_its_numbers() {
+    use crate::common::adversarial::{forge_indexdata_range, mutate_blob_header_indexdata};
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_multi_block_test_pbf(&input, &generate_nodes(10, 1), &[], &[], 5);
+    let honest = std::fs::read(&input).expect("read");
+    let forged = forge_indexdata_range(&honest, 2, 6, 11, Some(0));
+    // A box away from the nodes too.
+    let forged = mutate_blob_header_indexdata(&forged, 2, |index| index[26..42].fill(0));
+    std::fs::write(&input, forged).expect("write");
+    let out = CliInvoker::new(&invocation_scratch)
+        .args(["check", "--index"])
+        .arg(&input)
+        .run();
+    assert_eq!(out.status.code(), Some(EXIT_ANSWER_NEGATIVE));
+    let stdout = out.stdout_str();
+    for finding in [
+        "indexdata claims 0 elements, blob holds 5",
+        "indexdata claims max_id 11, blob's largest ID is 10",
+        "indexdata bbox [0,0,0,0] does not contain",
+        "FAILED (3 violations)",
+    ] {
+        assert!(stdout.contains(finding), "{finding}:\n{stdout}");
+    }
+}
+
+/// The advice for a false claim names a repair that takes every such file, and the
+/// switch to go on without the claims where the command has one that is off.
+#[test]
+fn the_advice_for_a_false_claim_is_one_that_can_be_followed() {
+    use crate::common::adversarial::mutate_blob_header_indexdata;
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let nodes: Vec<TestNode> = [1, 2]
+        .into_iter()
+        .map(|id| TestNode {
+            tags: vec![("highway", "stop")],
+            ..generate_nodes(1, id).remove(0)
+        })
+        .collect();
+    write_multi_block_test_pbf(&input, &nodes, &[], &[], 1);
+    let honest = std::fs::read(&input).expect("read");
+    let ways = mutate_blob_header_indexdata(&honest, 2, |index| index[1] = 1);
+    std::fs::write(&input, ways).expect("write");
+    let run = |args: &[&str]| {
+        let out = CliInvoker::new(&invocation_scratch)
+            .args(args)
+            .arg("-O")
+            .arg("-o")
+            .arg(&output)
+            .arg(&input)
+            .run();
+        assert_eq!(out.status.code(), Some(crate::invoker::EXIT_FAILED));
+        out.stderr_str().clone()
+    };
+
+    let stderr = run(&["repack"]);
+    for part in [
+        "check --index",
+        "cat --reindex",
+        "refuses a blob that no indexdata can describe",
+        "sort --distrust-metadata",
+    ] {
+        assert!(stderr.contains(part), "{part}:\n{stderr}");
+    }
+    assert!(!stderr.contains("; pass --distrust-metadata"), "{stderr}");
+
+    // The filter comes first, so the input is the last argument all the same.
+    let filter = |extra: &[&str]| {
+        let out = CliInvoker::new(&invocation_scratch)
+            .arg("tags-filter")
+            .args(extra)
+            .arg("-O")
+            .arg("-o")
+            .arg(&output)
+            .arg(&input)
+            .arg("highway")
+            .run();
+        (out.status.code(), out.stderr_str().clone())
+    };
+    let (code, stderr) = filter(&[]);
+    assert_eq!(code, Some(crate::invoker::EXIT_FAILED), "{stderr}");
+    assert!(stderr.contains("; pass --distrust-metadata to"), "{stderr}");
+    let (code, stderr) = filter(&["--force"]);
+    assert_eq!(code, Some(crate::invoker::EXIT_FAILED), "{stderr}");
+    assert!(
+        stderr.contains("; pass --distrust-metadata in place of --force to"),
+        "{stderr}"
+    );
+    let (code, stderr) = filter(&["--distrust-metadata"]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    // Ranges that meet make sort decode both blobs.
+    let meeting = crate::common::adversarial::forge_indexdata_range(&honest, 2, 1, 2, Some(2));
+    std::fs::write(&input, meeting).expect("write");
+    let stderr = run(&["sort"]);
+    assert!(stderr.contains("; pass --distrust-metadata to"), "{stderr}");
+    CliInvoker::new(&invocation_scratch)
+        .args(["sort", "--distrust-metadata", "-O", "-o"])
+        .arg(&output)
+        .arg(&input)
+        .assert_success();
+}
+
+/// A blob of several kinds under a claim of one: `cat --reindex` refuses it, and
+/// the other repair that the advice names takes it.
+#[test]
+fn the_second_repair_takes_what_the_first_refuses() {
+    use crate::common::adversarial::mutate_blob_payload;
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    write_multi_block_test_pbf(
+        &input,
+        &generate_nodes(2, 1),
+        &generate_ways(1, 1, 2, 1),
+        &[],
+        2,
+    );
+    let bytes = std::fs::read(&input).expect("read");
+    // An empty string table, a group with way 5 and one with relation 6.
+    let mixed = mutate_blob_payload(&bytes, 1, |payload| {
+        *payload = vec![
+            0x0a, 0x02, 0x0a, 0x00, 0x12, 0x04, 0x1a, 0x02, 0x08, 0x05, 0x12, 0x04, 0x22, 0x02,
+            0x08, 0x06,
+        ];
+    });
+    std::fs::write(&input, mixed).expect("write");
+    let repair = |args: &[&str]| {
+        CliInvoker::new(&invocation_scratch)
+            .args(args)
+            .arg("-O")
+            .arg("-o")
+            .arg(&output)
+            .arg(&input)
+            .run()
+    };
+    let refused = repair(&["cat", "--reindex"]);
+    assert_eq!(refused.status.code(), Some(crate::invoker::EXIT_FAILED));
+    let sorted = repair(&["sort", "--distrust-metadata"]);
+    assert_eq!(sorted.status.code(), Some(0), "{}", sorted.stderr_str());
+    CliInvoker::new(&invocation_scratch)
+        .args(["check", "--index", "--ids"])
+        .arg(&output)
+        .assert_success();
+}
+
+/// The advice for a partially indexed file names the way out where `cat` refuses
+/// it, in the error and in the note of a stopped check.
+#[test]
+fn the_advice_for_a_partial_index_has_a_way_out() {
+    use crate::common::adversarial::forge_indexdata_range;
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_multi_block_test_pbf(&input, &generate_nodes(10, 1), &[], &[], 5);
+    let honest = std::fs::read(&input).expect("read");
+    std::fs::write(&input, forge_indexdata_range(&honest, 2, 6, 10, Some(0))).expect("write");
+    let refused = CliInvoker::new(&invocation_scratch)
+        .args(["repack", "-o"])
+        .arg(dir.path().join("out.osm.pbf"))
+        .arg(&input)
+        .run();
+    let stopped = CliInvoker::new(&invocation_scratch)
+        .args(["check", "--ids"])
+        .arg(&input)
+        .run();
+    for stderr in [refused.stderr_str(), stopped.stderr_str()] {
+        for part in ["pbfhogg cat ", "cat --reindex", "sort --distrust-metadata"] {
+            assert!(stderr.contains(part), "{part}:\n{stderr}");
+        }
+    }
+}

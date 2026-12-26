@@ -946,7 +946,9 @@ impl Pass2Consumer<'_> {
                 counted.relations_written += desc.count;
             }
             Some(ElementKind::Relation) => {
-                claimed.copy_relations(desc.count).map_err(locate)?;
+                claimed
+                    .copy_relations(desc.count)
+                    .map_err(|e| e.locate(crate::error::Location::in_file(source)))?;
             }
             Some(ElementKind::Way) | None => {
                 // Ways never pass through (they need location splicing).

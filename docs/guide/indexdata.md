@@ -51,7 +51,7 @@ believes them, as do the commands that require sorted input of the header's
 pbfhogg promises to handle: commands may produce wrong output from it and
 report success. pbfhogg's own writer produces honest metadata, and `cat`
 derives it from the payload for every blob it indexes (a blob that already
-carries indexdata is passed through as it is). For a file from elsewhere,
+carries indexdata that a reader takes is passed through as it is). For a file from elsewhere,
 `pbfhogg check --index --ids` is the admission test: `--index` decompresses
 every blob and diffs what it finds against what the header claims, and
 `--ids` checks ID and type order. Either exits `1` on a disagreement.
@@ -149,7 +149,9 @@ every blob of such a file, and every `cat` mode takes it: `--type`,
 `--clean` and `--dedupe` decode or scan each blob that lacks indexdata, so
 they write the same elements as from the file fully indexed. What `cat` can still
 refuse is a blob whose ways would lose what the header declares about them,
-and under `--reindex` one that no index can describe. `check --index`
+and under `--reindex` one that no index can describe. `sort --distrust-metadata`
+takes that one. Indexdata that cannot be read, or that no blob can be true to
+(such as a claim of no elements), counts as none in all of this. `check --index`
 reports the file as a violation, and `inspect` describes it. `check`'s
 other checks (`--ids`, `--refs`, `--locations`) do not run over it either,
 but stop and fail the file (exit 1) instead of refusing it, so `check

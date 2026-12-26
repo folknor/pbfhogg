@@ -4,6 +4,8 @@ Date: 2026-08-20
 Amended: 2026-10-27 - consequence 4 covers the range and count of a blob
 `apply-changes` or the `sort` / `cat --dedupe` sweep decodes, not only the
 kind.
+Amended: 2026-12-26 - consequence 3 covers a record that parses but that no
+blob can be true to.
 Status: Accepted
 
 ## Decision
@@ -64,7 +66,11 @@ Four consequences follow, and are binding on new code (the fourth added on
    `check --index` did on malformed `indexdata` in its first release, and on a
    tag index over a mixed-kind blob. Verification code must therefore read the
    *presence* of a field separately from its parsed value, and must treat
-   "present but unusable" as a finding rather than as absence.
+   "present but unusable" as a finding rather than as absence. The same holds
+   for a record that parses but that no blob can be true to, such as a claim of
+   no elements: a reader takes it for no metadata, and the verifier compares it
+   with the payload and reports what is false. A bound of that kind admits all
+   that a blob could hold; it is no judgement of what is likely.
 
 4. **A run that decodes a blob anyway checks the claim it relied on.** The
    cost argument below is about blobs a run skips or copies on their
@@ -151,7 +157,8 @@ two commands and comparing their output.
   single-kind, non-empty blob (`cat` re-encodes a block no single index can
   describe into ones that can be indexed), the values `cat` writes are derived
   from the payload regardless of provenance (a blob that already carries
-  indexdata is passed through as it is, so plain `cat` does not repair a
-  false one; `cat --reindex` does), and refusing would punish every downstream consumer to protect
+  indexdata that a reader takes is passed through as it is, so plain `cat` does not repair a
+  false one; `cat --reindex` does, where every blob can be described by one
+  index, and `sort --distrust-metadata` where not), and refusing would punish every downstream consumer to protect
   against a file that lies about itself - which the verifier now catches
   directly.

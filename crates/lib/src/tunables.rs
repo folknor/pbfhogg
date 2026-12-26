@@ -1159,8 +1159,8 @@ pub(crate) const RENUMBER_PREALLOC_IDS_PER_BYTE: u64 = 64;
 // Degrade
 // ---------------------------------------------------------------------------
 
-/// How far a `--corrupt-indexdata` index overstates the blob it describes.
-/// Large enough that no honest count could coincide with it.
+/// How far a `--corrupt-indexdata` index overstates the blob it describes, or
+/// understates its count where more would be no index to a reader.
 pub(crate) const CORRUPT_INDEXDATA_INFLATION: i64 = 1_000_000;
 
 /// Maximum full blocks per cross-blob unsort encoder group. A group gives

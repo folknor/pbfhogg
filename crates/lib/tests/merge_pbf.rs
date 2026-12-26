@@ -87,10 +87,11 @@ fn merge_disjoint_node_files() {
     assert_eq!(stats.duplicates_removed, 0);
 }
 
-/// What the copied blobs claim to hold is added up. A sum that does not fit is
-/// refused, not cut off, and nothing is published.
+/// What the copied blobs claim to hold is added up. A claim that no blob can be
+/// true to is no indexdata: `merge` counts the elements of its blob, and `sort`
+/// refuses the file as partially indexed.
 #[test]
-fn merge_and_sort_refuse_claims_that_do_not_fit() {
+fn merge_and_sort_take_no_impossible_claim() {
     use crate::common::adversarial::forge_indexdata_range;
     let dir = crate::common::test_scratch();
     let input = dir.path().join("input.osm.pbf");
@@ -98,52 +99,38 @@ fn merge_and_sort_refuse_claims_that_do_not_fit() {
     let nodes = crate::common::generate_nodes(10, 1);
     crate::common::write_multi_block_test_pbf(&input, &nodes, &[], &[], 5);
     let honest = std::fs::read(&input).expect("read");
-    let second = crate::common::adversarial::locate_blobs(&honest)[2].frame_start;
-    let second = pbfhogg::ByteOffset(second as u64);
-    for (claimed, fits) in [(u64::MAX - 5, true), (u64::MAX - 4, false)] {
-        let forged = forge_indexdata_range(&honest, 1, 1, 5, Some(claimed));
-        std::fs::write(&input, forged).expect("write");
-        let host = crate::common::test_host();
-        let out = || crate::common::out(&output);
-        let check = |result: pbfhogg::Result<u64>| {
-            if fits {
-                assert_eq!(result.expect("the sum fits"), u64::MAX);
-                std::fs::remove_file(&output).expect("it was published");
-                return;
-            }
-            let err = result.expect_err("the sum does not fit");
-            assert!(
-                matches!(err.kind(), pbfhogg::ErrorKind::InvalidData { .. }),
-                "{err:?}"
-            );
-            assert_eq!(err.byte_offset(), Some(second), "{err:?}");
-            assert!(!output.exists());
-        };
-        check(
-            merge(&[input.as_path()], out(), &default_opts(), &host)
-                .map(|stats| stats.elements_copied_claimed),
-        );
-        check(
-            pbfhogg::transform::sort(&input, out(), &SortOptions::default(), &host)
-                .map(|stats| stats.elements_copied_claimed),
-        );
-    }
-
-    // The same while blobs behind the copied ones are being merged.
-    let forged = forge_indexdata_range(&honest, 1, 1, 5, Some(u64::MAX));
-    std::fs::write(&input, forged).expect("write");
     let host = crate::common::test_host();
-    let others = [("b.osm.pbf", 11), ("c.osm.pbf", 13)].map(|(name, first)| {
-        let path = dir.path().join(name);
-        let nodes = crate::common::generate_nodes(5, first);
-        crate::common::write_multi_block_test_pbf(&path, &nodes, &[], &[], 5);
-        path
-    });
-    let inputs = [input.as_path(), others[0].as_path(), others[1].as_path()];
-    let err = merge(&inputs, crate::common::out(&output), &default_opts(), &host)
-        .expect_err("the sum does not fit");
-    assert_eq!(err.byte_offset(), Some(second), "{err:?}");
-    assert!(!output.exists());
+    let write = |count| {
+        let forged = forge_indexdata_range(&honest, 2, 6, 10, Some(count));
+        std::fs::write(&input, forged).expect("write");
+    };
+    let merged = || {
+        let out = crate::common::out_replace(&output);
+        let stats = merge(&[input.as_path()], out, &default_opts(), &host).expect("merge");
+        (stats.nodes_written, stats.elements_copied_claimed)
+    };
+    let sorted = || {
+        let out = crate::common::out_replace(&output);
+        pbfhogg::transform::sort(&input, out, &SortOptions::default(), &host)
+            .map(|stats| (stats.nodes_written, stats.elements_copied_claimed))
+    };
+
+    write(20_000_000);
+    assert_eq!(merged(), (0, 20_000_005));
+    assert_eq!(sorted().expect("sort"), (0, 20_000_005));
+    for impossible in [0, 1, u64::MAX] {
+        write(impossible);
+        assert_eq!(merged(), (5, 5), "{impossible}");
+        let err = sorted().expect_err("the claim is false");
+        assert!(
+            matches!(
+                err.kind(),
+                pbfhogg::ErrorKind::MissingIndexdata { partial: true, .. }
+            ),
+            "{impossible}: {err:?}"
+        );
+        assert_eq!(err.blob_index(), Some(2), "{err}");
+    }
 }
 
 #[test]

@@ -1535,7 +1535,7 @@ fn output_blobs(output: &Path, cap: u64, audit: Rc<FrameAudit>) -> Result<Output
                 output.display()
             ))
         })?;
-        if out.bad_size.is_none() && (claim.count == 0 || claim.count > cap) {
+        if out.bad_size.is_none() && claim.count > cap {
             out.bad_size = Some(format!(
                 "blob {} holds {} {}s, cap {cap}",
                 blob.index, claim.count, KINDS[claim.kind]

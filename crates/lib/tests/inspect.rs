@@ -854,63 +854,33 @@ fn write_simple_unindexed(path: &std::path::Path) {
     crate::common::write_test_pbf_non_indexed(path, &nodes, &[way], &[relation]);
 }
 
-/// Claims whose sum does not fit are refused at the blob that makes it too large,
-/// but only for a file in which every blob claims something: else there are no
-/// claims to add up, and the command line decodes.
+/// A claim that no blob can be true to is no claim, so there are none to add up,
+/// and the command line decodes. The largest count that is taken for a claim is
+/// the most bytes that a blob can hold.
 #[test]
-fn claimed_counts_that_overflow_are_refused_once_every_blob_is_seen() {
+fn an_impossible_claim_leaves_no_claims_to_summarize() {
     use crate::common::adversarial::forge_indexdata_range;
     let dir = crate::common::test_scratch();
     let input = dir.path().join("in.osm.pbf");
     write_indexed_simple_pbf(&input);
     let bytes = std::fs::read(&input).expect("read");
-    // The ways and the relation behind the nodes make the sum too large.
-    let forged = forge_indexdata_range(&bytes, 1, 1, 3, Some(u64::MAX));
-    std::fs::write(&input, &forged).expect("write");
-
-    let ways = crate::common::adversarial::locate_blobs(&forged)[2].frame_start;
-    let refusals = [
-        summarize_claims(&input).expect_err("the sum does not fit"),
-        get(&input, "elements.total", &Default::default()).expect_err("nor for a key"),
-    ];
-    for err in refusals {
-        assert!(
-            matches!(err.kind(), pbfhogg::ErrorKind::InvalidData { .. }),
-            "{err:?}"
+    let most = pbfhogg::MAX_BLOB_MESSAGE_SIZE;
+    let write = |count| {
+        let forged = forge_indexdata_range(&bytes, 1, 1, 3, Some(count));
+        std::fs::write(&input, forged).expect("write");
+    };
+    for impossible in [0, 1, most + 1, u64::MAX] {
+        write(impossible);
+        assert!(summarize_claims(&input).expect("walk").is_none());
+        assert_eq!(
+            get(&input, "elements.total", &Default::default()).expect("decoded"),
+            Some("6".to_string()),
+            "{impossible}"
         );
-        assert_eq!(err.byte_offset(), Some(pbfhogg::ByteOffset(ways as u64)));
     }
-    assert_eq!(
-        summarize_all(&input).elements(),
-        6,
-        "the decode asks no claim"
-    );
-
-    let plain = dir.path().join("plain.osm.pbf");
-    write_simple_unindexed(&plain);
-    let plain = std::fs::read(&plain).expect("read");
-    // Broken further on, that is the error.
-    let cut = &forged[..forged.len() - 1];
-    std::fs::write(&input, cut).expect("write");
-    let err = summarize_claims(&input).expect_err("the last blob is cut");
-    assert_ne!(
-        err.byte_offset(),
-        Some(pbfhogg::ByteOffset(ways as u64)),
-        "not the overflow: {err}"
-    );
-    // Claims that add up to exactly the maximum fit.
-    let most = forge_indexdata_range(&bytes, 1, 1, 3, Some(u64::MAX - 3));
-    std::fs::write(&input, most).expect("write");
-    let claims = summarize_claims(&input).expect("fits").expect("indexed");
-    assert_eq!(claims.elements_claimed(), u64::MAX);
-
-    let mixed = [&forged[..], &plain[first_frame_len(&plain)..]].concat();
-    std::fs::write(&input, mixed).expect("write");
-    assert!(summarize_claims(&input).expect("walk").is_none());
-    assert_eq!(
-        get(&input, "elements.total", &Default::default()).expect("decoded"),
-        Some("12".to_string())
-    );
+    write(most);
+    let claims = summarize_claims(&input).expect("walk").expect("indexed");
+    assert_eq!(claims.nodes.elements_claimed, most);
 }
 
 /// A blob's number is its place in the file, so a frame of unknown type counts
@@ -951,7 +921,7 @@ fn an_unknown_frame_takes_a_number() {
 /// without elements ends no run, and one that claims a kind counts as that.
 #[test]
 fn summarize_tells_the_sorts_of_blobs_apart() {
-    use crate::common::adversarial::{forge_indexdata_range, mutate_blob_payload};
+    use crate::common::adversarial::mutate_blob_payload;
     let dir = crate::common::test_scratch();
     let input = dir.path().join("in.osm.pbf");
     // Nodes, nodes, nodes, ways, relations.
@@ -969,14 +939,13 @@ fn summarize_tells_the_sorts_of_blobs_apart() {
     };
     write_multi_block_test_pbf(&input, &generate_nodes(6, 1), &[way], &[relation], 2);
     let bytes = std::fs::read(&input).expect("read");
-    // The second blob has no elements, only a string table, and claims none. The
+    // The second blob has no elements, only a string table, and claims two. The
     // fourth has the groups of the first behind its own.
     let mut nodes = Vec::new();
     let bytes = mutate_blob_payload(&bytes, 1, |payload| nodes = payload.clone());
     let bytes = mutate_blob_payload(&bytes, 2, |payload| {
         *payload = vec![0x0a, 2, 0x0a, 0];
     });
-    let bytes = forge_indexdata_range(&bytes, 2, 3, 4, Some(0));
     // Neither blob has tags or metadata, so the string tables are both empty and
     // appending a whole block merges the two.
     let bytes = mutate_blob_payload(&bytes, 4, |payload| {
@@ -1013,7 +982,7 @@ fn summarize_tells_the_sorts_of_blobs_apart() {
     assert!(!summary.blob_order.is_standard());
 
     let claims = summarize_claims(&input).expect("walk").expect("indexed");
-    assert_eq!((claims.nodes.blobs, claims.nodes.elements_claimed), (3, 4));
+    assert_eq!((claims.nodes.blobs, claims.nodes.elements_claimed), (3, 6));
     assert!(claims.order_claimed.is_standard(), "by the claims");
 }
 
@@ -1770,7 +1739,7 @@ fn find_element_takes_the_first_version_and_can_distrust_the_index() {
 
     let bytes = std::fs::read(&honest).expect("read the fixture");
     let hidden = dir.path().join("hidden.osm.pbf");
-    let first = crate::common::adversarial::forge_indexdata_range(&bytes, 1, 8, 10, None);
+    let first = crate::common::adversarial::forge_indexdata_range(&bytes, 1, 8, 8, None);
     std::fs::write(&hidden, &first).expect("write the forged file");
     assert_eq!(version_of_7(&hidden, false), Some(2));
     assert_eq!(version_of_7(&hidden, true), Some(1));

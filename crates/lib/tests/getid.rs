@@ -1449,34 +1449,38 @@ fn removeid_multi_blob_passthrough() {
     );
 }
 
-/// The claims of the blobs that a removal copies are added up. A sum that does
-/// not fit is refused, not cut off.
+/// A removal copies no blob on a claim that no blob can be true to: such a file
+/// is partially indexed.
 #[test]
-fn removeid_refuses_claims_that_do_not_fit() {
+fn removeid_takes_no_impossible_claim() {
     use crate::common::adversarial::forge_indexdata_range;
     let dir = crate::common::test_scratch();
     let input = dir.path().join("input.osm.pbf");
     let output = dir.path().join("output.osm.pbf");
     write_multi_block_test_pbf(&input, &generate_nodes(10, 1), &[], &[], 5);
     let bytes = std::fs::read(&input).expect("read");
-    let forged = forge_indexdata_range(&bytes, 1, 1, 5, Some(u64::MAX));
-    std::fs::write(&input, forged).expect("write");
-    let err = remove_by_id(
-        &input,
-        crate::common::out(&output),
-        &ElementIds::new(),
-        &removal_opts(),
-        &crate::common::test_host(),
-    )
-    .expect_err("the sum does not fit");
-    assert!(
-        matches!(err.kind(), pbfhogg::ErrorKind::InvalidData { .. }),
-        "{err:?}"
-    );
-    assert_eq!(err.source_path(), Some(input.as_path()), "{err}");
-    assert_eq!(err.blob_index(), Some(2), "{err}");
-    assert!(err.byte_offset().is_some(), "{err}");
-    assert!(!output.exists());
+    for impossible in [0, 1, u64::MAX] {
+        let forged = forge_indexdata_range(&bytes, 2, 6, 10, Some(impossible));
+        std::fs::write(&input, forged).expect("write");
+        let err = remove_by_id(
+            &input,
+            crate::common::out(&output),
+            &ElementIds::new(),
+            &removal_opts(),
+            &crate::common::test_host(),
+        )
+        .expect_err("the claim is false");
+        assert!(
+            matches!(
+                err.kind(),
+                pbfhogg::ErrorKind::MissingIndexdata { partial: true, .. }
+            ),
+            "{impossible}: {err:?}"
+        );
+        assert_eq!(err.source_path(), Some(input.as_path()), "{err}");
+        assert_eq!(err.blob_index(), Some(2), "{err}");
+        assert!(!output.exists());
+    }
 }
 
 // ---------------------------------------------------------------------------

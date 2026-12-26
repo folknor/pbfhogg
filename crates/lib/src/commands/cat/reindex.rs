@@ -270,7 +270,7 @@ fn reindex_frame(frame: &RawBlobFrame, scratch: &mut ReindexScratch) -> Result<(
     // way.
     let repeated_tagdata = frame.tagdata_present && frame.tagdata.is_none();
     let changed = Changed {
-        indexdata: frame.index != Some(index),
+        indexdata: frame.index() != Some(index),
         tagdata: written_tagdata != frame.tagdata.as_deref() || repeated_tagdata,
     };
     Ok((out, changed))

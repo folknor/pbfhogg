@@ -170,13 +170,25 @@ impl DiffStats {
         self.created > 0 || self.modified > 0 || self.deleted > 0
     }
 
-    /// Fold a unit's counts into these. They are counted, so they fit;
-    /// `common_claimed` has no part in it (see [`SkippedPair`]).
-    fn add_counted(&mut self, unit: &Self) {
+    /// Fold a unit's counts into these.
+    fn add(&mut self, unit: &Self) -> Result<()> {
         self.common += unit.common;
         self.created += unit.created;
         self.modified += unit.modified;
         self.deleted += unit.deleted;
+        self.add_skipped(unit.common_claimed)
+    }
+
+    /// Add what one or more pairs of blobs claim that were skipped as equal.
+    /// Claims that do not fit together are refused, without a location: both
+    /// files make them.
+    fn add_skipped(&mut self, claimed: u64) -> Result<()> {
+        self.common_claimed = crate::blob_meta::add_claimed(
+            self.common_claimed,
+            claimed,
+            "blobs skipped because both files have them",
+        )?;
+        Ok(())
     }
 
     /// The command line's summary text. It does not call the files identical:
@@ -578,7 +590,6 @@ fn diff_block_pair<W: Write>(
     let mut consumer = TextConsumer {
         output,
         stats: DiffStats::default(),
-        old: old.path(),
         options: std::marker::PhantomData,
     };
     let merge_stats = units::run(
@@ -615,29 +626,7 @@ fn diff_block_pair<W: Write>(
 /// or not the inputs carried indexdata.
 struct DiffState<'a> {
     options: &'a DiffOptions,
-    /// What was counted: `common_claimed` stays 0 here.
     stats: DiffStats,
-    /// The pairs of blobs that were skipped as equal, in file order.
-    skipped: Vec<SkippedPair>,
-}
-
-/// A pair of blobs skipped as equal: the number of elements it claims, and where
-/// the old file has it.
-///
-/// A unit lists its pairs, and the calling thread adds the claims up in file
-/// order, so that the refusal of claims that do not fit names the blob where the
-/// sum overflows. The list is small beside the unit, which holds two frames and their
-/// bodies for each entry.
-struct SkippedPair {
-    claimed: u64,
-    blob_index: u64,
-    frame_offset: u64,
-}
-
-/// What a unit hands back at its end.
-struct UnitCounts {
-    counted: DiffStats,
-    skipped: Vec<SkippedPair>,
 }
 
 impl<'a> DiffState<'a> {
@@ -645,7 +634,6 @@ impl<'a> DiffState<'a> {
         Self {
             options,
             stats: DiffStats::default(),
-            skipped: Vec::new(),
         }
     }
 
@@ -675,16 +663,7 @@ impl<'a> DiffState<'a> {
     ) -> Result<()> {
         let type_char = kind.type_char();
         match action {
-            BlockMergeAction::BlobEqual {
-                count,
-                blob_index,
-                frame_offset,
-                ..
-            } => self.skipped.push(SkippedPair {
-                claimed: count,
-                blob_index,
-                frame_offset,
-            }),
+            BlockMergeAction::BlobEqual { count, .. } => self.stats.add_skipped(count)?,
             // A single-sided run's count is counted from the decoded block;
             // count-only runs skip the element walk that exists only to
             // format each line.
@@ -935,7 +914,7 @@ impl Write for TextChunkWriter<'_, '_> {
 
 impl units::UnitSink for TextUnitSink<'_> {
     type Item = Vec<u8>;
-    type Stats = UnitCounts;
+    type Stats = DiffStats;
 
     fn equality(&self) -> crate::content::Equality {
         crate::content::Equality::Relation(self.state.options.relation())
@@ -963,7 +942,7 @@ impl units::UnitSink for TextUnitSink<'_> {
         self.state.record(writer.as_mut(), kind, action)
     }
 
-    fn finish_into(self, out: &mut dyn units::UnitOut<Vec<u8>>) -> Result<UnitCounts> {
+    fn finish_into(self, out: &mut dyn units::UnitOut<Vec<u8>>) -> Result<DiffStats> {
         if let Some(mut pieces) = self.pieces {
             pieces.flush_held(out)?;
             if !pieces.pending.is_empty() {
@@ -972,10 +951,7 @@ impl units::UnitSink for TextUnitSink<'_> {
                 out.send(pieces.pending.into_boxed_slice().into_vec())?;
             }
         }
-        Ok(UnitCounts {
-            counted: self.state.stats,
-            skipped: self.state.skipped,
-        })
+        Ok(self.state.stats)
     }
 }
 
@@ -1009,8 +985,6 @@ fn text_unit_limits(invocation: &crate::host::Recorder) -> (usize, usize) {
 struct TextConsumer<'w, 'o, W: Write> {
     output: Option<&'w mut W>,
     stats: DiffStats,
-    /// The old file, to locate the pair whose claim does not fit.
-    old: &'w std::path::Path,
     /// The options the workers' sinks borrow.
     options: std::marker::PhantomData<&'o DiffOptions>,
 }
@@ -1032,23 +1006,8 @@ impl<'o, W: Write> units::UnitConsumer for TextConsumer<'_, 'o, W> {
     /// Counts come from units that ended well, after their text, which streams
     /// while they work. So a caller's writer can hold the text of a unit whose
     /// claims are refused here, as it can that of any run that fails.
-    fn finish_unit(&mut self, unit: UnitCounts) -> Result<()> {
-        self.stats.add_counted(&unit.counted);
-        for pair in unit.skipped {
-            self.stats.common_claimed = crate::blob_meta::add_claimed(
-                self.stats.common_claimed,
-                pair.claimed,
-                "blobs skipped because both files have them",
-            )
-            .map_err(|e| {
-                e.locate(crate::error::Location::new(
-                    Some(&std::sync::Arc::from(self.old)),
-                    Some(pair.blob_index),
-                    Some(crate::ByteOffset(pair.frame_offset)),
-                ))
-            })?;
-        }
-        Ok(())
+    fn finish_unit(&mut self, unit: DiffStats) -> Result<()> {
+        self.stats.add(&unit)
     }
 
     fn on_kind_end(
@@ -1269,7 +1228,7 @@ impl<W: Write> crate::ordered_pool::StreamConsumer<(), RangeText> for DiffSink<'
             };
             self.record(unit.range.kind, action)?;
         }
-        self.state.stats.add_counted(&unit.counts);
+        self.state.stats.add(&unit.counts)?;
         unit.result
     }
 }

@@ -1,248 +1,187 @@
-//! JSON serialization of `InspectReport`. Gated on the `commands` feature to
-//! avoid pulling in `serde_json` for library-only consumers.
+//! JSON serialization of `InspectReport`.
 //!
 //! Keep strings as data for serde_json, without pre-escaping display controls.
 //! JSON output uses the same escaping regardless of its destination; see
 //! `text_quote` for the stronger escaping used by human-readable output.
 
-use super::format::{format_replication_timestamp, format_timestamp};
-use super::types::{
-    BlockInfo, ExtendedStats, InspectReport, LocationStats, MetadataCoverage, ScanState,
-    TypeIdRange, TypeStats, anomaly_blocks,
+use serde_json::{Value, json};
+
+use super::format::{bounds_degrees, format_replication_timestamp, format_timestamp};
+use super::report::{
+    BlockDetail, InspectReport, Row, View, anomaly_blocks, distribution_of_locations, ends_of,
+    short_label,
 };
+use super::summary::{BlobTotals, FileSummary};
 
 impl InspectReport {
-    /// Serialize the inspect report to a JSON value.
-    ///
-    /// `block_limit`: `None` = no `blocks_detail` field, `Some(0)` = full listing,
-    /// `Some(N)` = first N + last N blocks.
-    pub fn to_json(&self, block_limit: Option<usize>) -> serde_json::Value {
-        self.to_json_filtered(block_limit, false)
-    }
+    /// The report as a JSON value. A section that was not asked for is null, or
+    /// absent for `data` and `metadata`.
+    pub fn to_json(&self) -> Value {
+        let view = self.view();
+        let hm = view.header;
 
-    /// Serialize the inspect report to JSON with optional anomalies-only block detail.
-    pub fn to_json_filtered(
-        &self,
-        block_limit: Option<usize>,
-        anomalies_only: bool,
-    ) -> serde_json::Value {
-        let hm = &self.header_meta;
-
-        let bbox = hm.bbox.map(|(left, bottom, right, top)| {
-            serde_json::json!({ "left": left, "bottom": bottom, "right": right, "top": top })
-        });
-
-        let header = serde_json::json!({
-            "writing_program": hm.writing_program,
-            "required_features": hm.required_features,
-            "optional_features": hm.optional_features,
+        let bbox = hm.bbox().map(
+            |bb| json!({ "left": bb.left, "bottom": bb.bottom, "right": bb.right, "top": bb.top }),
+        );
+        let header = json!({
+            "writing_program": hm.writing_program(),
+            "required_features": hm.required_features(),
+            "optional_features": hm.optional_features(),
             "bbox": bbox,
             "replication": {
-                "sequence": hm.replication_sequence,
-                "timestamp": hm.replication_timestamp.map(format_replication_timestamp),
-                "url": hm.replication_url,
+                "sequence": hm.osmosis_replication_sequence_number(),
+                "timestamp": hm.osmosis_replication_timestamp().map(format_replication_timestamp),
+                "url": hm.osmosis_replication_base_url(),
             },
         });
 
-        let ordering = &self.accum.ordering;
-        let segments_head: Vec<serde_json::Value> = ordering
-            .head()
+        let segments_head: Vec<Value> = view
+            .order
+            .first_runs
             .iter()
-            .map(|s| {
-                serde_json::json!({
-                    "kind": s.kind.short_label(),
-                    "first_block": s.first_block,
-                    "last_block": s.last_block,
+            .map(|run| {
+                json!({
+                    "kind": short_label(Some(run.kind)),
+                    "first_block": run.first_blob,
+                    "last_block": run.last_blob,
                 })
             })
             .collect();
+
+        let mut blocks = json!({ "total": view.blobs });
+        for (sort, totals) in &view.totals {
+            blocks[short_label(*sort)] = totals_json(totals);
+        }
 
         // Bumped by the rule docs/cli/commands.md states beside the JSON
         // escaping paragraph: removing or renaming a key, making an existing
         // key conditional, changing a value's type (nullable included) or
         // its meaning bumps it; adding a key does not.
-        let mut json = serde_json::json!({
-            "schema_version": 5,
+        let mut json = json!({
+            "schema_version": 6,
             "file": self.file_name,
-            "file_size": self.file_size,
+            "file_size": view.file_size,
             "header": header,
-            "indexed": self.is_indexed,
-            "blocks": {
-                "total": self.total_blocks,
-                "nodes": type_stats_json(&self.accum.node_type),
-                "ways": type_stats_json(&self.accum.way_type),
-                "relations": type_stats_json(&self.accum.relation_type),
-                "mixed": type_stats_json(&self.accum.mixed_type),
-                "empty": type_stats_json(&self.accum.empty_type),
-            },
+            "indexed": view.indexed,
+            "blocks": blocks,
             "elements": {
-                "nodes": self.state.node_count,
-                "tagged_nodes": self.tagged_nodes,
-                "ways": self.state.way_count,
-                "relations": self.state.relation_count,
-                "total": self.state.node_count + self.state.way_count + self.state.relation_count,
+                "nodes": view.nodes,
+                "tagged_nodes": view.tagged_nodes,
+                "ways": view.ways,
+                "relations": view.relations,
+                "total": view.elements(),
             },
             "ordering": {
-                "standard": ordering.is_standard(),
-                "segment_count": ordering.segment_count(),
+                "standard": view.order.is_standard(),
+                "segment_count": view.order.run_count,
                 "segments_head": segments_head,
             },
-            "id_ranges": id_ranges_json(&self.state),
-            "anomalies_only": anomalies_only,
-            "blocks_detail": blocks_detail_json(block_limit, &self.accum.block_infos, anomalies_only),
-            "locations": locations_json(&self.state.loc_stats),
+            "id_ranges": id_ranges_json(&view),
+            "anomalies_only": self.request.blocks == Some(BlockDetail::Anomalies),
+            "blocks_detail": self.request.blocks.map(|detail| rows_json(&view.rows, detail)),
+            "locations": view.summary.and_then(locations_json),
         });
 
-        if let Some(ref ext) = self.state.extended {
-            json["data"] = extended_json(ext);
-            json["metadata"] = metadata_json(&ext.metadata);
+        if self.request.extended
+            && let Some(summary) = view.summary
+        {
+            json["data"] = data_json(summary);
+            json["metadata"] = json!(metadata_json(summary));
         }
-
         json
     }
 }
 
-fn type_stats_json(ts: &TypeStats) -> serde_json::Value {
-    serde_json::json!({
-        "count": ts.block_count,
-        "compressed_bytes": ts.frame_bytes,
-        "elements": ts.element_count,
+fn totals_json(totals: &BlobTotals) -> Value {
+    json!({
+        "count": totals.blobs,
+        "compressed_bytes": totals.frame_bytes,
+        "elements": totals.elements,
     })
 }
 
-fn id_range_json(r: &TypeIdRange) -> serde_json::Value {
-    if r.has_data() {
-        serde_json::json!({ "min": r.min_id, "max": r.max_id, "monotonic": r.monotonic(), "count": r.count })
-    } else {
-        serde_json::Value::Null
-    }
-}
-
-fn id_ranges_json(state: &ScanState) -> serde_json::Value {
-    match (&state.node_ids, &state.way_ids, &state.relation_ids) {
-        (Some(n), Some(w), Some(r)) => serde_json::json!({
-            "nodes": id_range_json(n),
-            "ways": id_range_json(w),
-            "relations": id_range_json(r),
-        }),
-        _ => serde_json::Value::Null,
-    }
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn extended_json(ext: &ExtendedStats) -> serde_json::Value {
-    let bbox = if ext.data_bbox.has_data() {
-        let bb = &ext.data_bbox;
-        serde_json::json!([
-            bb.min_lon as f64 * 1e-9,
-            bb.min_lat as f64 * 1e-9,
-            bb.max_lon as f64 * 1e-9,
-            bb.max_lat as f64 * 1e-9
-        ])
-    } else {
-        serde_json::Value::Null
-    };
-
-    let timestamp = if ext.has_timestamps() {
-        serde_json::json!({
-            "first": format_timestamp(ext.min_timestamp),
-            "last": format_timestamp(ext.max_timestamp),
+fn id_ranges_json(view: &View<'_>) -> Option<Value> {
+    let ids = view.ids.as_ref()?;
+    let range = |i: usize, count: u64| {
+        ids[i].map(|r| {
+            json!({ "min": r.min, "max": r.max, "monotonic": r.strictly_ascending, "count": count })
         })
-    } else {
-        serde_json::Value::Null
     };
+    Some(json!({
+        "nodes": range(0, view.nodes),
+        "ways": range(1, view.ways),
+        "relations": range(2, view.relations),
+    }))
+}
 
-    serde_json::json!({
-        "bbox": bbox,
-        "timestamp": timestamp,
-        "objects_ordered": ext.objects_ordered,
-        "has_negative_ids": ext.has_negative_ids,
+fn data_json(summary: &FileSummary) -> Value {
+    let timestamps = summary.metadata.and_then(|m| m.timestamps);
+    json!({
+        "bbox": summary.node_bounds.as_ref().map(bounds_degrees),
+        "timestamp": timestamps.map(|range| json!({
+            "first": format_timestamp(range.min),
+            "last": format_timestamp(range.max),
+        })),
+        "objects_ordered": summary.ids.map(|ids| ids.in_canonical_order),
+        "has_negative_ids": summary.ids.map(|ids| ids.has_negative()),
     })
 }
 
-fn metadata_json(m: &MetadataCoverage) -> serde_json::Value {
-    serde_json::json!({
-        "all_objects": {
-            "version": m.all_have(m.has_version),
-            "timestamp": m.all_have(m.has_timestamp),
-            "changeset": m.all_have(m.has_changeset),
-            "uid": m.all_have(m.has_uid),
-            "user": m.all_have(m.has_user),
-        },
-        "some_objects": {
-            "version": m.some_have(m.has_version),
-            "timestamp": m.some_have(m.has_timestamp),
-            "changeset": m.some_have(m.has_changeset),
-            "uid": m.some_have(m.has_uid),
-            "user": m.some_have(m.has_user),
-        },
+fn metadata_json(summary: &FileSummary) -> Option<Value> {
+    let m = summary.metadata?;
+    let elements = summary.elements();
+    let fields = |has: &dyn Fn(u64) -> bool| {
+        json!({
+            "version": has(m.with_version),
+            "timestamp": has(m.with_timestamp),
+            "changeset": has(m.with_changeset),
+            "uid": has(m.with_uid),
+            "user": has(m.with_user),
+        })
+    };
+    Some(json!({
+        "all_objects": fields(&|count| elements > 0 && count == elements),
+        "some_objects": fields(&|count| count > 0),
+    }))
+}
+
+fn row_json(row: &Row) -> Value {
+    json!({
+        "number": row.number,
+        "type": short_label(row.sort),
+        "elements": row.elements,
+        "compressed_bytes": row.body_bytes,
+        "raw_bytes": row.raw_bytes,
     })
 }
 
-fn blocks_detail_json(
-    block_limit: Option<usize>,
-    block_infos: &Option<Vec<BlockInfo>>,
-    anomalies_only: bool,
-) -> serde_json::Value {
-    let (Some(limit), Some(infos)) = (block_limit, block_infos) else {
-        return serde_json::Value::Null;
-    };
-    if anomalies_only {
-        let selected = anomaly_blocks(infos);
-        let arr: Vec<serde_json::Value> = selected
+fn rows_json(rows: &[Row], detail: BlockDetail) -> Value {
+    match detail {
+        BlockDetail::Anomalies => anomaly_blocks(rows)
             .iter()
-            .map(|(info, reason)| {
-                serde_json::json!({
-                    "number": info.number,
-                    "type": info.kind.short_label(),
-                    "elements": info.elements,
-                    "compressed_bytes": info.compressed,
-                    "raw_bytes": info.raw,
-                    "anomaly": reason,
-                })
+            .map(|(row, reason)| {
+                let mut json = row_json(row);
+                json["anomaly"] = json!(reason);
+                json
             })
-            .collect();
-        return serde_json::Value::Array(arr);
+            .collect(),
+        BlockDetail::All => rows.iter().map(row_json).collect(),
+        BlockDetail::Ends(limit) => match ends_of(rows, limit.get()) {
+            Some((first, last)) => first.iter().chain(last).map(row_json).collect(),
+            None => rows.iter().map(row_json).collect(),
+        },
     }
-    let truncate = limit > 0 && limit < infos.len().div_ceil(2);
-    let iter: Box<dyn Iterator<Item = &BlockInfo>> = if truncate {
-        Box::new(
-            infos[..limit]
-                .iter()
-                .chain(infos[infos.len() - limit..].iter()),
-        )
-    } else {
-        Box::new(infos.iter())
-    };
-    let arr: Vec<serde_json::Value> = iter
-        .map(|info| {
-            serde_json::json!({
-                "number": info.number,
-                "type": info.kind.short_label(),
-                "elements": info.elements,
-                "compressed_bytes": info.compressed,
-                "raw_bytes": info.raw,
-            })
-        })
-        .collect();
-    serde_json::Value::Array(arr)
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn locations_json(loc_stats: &Option<LocationStats>) -> serde_json::Value {
-    let Some(stats) = loc_stats else {
-        return serde_json::Value::Null;
-    };
-    let coords_per_way = stats.distribution().map_or(serde_json::Value::Null, |(min, max, median, p99)| {
-        serde_json::json!({ "min": min, "max": max, "median": median, "p99": p99 })
-    });
-    serde_json::json!({
-        "with_locations": stats.with_locations,
-        "without_locations": stats.without_locations,
+fn locations_json(summary: &FileSummary) -> Option<Value> {
+    let counts = summary.locations_per_way.as_ref()?;
+    let without = counts.get(&0).copied().unwrap_or(0);
+    let coords_per_way = distribution_of_locations(counts).map(
+        |(min, max, median, p99)| json!({ "min": min, "max": max, "median": median, "p99": p99 }),
+    );
+    Some(json!({
+        "with_locations": summary.ways - without,
+        "without_locations": without,
         "coords_per_way": coords_per_way,
-    })
+    }))
 }

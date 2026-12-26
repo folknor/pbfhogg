@@ -35,6 +35,15 @@ lends the element from it. So everything the reader's public view of an element
 offers can be asked, a user name that cannot be resolved included, and the answer holds
 nothing of the invocation, which can be sealed while the caller keeps it.
 
+Where indexdata can answer a question instead of the elements, that is another
+operation, not an option of the same one. `summarize` decodes every data blob
+and counts. `summarize_blob_indexes` adds up what the blobs claim. So neither has
+`distrust_blob_indexes` or `allow_unindexed`, the type of the result says what its
+numbers are, and only the caller decides whether to pay for a decode. The second
+returns `None` for a file with a data blob that has no indexdata to read, and its docs show how to
+go on to the first. The command `inspect` does that by itself, in a hidden
+function.
+
 An operation that checks a file has its answer in the result too. That a file
 does not pass is no error, so the result is `#[must_use]` and `passed` tells. A
 check stops where it would have to go on from a claim it has found false, or
@@ -101,6 +110,11 @@ nothing else, or to remove a number of IDs picked by a seed.
 
 ## Alternatives considered
 
+- **One operation for the report of `inspect`, with `distrust_blob_indexes`.** Its
+  result would be an enum of claimed and counted numbers, or a struct with a flag
+  to say which they are. By default it would quote the claims, an unindexed file
+  would silently cost a decode, and a caller who asks for counted numbers would
+  still have to match on the claimed ones.
 - **Show the command modules at the crate root.** Some twenty modules would
   stand beside the reader's with nothing to say which feature brings which.
 - **A builder for each operation.** The library already passes options as

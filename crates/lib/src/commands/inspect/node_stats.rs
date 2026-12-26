@@ -4,7 +4,7 @@
 use std::io::Write;
 
 use crate::error::Result;
-use crate::read::dense_coords::{decimicro, dense_raw_coords, representable};
+use crate::read::dense_coords::{RawSpan, decimicro, dense_raw_coords};
 use crate::read::input::InputSource;
 use crate::read::probe::require_indexdata;
 use crate::read::project_ids::Span;
@@ -362,34 +362,6 @@ impl crate::read::block::GroupProjection for NodeCoords<'_> {
             plain.append(group_plain);
             self.scratch.runs.push(CoordRun::Plain { count });
         }
-    }
-}
-
-/// The lowest and highest raw value of one axis in a blob, for
-/// [`representable`]. Empty while `min > max`, which no recorded value leaves so.
-struct RawSpan {
-    min: i64,
-    max: i64,
-}
-
-impl RawSpan {
-    const EMPTY: Self = Self {
-        min: i64::MAX,
-        max: i64::MIN,
-    };
-
-    #[inline]
-    fn widen(&mut self, raw: i64) {
-        self.min = self.min.min(raw);
-        self.max = self.max.max(raw);
-    }
-
-    /// An axis without values is not judged: its offset alone says nothing.
-    fn check(&self, offset: i64, granularity: i64) -> Result<()> {
-        if self.min > self.max {
-            return Ok(());
-        }
-        representable(offset, granularity, self.min, self.max)
     }
 }
 

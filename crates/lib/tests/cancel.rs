@@ -778,15 +778,13 @@ fn getparents(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> p
 }
 
 fn inspect_with(i: &Inputs, host: &pbfhogg::host::Host, extended: bool) -> pbfhogg::Result<()> {
-    pbfhogg::inspect::inspect(
+    pbfhogg::inspect::inspect_report(
         &i.path("base.osm.pbf"),
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: true,
-            show_id_ranges: true,
-            show_locations: false,
+        &pbfhogg::inspect::InspectRequest {
+            blocks: Some(pbfhogg::inspect::BlockDetail::All),
+            id_ranges: true,
             extended,
-            distrust_metadata: false,
-            direct_io: false,
+            ..Default::default()
         },
         host,
     )
@@ -809,6 +807,27 @@ fn inspect_extended(
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
     inspect_with(i, host, true)
+}
+
+fn inspect_get(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+    let key = pbfhogg::inspect::InspectGetKey::parse("elements.total").expect("a key");
+    let input = i.path("base.osm.pbf");
+    pbfhogg::inspect::inspect_get(&input, key, &Default::default(), host).map(drop)
+}
+
+fn summarize(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+    let input = i.path("base.osm.pbf");
+    pbfhogg::inspect::summarize(&input, &Default::default(), host).map(drop)
+}
+
+fn summarize_blob_indexes(
+    i: &Inputs,
+    _: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    let input = i.path("base.osm.pbf");
+    pbfhogg::inspect::summarize_blob_indexes(&input, &Default::default(), host).map(drop)
 }
 
 fn inspect_header(
@@ -1145,6 +1164,9 @@ fn registry_tail() -> Vec<CommandCoverage> {
             vec![
                 light("indexdata scan, blocks and ID ranges", inspect_indexed),
                 light("extended full decode", inspect_extended),
+                light("one value from the claims", inspect_get),
+                light("summary by decoding", summarize),
+                light("summary of the claims", summarize_blob_indexes),
                 light("header only", inspect_header),
                 light("node statistics, two jobs", measure_node_coordinates),
                 light("find one way", find_element),

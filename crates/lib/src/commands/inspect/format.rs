@@ -1,5 +1,7 @@
 //! Formatting helpers for the inspect report output.
 
+use super::summary::NodeBounds;
+
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -62,8 +64,27 @@ pub(super) fn format_timestamp(millis: i64) -> String {
 /// sign), since the report describes any
 /// signed value the header holds rather than refusing the file. libosmium
 /// likewise turns this field into an ISO string.
-pub fn format_replication_timestamp(secs: i64) -> String {
+pub(super) fn format_replication_timestamp(secs: i64) -> String {
     crate::timestamp::format_epoch_secs(secs)
+}
+
+/// The box around the nodes as degrees: left, bottom, right, top.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn bounds_degrees(bounds: &NodeBounds) -> [f64; 4] {
+    [
+        bounds.min_lon_nano,
+        bounds.min_lat_nano,
+        bounds.max_lon_nano,
+        bounds.max_lat_nano,
+    ]
+    .map(|nano| nano as f64 * 1e-9)
+}
+
+/// [`bounds_degrees`] as text, joined by `separator`.
+pub(super) fn format_bounds(bounds: &NodeBounds, separator: &str) -> String {
+    bounds_degrees(bounds)
+        .map(|degrees| degrees.to_string())
+        .join(separator)
 }
 
 pub(super) fn yes_no(b: bool) -> String {

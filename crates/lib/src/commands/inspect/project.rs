@@ -7,59 +7,65 @@
 //! refused here exactly when building its block would refuse it. Each
 //! statistic is a function of one validated column or
 //! one validated element, decoded with the readers' own decoders and
-//! arithmetic (wrapping delta sums, `offset + granularity * raw` wrapping,
-//! the packed iterators' narrowing), so it is the value the element walk
-//! gives. Extended reports and their get keys do one additional check: each
-//! reconstructed timestamp is scaled by `date_granularity` exactly
-//! (`read::claims::scale_milli_timestamp`), and a scaling that overflows
-//! refuses the blob after its validation succeeds, as every other output
-//! that judges a claimed timestamp refuses it. A wrapped product would
-//! drop the timestamp from the coverage (a wrap to 0) or put an arbitrary
-//! date into the range. Element order matters only to
+//! arithmetic (wrapping delta sums, the packed iterators' narrowing), so it is
+//! the value the element walk gives. Two statistics can refuse a blob that
+//! validation accepts, after it has:
+//!
+//! - Where metadata is read, each reconstructed timestamp is scaled by
+//!   `date_granularity` exactly (`read::claims::scale_milli_timestamp`), and one
+//!   whose scaling overflows refuses, as every other output that judges a claimed
+//!   timestamp refuses it. A wrapped product would drop the timestamp from the
+//!   coverage (a wrap to 0) or put an arbitrary date into the range.
+//! - Where the box around the nodes is asked for, a coordinate that does not fit
+//!   refuses, as the checked accessors refuse it. The lowest and highest raw value
+//!   of each axis decide that for the whole blob (`read::dense_coords`), and give
+//!   the box, so no node is scaled or tested on its own.
+//!
+//! Element order matters only to
 //! the ID ranges, and the validator hands a group's plain nodes over before
 //! its dense message, so each group keeps the two apart and joins them dense
 //! first, as the element iterator yields them.
 
-use crate::read::block::{BlockScan, GroupProjection};
+use super::summary::NodeBounds;
+use super::types::{Collect, ScanState, TypeIdRange, UserNames};
+use crate::Result;
+use crate::element_kind::ElementKindSet;
+use crate::read::block::GroupProjection;
 use crate::read::claims::scale_milli_timestamp;
+use crate::read::dense_coords::RawSpan;
 use crate::read::pipeline::Decoder;
 use crate::read::wire::{
     BlockFields, PackedInt32Iter, PackedSint32Iter, PackedSint64Iter, PackedUint32Iter,
     WireDenseInfo, WireDenseNodes, WireInfo, WireNode, WireRelation, WireWay,
 };
-use crate::{ElementKind, Result};
 
-use super::keys::InspectGetNeed;
-use super::keys::InspectGetNeed::{
-    Bounds, Changesets, Extended, Header, NegativeIds, OrderedIds, Scan, TimestampCoverage,
-    Timestamps, Uids, Users, Versions,
-};
-use super::types::{BlockKind, ScanState, TypeIdRange, UserNames, classify_block, count_metadata};
-
-/// Validate one data blob and collect the statistics named by the flags.
+/// Validate one data blob and collect what the plan says. Returns the state, the
+/// kinds of the blob's elements, their number, and the blob's decompressed size.
 pub(super) fn scan_blob(
     decode: Decoder<'_>,
-    show_id_ranges: bool,
-    show_locations: bool,
-    need: InspectGetNeed,
-) -> Result<(ScanState, BlockKind, u64, usize)> {
-    let (projection, scan, raw_size) = decode.project(|fields, st| {
-        InspectProjection::new(*fields, st, show_id_ranges, show_locations, need)
-    })?;
-    let (state, kind, elements) = projection.finish(scan)?;
-    Ok((state, kind, elements, raw_size))
+    collect: Collect,
+) -> Result<(ScanState, ElementKindSet, u64, usize)> {
+    let (projection, scan, raw_size) =
+        decode.project(|fields, st| InspectProjection::new(*fields, st, collect))?;
+    let state = projection.finish()?;
+    Ok((state, scan.kinds, scan.element_count, raw_size))
 }
 
 struct InspectProjection {
     state: ScanState,
-    need: InspectGetNeed,
+    collect: Collect,
     fields: BlockFields,
     st_len: usize,
-    /// Built only when the requested statistic counts user names.
+    /// Built only when user names are counted.
     users: Option<UserNames>,
     /// The current group's dense and plain node IDs, joined dense first.
     dense_ids: TypeIdRange,
     plain_ids: TypeIdRange,
+    /// The raw coordinates of the blob's nodes, dense and plain. All groups of a
+    /// block have its scalar fields, so one span for each axis judges and scales
+    /// them all.
+    lats: RawSpan,
+    lons: RawSpan,
     /// The first census timestamp whose millisecond scaling overflowed;
     /// the projection hooks cannot fail, so the scan returns it after
     /// validation.
@@ -67,38 +73,44 @@ struct InspectProjection {
 }
 
 impl InspectProjection {
-    fn new(
-        fields: BlockFields,
-        st: &[(u32, u32)],
-        show_id_ranges: bool,
-        show_locations: bool,
-        need: InspectGetNeed,
-    ) -> Self {
-        let users = matches!(need, Extended | Users)
+    fn new(fields: BlockFields, st: &[(u32, u32)], collect: Collect) -> Self {
+        let users = collect
+            .users
             .then(|| UserNames::from_lengths(st.iter().map(|&(_, len)| len as usize)));
         Self {
-            state: ScanState::for_need(show_id_ranges, show_locations, need),
-            need,
+            state: ScanState::new(),
+            collect,
             fields,
             st_len: st.len(),
             users,
             dense_ids: TypeIdRange::new(),
             plain_ids: TypeIdRange::new(),
+            lats: RawSpan::EMPTY,
+            lons: RawSpan::EMPTY,
             timestamp_error: None,
         }
     }
 
-    fn finish(self, scan: BlockScan) -> Result<(ScanState, BlockKind, u64)> {
-        // Construction's refusals come first; the census's own refusal after.
+    /// The state of the accepted blob. Construction's refusals come first, then a
+    /// timestamp that does not fit, then a coordinate.
+    fn finish(mut self) -> Result<ScanState> {
         if let Some(e) = self.timestamp_error {
             return Err(e);
         }
-        let kind = classify_block(
-            scan.kinds.has(ElementKind::Node),
-            scan.kinds.has(ElementKind::Way),
-            scan.kinds.has(ElementKind::Relation),
-        );
-        Ok((self.state, kind, scan.element_count))
+        let granularity = i64::from(self.fields.granularity);
+        let lat = self.lats.nano_range(self.fields.lat_offset, granularity)?;
+        let lon = self.lons.nano_range(self.fields.lon_offset, granularity)?;
+        // Both or neither: every node has both.
+        if let (Some((min_lat_nano, max_lat_nano)), Some((min_lon_nano, max_lon_nano))) = (lat, lon)
+        {
+            self.state.widen_bounds(Some(NodeBounds {
+                min_lat_nano,
+                max_lat_nano,
+                min_lon_nano,
+                max_lon_nano,
+            }));
+        }
+        Ok(self.state)
     }
 
     /// Whether a tag pair's two string indices both fall inside the table:
@@ -120,16 +132,12 @@ impl InspectProjection {
         }
     }
 
-    fn nano(&self, offset: i64, raw: i64) -> i64 {
-        offset.wrapping_add(i64::from(self.fields.granularity).wrapping_mul(raw))
-    }
-
     /// One plain element's metadata census, as `Info` reads it.
     fn census_info(&mut self, info: Option<&WireInfo>) {
-        let Some(ext) = self.state.extended.as_mut() else {
+        let collect = self.collect;
+        if !collect.check_timestamps {
             return;
-        };
-        ext.metadata.total += u64::from(self.need.collects_metadata());
+        }
         let Some(i) = info else {
             return;
         };
@@ -145,27 +153,15 @@ impl InspectProjection {
                 0
             }
         };
-        let named_user = || {
-            self.users
-                .as_ref()
-                .is_some_and(|users| i.user_sid.is_some_and(|sid| users.names(sid)))
-        };
-        match self.need {
-            Extended => count_metadata(
-                ext,
-                i.version.unwrap_or(0),
-                millis,
-                i.changeset.unwrap_or(0),
-                i.uid.unwrap_or(0),
-                named_user(),
-            ),
-            Timestamps => ext.record_timestamp(millis),
-            TimestampCoverage => ext.metadata.has_timestamp += u64::from(millis != 0),
-            Versions => ext.metadata.has_version += u64::from(i.version.unwrap_or(0) >= 1),
-            Changesets => ext.metadata.has_changeset += u64::from(i.changeset.unwrap_or(0) > 0),
-            Uids => ext.metadata.has_uid += u64::from(i.uid.unwrap_or(0) > 0),
-            Users => ext.metadata.has_user += u64::from(named_user()),
-            _ => {}
+        let census = &mut self.state.census;
+        if collect.timestamps {
+            census.record_timestamp(millis);
+        }
+        census.with_version += u64::from(collect.versions && i.version.unwrap_or(0) >= 1);
+        census.with_changeset += u64::from(collect.changesets && i.changeset.unwrap_or(0) > 0);
+        census.with_uid += u64::from(collect.uids && i.uid.unwrap_or(0) > 0);
+        if let Some(users) = &self.users {
+            census.with_user += u64::from(i.user_sid.is_some_and(|sid| users.names(sid)));
         }
     }
 
@@ -198,43 +194,38 @@ impl InspectProjection {
 
     fn dense_census(&mut self, info: &WireDenseInfo<'_>, ids: usize) {
         self.dense_timestamp_claims(info, ids);
-        let Some(ext) = self.state.extended.as_mut() else {
-            return;
-        };
-        let m = &mut ext.metadata;
-        if matches!(self.need, Extended | Versions) {
-            m.has_version += PackedInt32Iter::new(info.version_data)
+        let collect = self.collect;
+        let census = &mut self.state.census;
+        if collect.versions {
+            census.with_version += PackedInt32Iter::new(info.version_data)
                 .take(ids)
                 .filter(|&v| v >= 1)
                 .count() as u64;
         }
-        if matches!(self.need, Extended | Changesets) {
+        if collect.changesets {
             let mut changeset: i64 = 0;
             for delta in PackedSint64Iter::new(info.changeset_data).take(ids) {
                 changeset = changeset.wrapping_add(delta);
-                m.has_changeset += u64::from(changeset > 0);
+                census.with_changeset += u64::from(changeset > 0);
             }
         }
-        if matches!(self.need, Extended | Uids) {
+        if collect.uids {
             let mut uid: i32 = 0;
             for delta in PackedSint32Iter::new(info.uid_data).take(ids) {
                 uid = uid.wrapping_add(delta);
-                m.has_uid += u64::from(uid > 0);
+                census.with_uid += u64::from(uid > 0);
             }
         }
         if let Some(users) = &self.users {
             let mut sid: i32 = 0;
             for delta in PackedSint32Iter::new(info.user_sid_data).take(ids) {
                 sid = sid.wrapping_add(delta);
-                m.has_user += u64::from(users.names(sid));
+                census.with_user += u64::from(users.names(sid));
             }
         }
     }
 
     fn dense_timestamp_claims(&mut self, info: &WireDenseInfo<'_>, ids: usize) {
-        let Some(ext) = self.state.extended.as_mut() else {
-            return;
-        };
         let date_granularity = i64::from(self.fields.date_granularity);
         let mut timestamp: i64 = 0;
         // The delta sum wraps, as every reader reconstructs it (the writer
@@ -248,62 +239,19 @@ impl InspectProjection {
                 }
                 continue;
             };
-            match self.need {
-                Extended | Timestamps => ext.record_timestamp(millis),
-                TimestampCoverage => ext.metadata.has_timestamp += u64::from(millis != 0),
-                _ => {}
+            if self.collect.timestamps {
+                self.state.census.record_timestamp(millis);
             }
         }
     }
+}
 
-    fn dense_bounds(&mut self, dense: &WireDenseNodes<'_>, ids: usize) {
-        // Each coordinate is scaled before its extremum: raw extrema do not
-        // survive wrapping or a negative granularity.
-        let (lat_offset, lon_offset) = (self.fields.lat_offset, self.fields.lon_offset);
-        let mut lat_range = (i64::MAX, i64::MIN);
-        let mut raw: i64 = 0;
-        for delta in PackedSint64Iter::new(dense.lat_data).take(ids) {
-            raw = raw.wrapping_add(delta);
-            let nano = self.nano(lat_offset, raw);
-            lat_range = (lat_range.0.min(nano), lat_range.1.max(nano));
-        }
-        let mut lon_range = (i64::MAX, i64::MIN);
-        raw = 0;
-        for delta in PackedSint64Iter::new(dense.lon_data).take(ids) {
-            raw = raw.wrapping_add(delta);
-            let nano = self.nano(lon_offset, raw);
-            lon_range = (lon_range.0.min(nano), lon_range.1.max(nano));
-        }
-        if ids > 0
-            && let Some(ext) = self.state.extended.as_mut()
-        {
-            let bb = &mut ext.data_bbox;
-            bb.min_lat = bb.min_lat.min(lat_range.0);
-            bb.max_lat = bb.max_lat.max(lat_range.1);
-            bb.min_lon = bb.min_lon.min(lon_range.0);
-            bb.max_lon = bb.max_lon.max(lon_range.1);
-        }
-    }
-
-    fn observe_negative_id(&mut self, id: i64) {
-        if self.need == NegativeIds
-            && let Some(ext) = self.state.extended.as_mut()
-        {
-            ext.has_negative_ids |= id < 0;
-        }
-    }
-
-    fn dense_negative_ids(&mut self, id_data: &[u8], ids: usize) {
-        if self.need == NegativeIds
-            && let Some(ext) = self.state.extended.as_mut()
-            && !ext.has_negative_ids
-        {
-            let mut id: i64 = 0;
-            ext.has_negative_ids = PackedSint64Iter::new(id_data).take(ids).any(|delta| {
-                id = id.wrapping_add(delta);
-                id < 0
-            });
-        }
+/// Widen `span` by a dense group's coordinates of one axis.
+fn widen_dense(span: &mut RawSpan, deltas: &[u8], ids: usize) {
+    let mut raw: i64 = 0;
+    for delta in PackedSint64Iter::new(deltas).take(ids) {
+        raw = raw.wrapping_add(delta);
+        span.widen(raw);
     }
 }
 
@@ -314,91 +262,69 @@ impl GroupProjection for InspectProjection {
     }
 
     fn node(&mut self, node: &WireNode<'_>, info: Option<&WireInfo>) {
-        self.state.node_count += 1;
-        self.observe_negative_id(node.id);
-        if matches!(self.need, Header | Scan | Extended)
-            && self.first_tag_resolves(node.keys_data, node.vals_data)
-        {
-            self.state.tagged_node_count += 1;
+        self.state.nodes += 1;
+        if self.collect.tagged && self.first_tag_resolves(node.keys_data, node.vals_data) {
+            self.state.tagged_nodes += 1;
         }
-        if self.state.node_ids.is_some() {
+        if self.collect.ids {
             self.plain_ids.update(node.id);
         }
-        if matches!(self.need, Extended | Bounds) {
-            let lat = self.nano(self.fields.lat_offset, node.lat);
-            let lon = self.nano(self.fields.lon_offset, node.lon);
-            if let Some(ext) = self.state.extended.as_mut() {
-                ext.data_bbox.update(lat, lon);
-            }
+        if self.collect.bounds {
+            self.lats.widen(node.lat);
+            self.lons.widen(node.lon);
         }
         self.census_info(info);
     }
 
-    fn way(&mut self, way: &WireWay<'_>, info: Option<&WireInfo>, _: usize) {
-        self.state.way_count += 1;
-        self.observe_negative_id(way.id);
-        if let Some(ids) = self.state.way_ids.as_mut() {
-            ids.update(way.id);
+    fn way(&mut self, way: &WireWay<'_>, info: Option<&WireInfo>, refs: usize) {
+        self.state.ways += 1;
+        if self.collect.ids {
+            self.state.way_ids.update(way.id);
         }
-        if let Some(stats) = self.state.loc_stats.as_mut() {
-            // `node_locations()` zips the lat and lon arrays, which
-            // validation made equal (or both empty).
-            #[allow(clippy::cast_possible_truncation)]
-            let count = PackedSint64Iter::new(way.lat_data).count() as u32;
-            if count > 0 {
-                stats.with_locations += 1;
-                *stats.coord_counts.entry(count).or_default() += 1;
-            } else {
-                stats.without_locations += 1;
-            }
+        if self.collect.way_locations {
+            // Validation made sure that a way has as many as references, or none.
+            let count = if way.lat_data.is_empty() { 0 } else { refs };
+            self.state.add_way_locations(count);
         }
         self.census_info(info);
     }
 
     fn relation(&mut self, relation: &WireRelation<'_>, info: Option<&WireInfo>) {
-        self.state.relation_count += 1;
-        self.observe_negative_id(relation.id);
-        if let Some(ids) = self.state.relation_ids.as_mut() {
-            ids.update(relation.id);
+        self.state.relations += 1;
+        if self.collect.ids {
+            self.state.relation_ids.update(relation.id);
         }
         self.census_info(info);
     }
 
     fn dense(&mut self, dense: &WireDenseNodes<'_>, ids: usize, info: Option<&WireDenseInfo<'_>>) {
-        self.state.node_count += ids as u64;
-        self.dense_negative_ids(dense.id_data, ids);
-        if matches!(self.need, Header | Scan | Extended) {
-            self.state.tagged_node_count += self.tagged_dense(dense.keys_vals_data);
+        self.state.nodes += ids as u64;
+        if self.collect.tagged {
+            self.state.tagged_nodes += self.tagged_dense(dense.keys_vals_data);
         }
-        if self.state.node_ids.is_some() {
+        if self.collect.ids {
             let mut id: i64 = 0;
             for delta in PackedSint64Iter::new(dense.id_data).take(ids) {
                 id = id.wrapping_add(delta);
                 self.dense_ids.update(id);
             }
         }
-        if matches!(self.need, Extended | Bounds) {
-            self.dense_bounds(dense, ids);
+        if self.collect.bounds {
+            widen_dense(&mut self.lats, dense.lat_data, ids);
+            widen_dense(&mut self.lons, dense.lon_data, ids);
         }
-        if self.need.collects_metadata()
-            && let Some(ext) = self.state.extended.as_mut()
-        {
-            ext.metadata.total += ids as u64;
-        }
-        if self.need.validates_timestamps()
+        if self.collect.check_timestamps
             && let Some(info) = info
         {
             self.dense_census(info, ids);
         }
     }
 
-    fn group_end(&mut self, kinds: crate::element_kind::ElementKindSet) {
-        if matches!(self.need, Header | Scan | Extended | OrderedIds) {
+    fn group_end(&mut self, kinds: ElementKindSet) {
+        if self.collect.ids {
             self.state.kind_order.group(kinds);
-        }
-        if let Some(ids) = self.state.node_ids.as_mut() {
-            ids.append(&self.dense_ids);
-            ids.append(&self.plain_ids);
+            self.state.node_ids.append(&self.dense_ids);
+            self.state.node_ids.append(&self.plain_ids);
         }
     }
 }
@@ -413,126 +339,103 @@ impl GroupProjection for InspectProjection {
 )]
 mod tests {
     use crate::block_builder::{BlockBuilder, MemberData, Metadata};
+    use crate::commands::inspect::keys::InspectGetKey;
     use crate::commands::inspect::scan::scan_block;
-    use crate::commands::inspect::types::{BlockKind, ScanState, TypeIdRange};
+    use crate::commands::inspect::types::{Collect, ScanState, TypeIdRange};
+    use crate::element_kind::ElementKindSet;
     use crate::{MemberId, PrimitiveBlock};
 
-    fn scan_block_buffer(
-        buffer: crate::read::block::BlockBuffer<'_>,
-        ids: bool,
-        locs: bool,
-        need: super::InspectGetNeed,
-    ) -> crate::Result<(ScanState, BlockKind, u64)> {
-        let (projection, accepted) = buffer
-            .project(|fields, st| super::InspectProjection::new(*fields, st, ids, locs, need))?;
-        projection.finish(*accepted.scan())
+    /// The plan of a scan that collects everything.
+    fn everything() -> Collect {
+        Collect {
+            tagged: true,
+            ids: true,
+            way_locations: true,
+            bounds: true,
+            ..Collect::default()
+        }
+        .with_all_metadata(true)
     }
 
     /// The projection scan of `bytes` as the decode workers run it, on a
     /// claimless buffer.
-    fn scan_block_bytes(
-        bytes: &[u8],
-        st: &mut Vec<(u32, u32)>,
-        gr: &mut Vec<(u32, u32)>,
-        ids: bool,
-        locs: bool,
-        ext: bool,
-    ) -> crate::Result<((ScanState, BlockKind, u64), ())> {
-        let buffer = crate::read::block::BlockBuffer::new(bytes.to_vec(), None, st, gr, None);
-        let need = if ext { super::Extended } else { super::Scan };
-        scan_block_buffer(buffer, ids, locs, need).map(|scan| (scan, ()))
+    fn scan(bytes: &[u8], collect: Collect) -> crate::Result<(ScanState, ElementKindSet, u64)> {
+        let (mut st, mut gr) = (Vec::new(), Vec::new());
+        let buffer =
+            crate::read::block::BlockBuffer::new(bytes.to_vec(), None, &mut st, &mut gr, None);
+        let (projection, accepted) =
+            buffer.project(|fields, st| super::InspectProjection::new(*fields, st, collect))?;
+        let scan = *accepted.scan();
+        Ok((projection.finish()?, scan.kinds, scan.element_count))
     }
 
-    fn range(r: Option<&TypeIdRange>) -> String {
-        r.map_or_else(String::new, |r| {
-            format!(
-                "{} {} {:?} {} {} {} {:?}",
-                r.min_id,
-                r.max_id,
-                r.monotonic(),
-                r.canonical(),
-                r.count,
-                r.has_data(),
-                r.bounds()
-            )
-        })
+    fn range(r: &TypeIdRange) -> String {
+        format!("{:?} {} {:?}", r.range(), r.canonical(), r.bounds())
     }
 
     /// Every statistic a scan produces, as one comparable string.
-    fn fingerprint(state: &ScanState, kind: BlockKind, elements: u64) -> String {
-        let mut s = format!(
-            "{kind:?} {elements} n{} t{} w{} r{} ids[{}|{}|{}]",
-            state.node_count,
-            state.tagged_node_count,
-            state.way_count,
-            state.relation_count,
-            range(state.node_ids.as_ref()),
-            range(state.way_ids.as_ref()),
-            range(state.relation_ids.as_ref()),
-        );
-        if let Some(l) = &state.loc_stats {
-            s += &format!(
-                " loc {} {} {:?}",
-                l.with_locations, l.without_locations, l.coord_counts
-            );
-        }
-        if let Some(e) = &state.extended {
-            let m = &e.metadata;
-            let b = &e.data_bbox;
-            s += &format!(
-                " ext ts {} {} bbox {} {} {} {} meta {} {} {} {} {} {}",
-                e.min_timestamp,
-                e.max_timestamp,
-                b.min_lat,
-                b.max_lat,
-                b.min_lon,
-                b.max_lon,
-                m.total,
-                m.has_version,
-                m.has_timestamp,
-                m.has_changeset,
-                m.has_uid,
-                m.has_user
-            );
-        }
-        s
+    fn fingerprint(state: &mut ScanState, kinds: ElementKindSet, elements: u64) -> String {
+        let locations = state.take_locations_per_way();
+        format!(
+            "{kinds:?} {elements} n{} t{} w{} r{} ids[{}|{}|{}] ordered {} census {:?} \
+             bounds {:?} locations {:?}",
+            state.nodes,
+            state.tagged_nodes,
+            state.ways,
+            state.relations,
+            range(&state.node_ids),
+            range(&state.way_ids),
+            range(&state.relation_ids),
+            state.kind_order.is_ordered(),
+            state.census.summary(),
+            state.bounds,
+            locations,
+        )
     }
 
     /// The projection scan's answer for `bytes` against building the block
-    /// and walking its elements (whose census refuses an overflowing
-    /// timestamp scaling, under `--extended` only): the same refusal
-    /// message, or the same statistics in every mode.
+    /// and walking its elements (which refuses a timestamp or a coordinate that
+    /// does not fit where the plan reads them): the same refusal
+    /// message, or the same statistics under every plan.
     fn assert_same(bytes: &[u8], what: &str) {
         let block = PrimitiveBlock::from_vec(bytes.to_vec());
-        for (ids, locs, ext) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
+        let none = Collect::default();
+        for collect in [
+            none,
+            Collect {
+                tagged: true,
+                ids: true,
+                ..none
+            },
+            Collect {
+                bounds: true,
+                ..none
+            },
+            Collect {
+                way_locations: true,
+                ..none
+            },
+            none.with_all_metadata(true),
+            everything(),
         ] {
-            let (mut st, mut gr) = (Vec::new(), Vec::new());
-            let scanned = scan_block_bytes(bytes, &mut st, &mut gr, ids, locs, ext);
-            let mut expected = ScanState::new(ids, locs, ext);
-            // Construction's refusal, else the walk's census refusal.
-            let oracle: Result<(BlockKind, u64), String> = match &block {
-                Ok(b) => match scan_block(b, &mut expected) {
-                    Ok(walked) => Ok(walked),
-                    Err(e) => Err(e.to_string()),
-                },
-                Err(e) => Err(e.to_string()),
+            let mut expected = ScanState::new();
+            // Construction's refusal, else the walk's.
+            let oracle = match &block {
+                Ok(b) => scan_block(b, collect, &mut expected),
+                Err(e) => Err(e.clone()),
             };
-            match (oracle, scanned) {
-                (Err(a), Err(b)) => assert_eq!(a, b.to_string(), "{what}"),
-                (Ok((ekind, eelements)), Ok(((state, kind, elements), _))) => {
+            match (oracle, scan(bytes, collect)) {
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{what}, {collect:?}"),
+                (Ok((ekinds, eelements)), Ok((mut state, kinds, elements))) => {
                     assert_eq!(
-                        fingerprint(&state, kind, elements),
-                        fingerprint(&expected, ekind, eelements),
-                        "{what}, modes {ids} {locs} {ext}"
+                        fingerprint(&mut state, kinds, elements),
+                        fingerprint(&mut expected, ekinds, eelements),
+                        "{what}, {collect:?}"
                     );
                 }
                 (Ok(_), Err(e)) => panic!("{what}: the scan refused a valid block: {e}"),
                 (Err(e), Ok(_)) => {
-                    panic!("{what}: the scan accepted a block construction refuses: {e}")
+                    panic!("{what}: the scan accepted a block the walk refuses: {e}")
                 }
             }
         }
@@ -754,63 +657,52 @@ mod tests {
         let ways = encode(&|b| b.add_way(1, [], &[1, 2], None));
         for (first, second, ordered) in [(&nodes, &ways, true), (&ways, &nodes, false)] {
             let bytes = [first.as_slice(), groups_of(second).as_slice()].concat();
-            let (mut st, mut gr) = (Vec::new(), Vec::new());
-            let ((state, kind, elements), ()) =
-                scan_block_bytes(&bytes, &mut st, &mut gr, false, false, true).unwrap();
-            assert_eq!((kind, elements), (BlockKind::Mixed, 3));
+            let (state, kinds, elements) = scan(&bytes, everything()).unwrap();
+            assert_eq!((kinds.len(), elements), (2, 3));
             assert_eq!(state.kind_order.is_ordered(), ordered);
         }
     }
 
-    fn project_need(bytes: &[u8], need: super::InspectGetNeed) -> crate::Result<ScanState> {
-        let (mut st, mut gr) = (Vec::new(), Vec::new());
-        let buffer =
-            crate::read::block::BlockBuffer::new(bytes.to_vec(), None, &mut st, &mut gr, None);
-        scan_block_buffer(buffer, false, false, need).map(|(state, _, _)| state)
-    }
-
+    /// A plan for one key reads nothing else.
     #[test]
     fn timestamp_projection_skips_other_collectors() {
+        let timestamps = InspectGetKey::DataTimestampFirst.collect();
         for (label, bytes) in fixtures().into_iter().chain(wire_fixtures()) {
-            let expected = project_need(&bytes, super::Extended)
-                .unwrap()
-                .extended
-                .unwrap();
-            let timestamps = project_need(&bytes, super::Timestamps).unwrap();
-            assert!(timestamps.node_ids.is_none(), "{label}");
-            assert_eq!(timestamps.tagged_node_count, 0, "{label}");
-            let actual = timestamps.extended.unwrap();
-            assert!(!actual.data_bbox.has_data(), "{label}");
-            assert_eq!(actual.min_timestamp, expected.min_timestamp, "{label}");
-            assert_eq!(actual.max_timestamp, expected.max_timestamp, "{label}");
-            assert_eq!(
-                actual.has_timestamps(),
-                expected.has_timestamps(),
-                "{label}"
-            );
-            assert_eq!(actual.metadata.has_version, 0, "{label}");
-            assert_eq!(actual.metadata.has_user, 0, "{label}");
+            let full = scan(&bytes, everything()).unwrap().0.census.summary();
+            let (state, ..) = scan(&bytes, timestamps).unwrap();
+            assert!(state.node_ids.range().is_none(), "{label}");
+            assert_eq!((state.tagged_nodes, state.bounds), (0, None), "{label}");
+            let census = state.census.summary();
+            assert_eq!(census.timestamps, full.timestamps, "{label}");
+            assert_eq!(census.with_timestamp, full.with_timestamp, "{label}");
+            let others = [
+                census.with_version,
+                census.with_changeset,
+                census.with_uid,
+                census.with_user,
+            ];
+            assert_eq!(others, [0; 4], "{label}");
         }
     }
 
-    /// The extended census scan of `bytes`: its refusal message, or its
+    /// The full census of `bytes`: its refusal message, or its
     /// timestamp coverage and range.
-    fn census(bytes: &[u8]) -> Result<(u64, i64, i64), String> {
-        let (mut st, mut gr) = (Vec::new(), Vec::new());
-        match scan_block_bytes(bytes, &mut st, &mut gr, false, false, true) {
-            Ok(((state, _, _), ())) => {
-                let e = state.extended.unwrap();
-                Ok((e.metadata.has_timestamp, e.min_timestamp, e.max_timestamp))
-            }
-            Err(e) => Err(e.to_string()),
-        }
+    fn census(bytes: &[u8]) -> Result<(u64, Option<(i64, i64)>), String> {
+        let census = match scan(bytes, everything()) {
+            Ok((state, ..)) => state.census.summary(),
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok((
+            census.with_timestamp,
+            census.timestamps.map(|range| (range.min, range.max)),
+        ))
     }
 
     /// A timestamp whose millisecond scaling overflows refuses the census,
     /// plain or dense, including a versionless dense slot whose wrapped
     /// product is exactly 0 (raw 2^61 at granularity 1000), which the
     /// wrapping census silently left out of the coverage. Without
-    /// `--extended` nothing reads the timestamp and the blob is accepted.
+    /// the metadata nothing reads the timestamp and the blob is accepted.
     #[test]
     fn overflowing_timestamp_scaling_refuses_the_census() {
         let plain = block(
@@ -841,18 +733,23 @@ mod tests {
         let dense = builder.take().unwrap().unwrap().to_vec();
         for (what, bytes) in [("plain", plain), ("dense versionless wrap to 0", dense)] {
             let refusal = census(&bytes).expect_err(what);
-            for need in [super::Timestamps, super::Bounds, super::Versions] {
-                match project_need(&bytes, need) {
-                    Err(e) => assert_eq!(e.to_string(), refusal, "{what} {need:?}"),
-                    Ok(_) => panic!("{what} {need:?} accepted an overflowing timestamp"),
+            for key in [
+                InspectGetKey::DataTimestampFirst,
+                InspectGetKey::DataBbox,
+                InspectGetKey::DataCountNodes,
+                InspectGetKey::MetadataAllObjectsVersion,
+            ] {
+                match scan(&bytes, key.collect()) {
+                    Err(e) => assert_eq!(e.to_string(), refusal, "{what} {key:?}"),
+                    Ok(_) => panic!("{what} {key:?} accepted an overflowing timestamp"),
                 }
             }
             assert!(
                 refusal.contains("overflows i64 milliseconds"),
                 "{what}: {refusal}"
             );
-            let (mut st, mut gr) = (Vec::new(), Vec::new());
-            assert!(scan_block_bytes(&bytes, &mut st, &mut gr, true, true, false).is_ok());
+            let without = everything().with_all_metadata(false);
+            assert!(scan(&bytes, without).is_ok());
             assert_same(&bytes, what);
         }
     }
@@ -869,37 +766,108 @@ mod tests {
             )],
         );
         crate::read::wire_fixtures::field_varint(&mut bytes, 18, 1);
-        assert_eq!(census(&bytes), Ok((1, i64::MAX, i64::MAX)));
-        let (mut st, mut gr) = (Vec::new(), Vec::new());
-        let ((state, _, _), ()) =
-            scan_block_bytes(&bytes, &mut st, &mut gr, false, false, true).unwrap();
-        assert!(
-            state.extended.unwrap().has_timestamps(),
-            "the report keeps the range"
-        );
+        assert_eq!(census(&bytes), Ok((1, Some((i64::MAX, i64::MAX)))));
         assert_same(&bytes, "i64::MAX at granularity 1");
     }
 
+    /// A block with one packed and one plain node at raw latitudes `raws`, under a
+    /// granularity and a latitude offset.
+    fn positioned(raws: [i64; 2], granularity: i64, lat_offset: i64) -> Vec<u8> {
+        #[allow(clippy::cast_sign_loss)]
+        let wire = |v: i64| v as u64;
+        let mut bytes = block(
+            &[""],
+            &[(
+                vec![plain_node(1, raws[0], 0, &[], None)],
+                Some(dense(&[(2, raws[1], 0)], &[])),
+            )],
+        );
+        crate::read::wire_fixtures::field_varint(&mut bytes, 17, wire(granularity));
+        crate::read::wire_fixtures::field_varint(&mut bytes, 19, wire(lat_offset));
+        bytes
+    }
+
+    /// The box is exact below 10^-7 degrees, spans packed and plain nodes, and
+    /// takes a negative granularity.
+    #[test]
+    fn bounds_are_exact_nanodegrees() {
+        for (granularity, offset, expected) in [
+            (1, 7, (-3 + 7, 250 + 7)),
+            (-1, 0, (-250, 3)),
+            (0, 42, (42, 42)),
+        ] {
+            let bytes = positioned([250, -3], granularity, offset);
+            let bounds = scan(&bytes, everything()).unwrap().0.bounds.unwrap();
+            assert_eq!(
+                (bounds.min_lat_nano, bounds.max_lat_nano),
+                expected,
+                "granularity {granularity}"
+            );
+            assert_same(&bytes, "positioned");
+        }
+    }
+
+    /// A coordinate that does not fit 32 bits of 10^-7 degrees refuses the blob
+    /// where the box is asked for, on a packed or a plain node, and only there. A
+    /// timestamp that does not fit is reported first.
+    #[test]
+    fn a_coordinate_that_does_not_fit_refuses_the_bounds() {
+        let last = i64::from(i32::MAX);
+        for raws in [[last + 1, 0], [0, last + 1], [0, -last - 2]] {
+            let bytes = positioned(raws, 100, 0);
+            let bounds = InspectGetKey::DataBbox.collect();
+            let Err(err) = scan(&bytes, bounds) else {
+                panic!("{raws:?} was accepted");
+            };
+            assert!(err.to_string().contains("node coordinate"), "{err}");
+            let without = Collect {
+                bounds: false,
+                ..everything()
+            };
+            assert!(scan(&bytes, without).is_ok(), "{raws:?}");
+            assert_same(&bytes, "a coordinate that does not fit");
+        }
+        assert!(scan(&positioned([last, -last - 1], 100, 0), everything()).is_ok());
+
+        let both = block(
+            &["", "alice"],
+            &[(
+                vec![plain_node(
+                    1,
+                    last + 1,
+                    0,
+                    &[],
+                    Some([1, i64::MAX, 1, 1, 1]),
+                )],
+                None,
+            )],
+        );
+        let Err(err) = scan(&both, everything()) else {
+            panic!("both faults were accepted");
+        };
+        assert!(err.to_string().contains("milliseconds"), "{err}");
+        assert_same(&both, "both faults");
+    }
+
     /// Successive blobs joined by `ScanState::append` give one serial
-    /// scan's ID ranges, the projection's boundaries included.
+    /// scan's answer, the ID boundaries of the projection included.
     #[test]
     fn appended_blob_states_keep_their_boundaries() {
-        let (mut st, mut gr) = (Vec::new(), Vec::new());
-        let mut joined = ScanState::new(true, false, false);
-        let mut serial = ScanState::new(true, false, false);
+        let mut joined = ScanState::new();
+        let mut serial = ScanState::new();
         for (_, bytes) in wire_fixtures() {
-            let ((part, _, _), _) =
-                scan_block_bytes(&bytes, &mut st, &mut gr, true, false, false).unwrap();
-            joined.append(part);
-            scan_block(&PrimitiveBlock::from_vec(bytes).unwrap(), &mut serial).unwrap();
+            joined.append(scan(&bytes, everything()).unwrap().0);
+            let block = PrimitiveBlock::from_vec(bytes).unwrap();
+            scan_block(&block, everything(), &mut serial).unwrap();
         }
+        let none = ElementKindSet::default();
         assert_eq!(
-            fingerprint(&joined, BlockKind::Nodes, 0),
-            fingerprint(&serial, BlockKind::Nodes, 0)
+            fingerprint(&mut joined, none, 0),
+            fingerprint(&mut serial, none, 0)
         );
     }
 
-    /// Every single-byte change and every truncation of each fixture: the
+    /// Several changes of every byte and every truncation of each fixture: the
     /// scan refuses exactly what construction refuses, with the same
     /// message, and agrees on everything it accepts.
     #[test]

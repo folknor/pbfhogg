@@ -26,10 +26,6 @@ use crate::error::Result;
 ///
 /// Only the representation is bounded, not the geographic domain.
 ///
-/// The crate-private `*_wrapping` forms keep the old modular scaling for the
-/// one consumer documented to report what that walk reports (the bbox of
-/// `inspect --extended`).
-///
 /// Each type defines `lat_parts(&self)` / `lon_parts(&self)` returning
 /// `(offset, granularity, raw)`. `$e7_err` and `$nano_err` are the refusals.
 ///
@@ -96,23 +92,6 @@ macro_rules! impl_coordinate_conversions {
         #[inline]
         pub fn lon(&self) -> f64 {
             $crate::scan::node::nano_to_degrees(self.lon_parts())
-        }
-
-        /// The modular `i64` latitude every pre-checked reader returned.
-        /// Only for `inspect`, which reports what that walk reports.
-        #[inline]
-        #[allow(dead_code)]
-        pub(crate) fn nano_lat_wrapping(&self) -> i64 {
-            let (offset, granularity, raw) = self.lat_parts();
-            offset.wrapping_add(granularity.wrapping_mul(raw))
-        }
-
-        /// The longitude counterpart of [`nano_lat_wrapping`](Self::nano_lat_wrapping).
-        #[inline]
-        #[allow(dead_code)]
-        pub(crate) fn nano_lon_wrapping(&self) -> i64 {
-            let (offset, granularity, raw) = self.lon_parts();
-            offset.wrapping_add(granularity.wrapping_mul(raw))
         }
     };
 }
@@ -1135,7 +1114,6 @@ mod tests {
         );
         assert_eq!(past_i64.nano_lat_exact(), i128::from(i64::MAX) + 1);
         assert!(past_i64.lat() > 9.2e9);
-        assert_eq!(past_i64.nano_lat_wrapping(), i64::MIN);
         assert_eq!(past_i64.nano_lon().unwrap(), 1);
 
         // The BUG-class example: 429.4967296 degrees fits i64 but not i32 e7.

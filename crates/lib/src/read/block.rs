@@ -1230,8 +1230,9 @@ fn packed_uint32_count(data: &[u8], strings: usize) -> Result<usize> {
 /// perform: the node scanner in `scan/node.rs` (altw, apply-changes
 /// `--locations-on-ways`, and fused simple extract's raw-copy verification),
 /// the apply-changes way refresh in `refresh.rs` and
-/// [`ClassificationBlock::decode_dense_columns`]. `inspect --nodes` alone
-/// keeps the wrapping conversion, as a report of what the old walk read.
+/// [`ClassificationBlock::decode_dense_columns`]. The columnar decode, the node
+/// statistics and the box of `inspect::summarize` judge a whole group or blob by its
+/// lowest and highest raw value (`read::dense_coords`).
 /// They read granularity as this decoder does
 /// (any `int32`). The geographic domain is judged where a node coordinate is
 /// joined into an output way (the altw stores and the apply-changes
@@ -6284,7 +6285,7 @@ mod strict_validation_tests {
         // and lat_offset i64::MAX the scaled value runs past i64; the block
         // still constructs (values are not validated there, by policy), the
         // checked accessors of all three coordinate carriers refuse, and the
-        // exact and wrapping forms answer without panicking.
+        // exact form answers without panicking.
         let mut dense = len_field(1, &[2]);
         dense.extend(len_field(8, &[2]));
         dense.extend(len_field(9, &[0]));
@@ -6309,22 +6310,19 @@ mod strict_validation_tests {
             fn wire_refused<T>(result: &crate::Result<T>) -> bool {
                 matches!(result, Err(e) if matches!(e.kind(), crate::ErrorKind::WireFormat { .. }))
             }
-            let wrapped = i64::MAX.wrapping_add(100);
             let mut seen = 0;
             let exact = i128::from(i64::MAX) + 100;
             for element in block.elements() {
-                let (checked, e7, exact_lat, wrapping) = match element {
+                let (checked, e7, exact_lat) = match element {
                     super::Element::Node(node) => (
                         wire_refused(&node.nano_lat()),
                         wire_refused(&node.decimicro_lat()),
                         node.nano_lat_exact(),
-                        node.nano_lat_wrapping(),
                     ),
                     super::Element::DenseNode(node) => (
                         wire_refused(&node.nano_lat()),
                         wire_refused(&node.decimicro_lat()),
                         node.nano_lat_exact(),
-                        node.nano_lat_wrapping(),
                     ),
                     super::Element::Way(way) => {
                         let loc = way.node_locations().next().expect("one way location");
@@ -6332,14 +6330,12 @@ mod strict_validation_tests {
                             wire_refused(&loc.nano_lat()),
                             wire_refused(&loc.decimicro_lat()),
                             loc.nano_lat_exact(),
-                            loc.nano_lat_wrapping(),
                         )
                     }
                     super::Element::Relation(_) => continue,
                 };
                 assert!(checked && e7, "the checked accessors refuse");
                 assert_eq!(exact_lat, exact);
-                assert_eq!(wrapping, wrapped);
                 seen += 1;
             }
             assert_eq!(seen, 1);

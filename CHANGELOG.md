@@ -170,6 +170,20 @@
   gone: `total_bits_weighted`, `avg_bits()` and `bytes_per_block()`.
   `total_blocks` is `blocks()`.
   More fields can be added to the results without notice (`#[non_exhaustive]`).
+- `inspect::inspect` is two functions. `inspect::summarize` decodes the file and
+  counts, as `distrust_metadata` and `extended` did. `inspect::summarize_blob_indexes`
+  adds up what the blobs claim in their indexdata, and returns `None` if one has
+  none. Which one you get no longer depends on the file. The results have public
+  fields instead of printers. `show_blocks` is `list_blobs`, `show_id_ranges` is
+  `ids`, `show_locations` is `way_locations`, `extended` is `ids`, `metadata` and
+  `node_bounds`, and `direct_io` is `direct_reads`, in `SummarizeOptions` and
+  `SummarizeBlobIndexesOptions` instead of `InspectOptions`. `InspectReport`,
+  the keys of `inspect --get` and `inspect_header` are no longer
+  public API: `ElementReader::header` has the header.
+- `inspect --json` is `schema_version` 6: the block numbers in `blocks_detail` and
+  `ordering.segments_head` are the place of the block in the file, the header being
+  0. They counted only data blobs, which gives other numbers behind a frame of a
+  type that pbfhogg does not know. The text report has the same numbers.
 - `pbfhogg::degrade` is no longer public API. The command `degrade` stays.
 - `pbfhogg::write::WriteOptions` is gone: each operation has the settings that
   apply to it as fields of its own options. `backend` is an
@@ -195,7 +209,8 @@
   indexdata, sort, renumber, give ways the locations of their nodes, and
   change how many elements a blob holds.
 - An `inspect` library feature with a documented module, `pbfhogg::inspect`:
-  look at one element, count tags, measure how well the coordinates of nodes can
+  count what is in a PBF or add up what its indexdata claims, look at one element,
+  count tags, measure how well the coordinates of nodes can
   be packed, compute a digest that tells whether two PBFs hold the same, and
   check the order of a PBF, its references, its indexdata and the locations its
   ways carry.
@@ -232,6 +247,14 @@
   another one. For a file without nodes it prints
   the node count alone, without a range from 0 to 0. What it called the weighted
   average bit-width is now called the mean per block, which it always was.
+- `inspect --extended` refuses a file if a node has a coordinate that does not fit
+  a 32-bit integer of 10^-7 degrees, and so does `--get data.bbox`. The box could
+  have a wrong edge from such a coordinate.
+- `inspect` refuses a file whose blobs claim more elements than 64 bits can count,
+  instead of printing a wrong total, if it answers from their indexdata. `--anomalies`
+  compares very high counts exactly.
+- `inspect --get` for a header field that the file does not have, beside
+  `--extended` or `--locations`, says so. It said that the key is unknown.
 - An error of `inspect --show` about a blob that cannot be decoded says which
   blob of which file it is. A lookup that is cancelled before its end prints
   nothing.

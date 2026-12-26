@@ -2,6 +2,8 @@
 //!
 //! | To | Call | Command |
 //! |---|---|---|
+//! | count what is in a file, and learn how it is laid out | [`summarize`] | `inspect` |
+//! | add up what the blobs claim, without decoding them | [`summarize_blob_indexes`] | `inspect` |
 //! | look at one element | [`find_element`] | `inspect --show` |
 //! | count the tags | [`count_tags`] | `inspect tags` |
 //! | measure the coordinates of the nodes | [`measure_node_coordinates`] | `inspect --nodes` |
@@ -12,7 +14,9 @@
 //! | check what the blobs claim about themselves | [`check_blob_indexes`] | `check --index` |
 //! | check the locations that ways carry | [`check_way_locations`] | `check --locations` |
 //!
-//! The report of the command `inspect` has no documented function yet.
+//! The command `inspect` answers from [`summarize_blob_indexes`] where it can, and
+//! else from [`summarize`]. For the header alone no operation is needed:
+//! [`ElementReader::header`](crate::ElementReader::header) has it.
 //!
 //! # Calling an operation
 //!
@@ -44,7 +48,7 @@
 //! everything. That a file passes all of them does not mean that every field of
 //! every element can be decoded, or makes sense.
 //!
-//! To make several checks of one file, pin it once with
+//! To call several operations on one file, pin it once with
 //! [`PinnedInput::pin`](crate::read::input::PinnedInput::pin) and give each the
 //! pin, so that none of them reads another file that has taken its place.
 //! [`PinnedInput`](crate::read::input::PinnedInput) says how far that goes. It
@@ -53,7 +57,9 @@
 //! # Errors
 //!
 //! Every operation returns [`Error`](crate::Error), and lists the
-//! [`ErrorKind`](crate::ErrorKind)s that are its own. The others are:
+//! [`ErrorKind`](crate::ErrorKind)s that are its own. The others can come from any of
+//! them, as far as it does what they are about: an operation that decodes no
+//! elements does not find a broken one. They are:
 //!
 //! - [`Io`](crate::ErrorKind::Io): reading failed, or a thread could not be
 //!   started.
@@ -129,19 +135,26 @@ pub use crate::commands::check::verify_ids::{
 };
 pub use crate::commands::check::{CheckOutcome, StopReason, StoppedCheck};
 pub use crate::commands::digest::{Digest, DigestForm, DigestOptions, KindDigest, digest};
+pub use crate::commands::inspect::blob_indexes::{
+    BlobIndexEntry, BlobIndexSummary, BlobIndexTotals, ClaimedIdRange, SummarizeBlobIndexesOptions,
+    summarize_blob_indexes,
+};
 pub use crate::commands::inspect::find_element::{FindElementOptions, FoundElement, find_element};
 pub use crate::commands::inspect::node_stats::{
     AxisStats, CoordinateRange, MeasureNodeCoordinatesOptions, NodeCoordinateStats,
     measure_node_coordinates,
 };
+pub use crate::commands::inspect::summary::{
+    BlobOrder, BlobRun, BlobRunKind, BlobSummary, BlobTotals, FileSummary, IdRange, IdSummary,
+    MetadataSummary, NodeBounds, SummarizeOptions, TimestampRange, summarize,
+};
 pub use crate::commands::tags_count::{
     CountTagsOptions, TagCount, TagCountOrder, TagCounts, count_tags,
 };
 
-// The report of the command line's `inspect`, whose entry points are not designed yet.
+// The report that the command line prints, its keys, and the header read.
 #[doc(hidden)]
 pub use crate::commands::inspect::{
-    InspectGetKeyKind, InspectGetLookup, InspectGetNeed, InspectHeader, InspectOptions,
-    InspectReport, format_replication_timestamp, inspect, inspect_get_lookup, inspect_header,
-    inspect_with_get,
+    BlockDetail, InspectGetKey, InspectHeader, InspectReport, InspectRequest, inspect_get,
+    inspect_header, inspect_report,
 };

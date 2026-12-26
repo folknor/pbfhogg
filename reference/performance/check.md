@@ -1,5 +1,19 @@
 # Check
 
+## The checks as library operations (bygg, 2026-12-26, `828b0174` against `d1960a28`)
+
+`828b0174` gave the checks their reports, and the default routes a little more work
+for each blob: its place in the file is kept for the messages, and the walk asks a
+policy whether to believe its claims. Germany, 6 rounds, medians of the measured
+calls:
+
+| Bench | `d1960a28` | `828b0174` | Faster | Paired difference | Invocation |
+|---|---:|---:|---|---:|---|
+| `default-integrity` (`check`) | 1106.1 ms | 1104.8 ms | 3 of 6 | -2.0 ms | `87b2777c370b423da8d0ca53517f7d60` |
+| `index-integrity` (`check --index`) | 949.2 ms | 953.3 ms | 3 of 6 | -0.4 ms | `5dcfe0bc6bde4f8998b838a2a7c7a377` |
+
+No difference.
+
 ## Streamed passes advise their bodies (bygg, 2026-12-10, `65e8ffa8` against `821615c2`)
 
 The fix for the section below: `read::body_advice`, one optional adviser

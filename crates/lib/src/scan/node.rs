@@ -734,8 +734,8 @@ mod tests {
     }
 
     /// Exact scaling: an intermediate product past `i64` that the offset
-    /// cancels is accepted, at the value `transform_range` and the wrapping
-    /// accessors give, and truncates toward zero like the accessors.
+    /// cancels is accepted, at the value that arithmetic modulo 2^64 gives, and
+    /// truncates toward zero.
     #[test]
     fn scale_to_decimicro_is_exact_and_truncates_toward_zero() {
         let raw = 92_233_720_368_547_759_i64;
@@ -743,11 +743,11 @@ mod tests {
         assert!(100_i64.checked_mul(raw).is_none(), "product must overflow");
         // 100 * raw + offset = 100 nanodegrees = 1 decimicrodegree.
         assert_eq!(scale_to_decimicro(offset, 100, raw), Some(1));
-        // Wrapping arithmetic, as the accessors do, agrees.
+        // Wrapping arithmetic, as `dense_coords::decimicro` does it, agrees.
         assert_eq!(
             offset.wrapping_add(100_i64.wrapping_mul(raw)) / 100,
             1,
-            "accessor arithmetic"
+            "wrapping arithmetic"
         );
         // Negative cancellation with a nonzero remainder: -101 nano -> -1.
         let neg_raw = -92_233_720_368_547_759_i64;

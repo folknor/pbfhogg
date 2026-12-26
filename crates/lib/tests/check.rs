@@ -1810,16 +1810,9 @@ fn an_unsupported_required_feature_refuses_every_reader() {
         pbfhogg::inspect::check_blob_indexes(&bad, &opts, &crate::common::test_host()).map(drop),
         "check index",
     );
-    let opts = pbfhogg::inspect::InspectOptions {
-        show_blocks: false,
-        show_id_ranges: false,
-        show_locations: false,
-        extended: false,
-        distrust_metadata: false,
-        direct_io: false,
-    };
+    let opts = pbfhogg::inspect::InspectRequest::default();
     is_unsupported(
-        pbfhogg::inspect::inspect(&bad, &opts, &crate::common::test_host()).map(drop),
+        pbfhogg::inspect::inspect_report(&bad, &opts, &crate::common::test_host()).map(drop),
         "inspect",
     );
 

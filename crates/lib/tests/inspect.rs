@@ -2,6 +2,16 @@ use crate::common::{TestNode, TestRelation, TestWay, generate_nodes, write_multi
 use pbfhogg::block_builder::{self, BlockBuilder};
 use pbfhogg::writer::{Compression, PbfWriter};
 
+/// The value of an `inspect --get` key.
+fn get(
+    path: &std::path::Path,
+    key: &str,
+    request: &pbfhogg::inspect::InspectRequest,
+) -> pbfhogg::Result<Option<String>> {
+    let key = pbfhogg::inspect::InspectGetKey::parse(key).expect("a key that exists");
+    pbfhogg::inspect::inspect_get(path, key, request, &crate::common::test_host())
+}
+
 fn write_simple_pbf(path: &std::path::Path) {
     crate::common::write_test_pbf(
         path,
@@ -82,14 +92,11 @@ fn write_nodes_blocks(path: &std::path::Path, blocks: &[usize]) {
     writer.flush().expect("flush");
 }
 
-fn inspect_opts(show_id_ranges: bool, distrust_metadata: bool) -> pbfhogg::inspect::InspectOptions {
-    pbfhogg::inspect::InspectOptions {
-        show_blocks: false,
-        show_id_ranges,
-        show_locations: false,
-        extended: false,
-        distrust_metadata,
-        direct_io: false,
+fn inspect_opts(id_ranges: bool, distrust_blob_indexes: bool) -> pbfhogg::inspect::InspectRequest {
+    pbfhogg::inspect::InspectRequest {
+        id_ranges,
+        distrust_blob_indexes,
+        ..Default::default()
     }
 }
 
@@ -110,24 +117,24 @@ fn inspect_distrust_metadata_measures_instead_of_quoting_the_index() {
 
     // Honest file: both modes agree, which is the counterpart that keeps the
     // divergence below meaningful.
-    let quoted = pbfhogg::inspect::inspect(
+    let quoted = pbfhogg::inspect::inspect_report(
         &honest,
         &inspect_opts(false, false),
         &crate::common::test_host(),
     )
     .expect("inspect");
-    let measured = pbfhogg::inspect::inspect(
+    let measured = pbfhogg::inspect::inspect_report(
         &honest,
         &inspect_opts(false, true),
         &crate::common::test_host(),
     )
     .expect("inspect");
-    assert_eq!(quoted.to_json(None)["elements"]["nodes"], 3);
-    assert_eq!(measured.to_json(None)["elements"]["nodes"], 3);
+    assert_eq!(quoted.to_json()["elements"]["nodes"], 3);
+    assert_eq!(measured.to_json()["elements"]["nodes"], 3);
     // indexdata has no tag count: the fast path leaves it unmeasured (null),
     // the decode measures the fixture's one tagged node.
-    assert!(quoted.to_json(None)["elements"]["tagged_nodes"].is_null());
-    assert_eq!(measured.to_json(None)["elements"]["tagged_nodes"], 1);
+    assert!(quoted.to_json()["elements"]["tagged_nodes"].is_null());
+    assert_eq!(measured.to_json()["elements"]["tagged_nodes"], 1);
 
     // The node blob, frame 1 after the header, claims a million nodes more
     // than its three; its ID range stays true.
@@ -136,25 +143,25 @@ fn inspect_distrust_metadata_measures_instead_of_quoting_the_index() {
         crate::common::adversarial::forge_indexdata_range(&bytes, 1, 1, 3, Some(1_000_003));
     std::fs::write(&lying, forged).expect("write the lying file");
 
-    let quoted = pbfhogg::inspect::inspect(
+    let quoted = pbfhogg::inspect::inspect_report(
         &lying,
         &inspect_opts(false, false),
         &crate::common::test_host(),
     )
     .expect("inspect");
     assert_eq!(
-        quoted.to_json(None)["elements"]["nodes"],
+        quoted.to_json()["elements"]["nodes"],
         1_000_003_u64,
         "the default fast path reports the file's own inflated claim as a measurement"
     );
 
-    let measured = pbfhogg::inspect::inspect(
+    let measured = pbfhogg::inspect::inspect_report(
         &lying,
         &inspect_opts(false, true),
         &crate::common::test_host(),
     )
     .expect("inspect");
-    let json = measured.to_json(None);
+    let json = measured.to_json();
     assert_eq!(
         json["elements"]["nodes"], 3,
         "--distrust-metadata must decode and count, not read the index"
@@ -170,13 +177,13 @@ fn inspect_decoded_untagged_nodes_report_a_measured_zero() {
     let dir = crate::common::test_scratch();
     let input = dir.path().join("untagged.osm.pbf");
     write_nodes_blocks(&input, &[3]);
-    let measured = pbfhogg::inspect::inspect(
+    let measured = pbfhogg::inspect::inspect_report(
         &input,
         &inspect_opts(false, true),
         &crate::common::test_host(),
     )
     .expect("inspect");
-    assert_eq!(measured.to_json(None)["elements"]["tagged_nodes"], 0);
+    assert_eq!(measured.to_json()["elements"]["tagged_nodes"], 0);
 }
 
 fn write_indexed_simple_pbf(path: &std::path::Path) {
@@ -234,23 +241,16 @@ fn inspect_json_base() {
     let input = dir.path().join("generated.osm.pbf");
     write_simple_pbf(&input);
 
-    let report = pbfhogg::inspect::inspect(
+    let report = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: false,
-            show_id_ranges: false,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
-        },
+        &pbfhogg::inspect::InspectRequest::default(),
         &crate::common::test_host(),
     )
     .expect("inspect");
-    let json = report.to_json(None);
+    let json = report.to_json();
 
     // Schema version
-    assert_eq!(json["schema_version"], 5);
+    assert_eq!(json["schema_version"], 6);
 
     // File metadata
     assert!(
@@ -285,6 +285,7 @@ fn inspect_json_base() {
 
     // Ordering
     // generated.osm.pbf is canonical: one segment per kind, each listed whole.
+    // The header is blob 0.
     assert_eq!(json["ordering"]["standard"], true);
     assert_eq!(json["ordering"]["segment_count"], 3);
     let head = json["ordering"]["segments_head"]
@@ -298,7 +299,12 @@ fn inspect_json_base() {
     assert_eq!(head[0]["first_block"], 1);
     assert!(json["ordering"].get("sequence").is_none());
 
-    // Optional fields should be null when not requested
+    // Optional fields are there, and null when not requested
+    let keys = json.as_object().expect("an object");
+    for key in ["id_ranges", "blocks_detail", "locations"] {
+        assert!(keys.contains_key(key), "{key}");
+    }
+    assert!(!keys.contains_key("data") && !keys.contains_key("metadata"));
     assert!(json["id_ranges"].is_null());
     assert!(json["blocks_detail"].is_null());
     assert!(json["locations"].is_null());
@@ -310,20 +316,16 @@ fn inspect_json_with_id_ranges() {
     let input = dir.path().join("generated.osm.pbf");
     write_simple_pbf(&input);
 
-    let report = pbfhogg::inspect::inspect(
+    let report = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: false,
-            show_id_ranges: true,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
+        &pbfhogg::inspect::InspectRequest {
+            id_ranges: true,
+            ..Default::default()
         },
         &crate::common::test_host(),
     )
     .expect("inspect");
-    let json = report.to_json(None);
+    let json = report.to_json();
 
     // id_ranges should be an object, not null
     assert!(!json["id_ranges"].is_null());
@@ -349,20 +351,17 @@ fn inspect_json_with_id_ranges() {
     assert_eq!(rels["monotonic"], true);
 
     // Decoded, the order inside each blob is seen.
-    let decoded = pbfhogg::inspect::inspect(
+    let decoded = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: false,
-            show_id_ranges: true,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: true,
-            direct_io: false,
+        &pbfhogg::inspect::InspectRequest {
+            id_ranges: true,
+            distrust_blob_indexes: true,
+            ..Default::default()
         },
         &crate::common::test_host(),
     )
     .expect("inspect")
-    .to_json(None);
+    .to_json();
     for kind in ["nodes", "ways", "relations"] {
         assert_eq!(decoded["id_ranges"][kind]["monotonic"], true, "{kind}");
     }
@@ -374,20 +373,16 @@ fn inspect_json_with_blocks() {
     let input = dir.path().join("generated.osm.pbf");
     write_simple_pbf(&input);
 
-    let report = pbfhogg::inspect::inspect(
+    let report = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: true,
-            show_id_ranges: false,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
+        &pbfhogg::inspect::InspectRequest {
+            blocks: Some(pbfhogg::inspect::BlockDetail::All),
+            ..Default::default()
         },
         &crate::common::test_host(),
     )
     .expect("inspect");
-    let json = report.to_json(Some(0));
+    let json = report.to_json();
 
     // blocks_detail should be an array, not null
     assert!(json["blocks_detail"].is_array());
@@ -408,32 +403,37 @@ fn inspect_json_blocks_limit_honored() {
     let input = dir.path().join("generated.osm.pbf");
     write_simple_pbf(&input);
 
-    let report = pbfhogg::inspect::inspect(
+    let report = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: true,
-            show_id_ranges: false,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
+        &pbfhogg::inspect::InspectRequest {
+            blocks: Some(pbfhogg::inspect::BlockDetail::All),
+            ..Default::default()
         },
         &crate::common::test_host(),
     )
     .expect("inspect");
 
-    let json_all = report.to_json(Some(0));
+    let json_all = report.to_json();
     let total = json_all["blocks_detail"].as_array().expect("value").len();
 
-    // With limit=1, if total > 2, should get first 1 + last 1 = 2
-    if total > 2 {
-        let json_limited = report.to_json(Some(1));
-        let limited = json_limited["blocks_detail"]
-            .as_array()
-            .expect("value")
-            .len();
-        assert_eq!(limited, 2);
-    }
+    assert_eq!(total, 3, "one blob for each kind");
+
+    // One from each end.
+    let request = pbfhogg::inspect::InspectRequest {
+        blocks: Some(pbfhogg::inspect::BlockDetail::Ends(
+            std::num::NonZeroUsize::MIN,
+        )),
+        ..Default::default()
+    };
+    let limited = pbfhogg::inspect::inspect_report(&input, &request, &crate::common::test_host())
+        .expect("inspect")
+        .to_json();
+    let detail = limited["blocks_detail"].as_array().expect("value");
+    assert_eq!(detail.len(), 2);
+    assert_eq!(
+        (&detail[0]["type"], &detail[1]["type"]),
+        (&"nodes".into(), &"relations".into())
+    );
 }
 
 #[test]
@@ -442,20 +442,17 @@ fn inspect_json_combined_flags() {
     let input = dir.path().join("generated.osm.pbf");
     write_simple_pbf(&input);
 
-    let report = pbfhogg::inspect::inspect(
+    let report = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: true,
-            show_id_ranges: true,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
+        &pbfhogg::inspect::InspectRequest {
+            blocks: Some(pbfhogg::inspect::BlockDetail::All),
+            id_ranges: true,
+            ..Default::default()
         },
         &crate::common::test_host(),
     )
     .expect("inspect");
-    let json = report.to_json(Some(0));
+    let json = report.to_json();
 
     // All optional fields should be present
     assert!(!json["id_ranges"].is_null());
@@ -491,20 +488,16 @@ fn inspect_json_blocks_anomalies_only() {
     // Median=100, so the 10-element block is anomalously small (<50% of median).
     write_nodes_blocks(&input, &[100, 100, 10]);
 
-    let report = pbfhogg::inspect::inspect(
+    let report = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: true,
-            show_id_ranges: false,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
+        &pbfhogg::inspect::InspectRequest {
+            blocks: Some(pbfhogg::inspect::BlockDetail::Anomalies),
+            ..Default::default()
         },
         &crate::common::test_host(),
     )
     .expect("inspect");
-    let json = report.to_json_filtered(Some(0), true);
+    let json = report.to_json();
 
     assert!(json["anomalies_only"].as_bool().expect("bool"));
     assert!(json["blocks_detail"].is_array());
@@ -522,20 +515,16 @@ fn inspect_extended() {
     write_simple_pbf(&input);
 
     // extended=true forces full decode and collects timestamps, bbox, metadata
-    let report = pbfhogg::inspect::inspect(
+    let report = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: false,
-            show_id_ranges: false,
-            show_locations: false,
+        &pbfhogg::inspect::InspectRequest {
             extended: true,
-            distrust_metadata: false,
-            direct_io: false,
+            ..Default::default()
         },
         &crate::common::test_host(),
     )
     .expect("inspect");
-    let json = report.to_json(None);
+    let json = report.to_json();
 
     // Extended automatically enables id_ranges
     assert!(!json["id_ranges"].is_null());
@@ -585,9 +574,9 @@ fn inspect_extended_metadata_counts_values() {
     );
     let mut opts = inspect_opts(false, false);
     opts.extended = true;
-    let report =
-        pbfhogg::inspect::inspect(&input, &opts, &crate::common::test_host()).expect("inspect");
-    let json = report.to_json(None);
+    let report = pbfhogg::inspect::inspect_report(&input, &opts, &crate::common::test_host())
+        .expect("inspect");
+    let json = report.to_json();
     for field in ["version", "timestamp", "changeset", "uid", "user"] {
         let all = field == "version";
         assert_eq!(json["metadata"]["all_objects"][field], all, "all {field}");
@@ -597,11 +586,11 @@ fn inspect_extended_metadata_counts_values() {
         );
         let yes_no = |b: bool| Some(if b { "yes" } else { "no" }.to_string());
         assert_eq!(
-            report.get_value(&format!("metadata.all_objects.{field}")),
+            get(&input, &format!("metadata.all_objects.{field}"), &opts).expect("get"),
             yes_no(all)
         );
         assert_eq!(
-            report.get_value(&format!("metadata.some_objects.{field}")),
+            get(&input, &format!("metadata.some_objects.{field}"), &opts).expect("get"),
             yes_no(true)
         );
     }
@@ -609,8 +598,6 @@ fn inspect_extended_metadata_counts_values() {
 
 #[test]
 fn inspect_narrow_get_values_match_the_extended_report() {
-    use pbfhogg::inspect::{inspect, inspect_get_lookup, inspect_with_get};
-
     let dir = crate::common::test_scratch();
     let input = dir.path().join("get-values.osm.pbf");
     crate::common::write_test_pbf(
@@ -637,16 +624,16 @@ fn inspect_narrow_get_values_match_the_extended_report() {
         &[],
     );
 
-    let host = crate::common::test_host();
     let opts = inspect_opts(false, false);
     let mut extended_opts = inspect_opts(false, false);
     extended_opts.extended = true;
-    let extended = inspect(&input, &extended_opts, &host).expect("extended report");
 
     let compare = |key: &str| {
-        let get = inspect_get_lookup(key);
-        let narrow = inspect_with_get(&input, &opts, Some(get), &host).expect("get report");
-        assert_eq!(narrow.get_value(key), extended.get_value(key), "{key}");
+        assert_eq!(
+            get(&input, key, &opts).expect("narrow"),
+            get(&input, key, &extended_opts).expect("extended"),
+            "{key}"
+        );
     };
     for key in [
         "indexed",
@@ -676,32 +663,480 @@ fn inspect_get_value() {
     let input = dir.path().join("generated.osm.pbf");
     write_simple_pbf(&input);
 
-    let report = pbfhogg::inspect::inspect(
+    let mut request = inspect_opts(false, false);
+    for extended in [false, true] {
+        request.extended = extended;
+        let value = |key| get(&input, key, &request).expect("inspect");
+        assert_eq!(value("file.name").as_deref(), Some("generated.osm.pbf"));
+        assert_eq!(value("file.format").as_deref(), Some("PBF"));
+        assert_eq!(value("elements.total").as_deref(), Some("6"));
+        assert_eq!(value("elements.nodes").as_deref(), Some("3"));
+        assert_eq!(value("indexed").as_deref(), Some("true"));
+        assert_eq!(value("data.objects_ordered").as_deref(), Some("yes"));
+        // No node has metadata: no timestamp, which is not a missing value.
+        assert_eq!(value("data.timestamp.first").as_deref(), Some(""));
+        assert_eq!(value("metadata.all_objects.version").as_deref(), Some("no"));
+        // The header has no box, so there is no value.
+        assert_eq!(value("header.bbox"), None);
+    }
+
+    assert!(pbfhogg::inspect::InspectGetKey::parse("nonexistent.key").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// inspect::summarize and inspect::summarize_blob_indexes
+// ---------------------------------------------------------------------------
+
+use pbfhogg::inspect::{
+    BlobIndexSummary, BlobRunKind, FileSummary, SummarizeBlobIndexesOptions, SummarizeOptions,
+};
+
+fn summarize_all(input: &std::path::Path) -> FileSummary {
+    let options = SummarizeOptions {
+        list_blobs: true,
+        ids: true,
+        metadata: true,
+        node_bounds: true,
+        way_locations: true,
+        ..Default::default()
+    };
+    pbfhogg::inspect::summarize(input, &options, &crate::common::test_host()).expect("summarize")
+}
+
+fn summarize_claims(input: &std::path::Path) -> pbfhogg::Result<Option<BlobIndexSummary>> {
+    let options = SummarizeBlobIndexesOptions {
+        list_blobs: true,
+        ..Default::default()
+    };
+    pbfhogg::inspect::summarize_blob_indexes(input, &options, &crate::common::test_host())
+}
+
+/// The decode counts the elements, the walk adds up what the blobs claim. On an
+/// honest file they agree, and only the decode knows what claims cannot say.
+#[test]
+fn both_summaries_of_an_honest_file_agree() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    let counted = summarize_all(&input);
+    let claims = summarize_claims(&input)
+        .expect("walk")
+        .expect("every blob has indexdata");
+
+    assert_eq!((counted.nodes, counted.ways, counted.relations), (3, 2, 1));
+    assert_eq!((counted.tagged_nodes, counted.elements()), (1, 6));
+    assert_eq!((counted.blobs(), counted.indexed_blobs), (3, 3));
+    assert_eq!(claims.nodes.elements_claimed, 3);
+    assert_eq!(claims.ways.elements_claimed, 2);
+    assert_eq!(claims.relations.elements_claimed, 1);
+    assert_eq!((claims.elements_claimed(), claims.blobs()), (6, 3));
+    assert_eq!(claims.file_size, counted.file_size);
+
+    assert_eq!(claims.order_claimed, counted.blob_order);
+    assert!(counted.blob_order.is_standard());
+    let runs: Vec<_> = counted
+        .blob_order
+        .first_runs
+        .iter()
+        .map(|run| (run.kind, run.first_blob, run.last_blob))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            (BlobRunKind::Nodes, 1, 1),
+            (BlobRunKind::Ways, 2, 2),
+            (BlobRunKind::Relations, 3, 3),
+        ]
+    );
+
+    let ids = counted.ids.expect("asked for");
+    let nodes = ids.nodes.expect("there are nodes");
+    assert_eq!(
+        (nodes.min, nodes.max, nodes.strictly_ascending),
+        (1, 3, true)
+    );
+    assert!(ids.in_canonical_order && !ids.has_negative());
+    let claimed = claims.nodes.ids_claimed.expect("nodes are claimed");
+    assert_eq!((claimed.min, claimed.max), (1, 3));
+    assert_eq!(claimed.strictly_ascending, None, "three IDs in one blob");
+
+    let bounds = counted.node_bounds.expect("there are nodes");
+    assert_eq!(
+        (bounds.min_lat_nano, bounds.max_lat_nano),
+        (51_000_000_000, 53_000_000_000)
+    );
+    assert_eq!(
+        (bounds.min_lon_nano, bounds.max_lon_nano),
+        (-300_000_000, -100_000_000)
+    );
+    let metadata = counted.metadata.expect("asked for");
+    assert_eq!((metadata.with_version, metadata.timestamps), (0, None));
+    // Neither way carries locations.
+    let locations = counted.locations_per_way.expect("asked for");
+    assert_eq!(locations.into_iter().collect::<Vec<_>>(), [(0, 2)]);
+
+    let blobs = counted.blob_list.expect("asked for");
+    let entries = claims.blob_list.expect("asked for");
+    assert_eq!((blobs.len(), entries.len()), (3, 3));
+    for (blob, entry) in blobs.iter().zip(&entries) {
+        assert_eq!(blob.number, entry.number);
+        assert_eq!(blob.kinds.single(), Some(entry.kind_claimed));
+        assert_eq!(blob.elements, entry.elements_claimed);
+        assert_eq!(blob.frame_bytes, entry.frame_bytes);
+        assert_eq!(blob.body_bytes, entry.body_bytes);
+        assert!(blob.indexed && blob.body_bytes < blob.frame_bytes);
+    }
+}
+
+/// By default only the counts are there.
+#[test]
+fn summarize_gives_only_what_it_was_asked_for() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    let host = crate::common::test_host();
+    let summary = pbfhogg::inspect::summarize(&input, &Default::default(), &host).expect("ok");
+    assert_eq!((summary.elements(), summary.tagged_nodes), (6, 1));
+    assert!(summary.blob_list.is_none() && summary.ids.is_none());
+    assert!(summary.metadata.is_none() && summary.node_bounds.is_none());
+    assert!(summary.locations_per_way.is_none());
+}
+
+/// A blob without indexdata has no claims to add up, wherever it is. A file with
+/// only a header has no such blob. The decode takes them all.
+#[test]
+fn a_blob_without_indexdata_leaves_no_claims_to_summarize() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    let indexed = std::fs::read(&input).expect("read");
+    write_simple_unindexed(&input);
+    let unindexed = std::fs::read(&input).expect("read");
+    assert!(summarize_claims(&input).expect("walk").is_none());
+    assert_eq!(summarize_all(&input).indexed_blobs, 0);
+
+    // The data blobs of both files behind one header, in either order.
+    let header = first_frame_len(&indexed);
+    let other = &unindexed[first_frame_len(&unindexed)..];
+    for parts in [[&indexed[header..], other], [other, &indexed[header..]]] {
+        let bytes = [&indexed[..header], parts[0], parts[1]].concat();
+        std::fs::write(&input, bytes).expect("write");
+        assert!(summarize_claims(&input).expect("walk").is_none());
+        let summary = summarize_all(&input);
+        assert_eq!((summary.blobs(), summary.indexed_blobs), (6, 3));
+        assert_eq!(summary.elements(), 12);
+        assert!(!summary.blob_order.is_standard());
+    }
+
+    std::fs::write(&input, &indexed[..header]).expect("write");
+    let claims = summarize_claims(&input).expect("walk").expect("no blob");
+    assert_eq!((claims.blobs(), claims.elements_claimed()), (0, 0));
+    assert!(claims.nodes.ids_claimed.is_none() && claims.order_claimed.is_standard());
+    let summary = summarize_all(&input);
+    assert_eq!((summary.blobs(), summary.elements()), (0, 0));
+    assert_eq!(summary.node_bounds, None);
+}
+
+fn write_simple_unindexed(path: &std::path::Path) {
+    let way = TestWay {
+        id: 10,
+        refs: vec![1, 2],
+        tags: vec![],
+        meta: None,
+    };
+    let relation = TestRelation {
+        id: 100,
+        members: vec![],
+        tags: vec![],
+        meta: None,
+    };
+    let nodes = generate_nodes(4, 1);
+    crate::common::write_test_pbf_non_indexed(path, &nodes, &[way], &[relation]);
+}
+
+/// Claims whose sum does not fit are refused at the blob that makes it too large,
+/// but only for a file in which every blob claims something: else there are no
+/// claims to add up, and the command line decodes.
+#[test]
+fn claimed_counts_that_overflow_are_refused_once_every_blob_is_seen() {
+    use crate::common::adversarial::forge_indexdata_range;
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    let bytes = std::fs::read(&input).expect("read");
+    // The ways and the relation behind the nodes make the sum too large.
+    let forged = forge_indexdata_range(&bytes, 1, 1, 3, Some(u64::MAX));
+    std::fs::write(&input, &forged).expect("write");
+
+    let ways = crate::common::adversarial::locate_blobs(&forged)[2].frame_start;
+    let refusals = [
+        summarize_claims(&input).expect_err("the sum does not fit"),
+        get(&input, "elements.total", &Default::default()).expect_err("nor for a key"),
+    ];
+    for err in refusals {
+        assert!(
+            matches!(err.kind(), pbfhogg::ErrorKind::InvalidData { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.byte_offset(), Some(pbfhogg::ByteOffset(ways as u64)));
+    }
+    assert_eq!(
+        summarize_all(&input).elements(),
+        6,
+        "the decode asks no claim"
+    );
+
+    let plain = dir.path().join("plain.osm.pbf");
+    write_simple_unindexed(&plain);
+    let plain = std::fs::read(&plain).expect("read");
+    // Broken further on, that is the error.
+    let cut = &forged[..forged.len() - 1];
+    std::fs::write(&input, cut).expect("write");
+    let err = summarize_claims(&input).expect_err("the last blob is cut");
+    assert_ne!(
+        err.byte_offset(),
+        Some(pbfhogg::ByteOffset(ways as u64)),
+        "not the overflow: {err}"
+    );
+    // Claims that add up to exactly the maximum fit.
+    let most = forge_indexdata_range(&bytes, 1, 1, 3, Some(u64::MAX - 3));
+    std::fs::write(&input, most).expect("write");
+    let claims = summarize_claims(&input).expect("fits").expect("indexed");
+    assert_eq!(claims.elements_claimed(), u64::MAX);
+
+    let mixed = [&forged[..], &plain[first_frame_len(&plain)..]].concat();
+    std::fs::write(&input, mixed).expect("write");
+    assert!(summarize_claims(&input).expect("walk").is_none());
+    assert_eq!(
+        get(&input, "elements.total", &Default::default()).expect("decoded"),
+        Some("12".to_string())
+    );
+}
+
+/// A blob's number is its place in the file, so a frame of unknown type counts
+/// for the number and for nothing else.
+#[test]
+fn an_unknown_frame_takes_a_number() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    let bytes = std::fs::read(&input).expect("read");
+    let header = first_frame_len(&bytes);
+    let unknown = raw_frame("x-vendor", &[0xff; 4]);
+    let bytes = [&bytes[..header], &unknown[..], &bytes[header..]].concat();
+    std::fs::write(&input, bytes).expect("write");
+
+    let counted = summarize_all(&input);
+    let claims = summarize_claims(&input).expect("walk").expect("indexed");
+    assert_eq!((counted.blobs(), claims.blobs()), (3, 3));
+    assert_eq!(counted.blob_order.first_runs[0].first_blob, 2);
+    assert_eq!(claims.order_claimed, counted.blob_order);
+    let numbers: Vec<u64> = counted
+        .blob_list
+        .iter()
+        .flatten()
+        .map(|blob| blob.number)
+        .collect();
+    assert_eq!(numbers, [2, 3, 4]);
+    let numbers: Vec<u64> = claims
+        .blob_list
+        .iter()
+        .flatten()
+        .map(|entry| entry.number)
+        .collect();
+    assert_eq!(numbers, [2, 3, 4]);
+}
+
+/// The five sorts of blob and the elements by kind add up to the same, a blob
+/// without elements ends no run, and one that claims a kind counts as that.
+#[test]
+fn summarize_tells_the_sorts_of_blobs_apart() {
+    use crate::common::adversarial::{forge_indexdata_range, mutate_blob_payload};
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    // Nodes, nodes, nodes, ways, relations.
+    let way = TestWay {
+        id: 10,
+        refs: vec![1, 2],
+        tags: vec![],
+        meta: None,
+    };
+    let relation = TestRelation {
+        id: 100,
+        members: vec![],
+        tags: vec![],
+        meta: None,
+    };
+    write_multi_block_test_pbf(&input, &generate_nodes(6, 1), &[way], &[relation], 2);
+    let bytes = std::fs::read(&input).expect("read");
+    // The second blob has no elements, only a string table, and claims none. The
+    // fourth has the groups of the first behind its own.
+    let mut nodes = Vec::new();
+    let bytes = mutate_blob_payload(&bytes, 1, |payload| nodes = payload.clone());
+    let bytes = mutate_blob_payload(&bytes, 2, |payload| {
+        *payload = vec![0x0a, 2, 0x0a, 0];
+    });
+    let bytes = forge_indexdata_range(&bytes, 2, 3, 4, Some(0));
+    // Neither blob has tags or metadata, so the string tables are both empty and
+    // appending a whole block merges the two.
+    let bytes = mutate_blob_payload(&bytes, 4, |payload| {
+        payload.extend_from_slice(&nodes[4..]);
+    });
+    std::fs::write(&input, bytes).expect("write");
+
+    let summary = summarize_all(&input);
+    let totals = [
+        summary.node_blobs,
+        summary.way_blobs,
+        summary.relation_blobs,
+        summary.mixed_blobs,
+        summary.empty_blobs,
+    ];
+    assert_eq!(totals.map(|t| t.blobs), [2, 0, 1, 1, 1]);
+    assert_eq!(totals.map(|t| t.elements), [4, 0, 1, 3, 0]);
+    assert_eq!((summary.nodes, summary.ways, summary.relations), (6, 1, 1));
+    assert_eq!(summary.elements(), 8);
+    let runs: Vec<_> = summary
+        .blob_order
+        .first_runs
+        .iter()
+        .map(|run| (run.kind, run.first_blob, run.last_blob))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            (BlobRunKind::Nodes, 1, 3),
+            (BlobRunKind::Mixed, 4, 4),
+            (BlobRunKind::Relations, 5, 5),
+        ]
+    );
+    assert!(!summary.blob_order.is_standard());
+
+    let claims = summarize_claims(&input).expect("walk").expect("indexed");
+    assert_eq!((claims.nodes.blobs, claims.nodes.elements_claimed), (3, 4));
+    assert!(claims.order_claimed.is_standard(), "by the claims");
+}
+
+/// `node_bounds` refuses a coordinate that does not fit, at its blob, and nothing
+/// else asks for one.
+#[test]
+fn summarize_refuses_a_coordinate_only_for_the_bounds() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("far.osm.pbf");
+    write_far_nodes(&input);
+    let run = |node_bounds| {
+        let options = SummarizeOptions {
+            node_bounds,
+            ids: true,
+            metadata: true,
+            ..Default::default()
+        };
+        pbfhogg::inspect::summarize(&input, &options, &crate::common::test_host())
+    };
+    assert_eq!(run(false).expect("no coordinate is read").nodes, 4);
+    let err = run(true).expect_err("the coordinate does not fit");
+    assert!(
+        matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. }),
+        "{err:?}"
+    );
+    assert_eq!(err.blob_index(), Some(2), "{err}");
+
+    let key = |key| get(&input, key, &Default::default());
+    assert_eq!(
+        key("data.count.nodes").expect("counts").as_deref(),
+        Some("4")
+    );
+    let err = key("data.bbox").expect_err("the coordinate does not fit");
+    assert_eq!(err.blob_index(), Some(2), "{err}");
+}
+
+/// A pipe serves the decode. The claims need a file.
+#[cfg(unix)]
+#[test]
+fn only_the_decode_reads_a_fifo() {
+    let _bound = pbfhogg_test_scratch::HangBound::arm(
+        pbfhogg::TEST_HANG_BOUND,
+        pbfhogg::TEST_HANG_REPORT_GRACE,
+        "the FIFO run or its feeder did not end",
+    );
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
+    let err = summarize_claims(&fifo).expect_err("not a regular file");
+    assert!(
+        matches!(err.kind(), pbfhogg::ErrorKind::InvalidArgument { .. }),
+        "{err:?}"
+    );
+    let bytes = std::fs::read(&input).expect("read");
+    let feeder = crate::common::FifoFeeder::start(&fifo, bytes);
+    let summary = summarize_all(&fifo);
+    drop(feeder.finish());
+    assert_eq!((summary.elements(), summary.file_size), (6, 0));
+}
+
+/// How many ways carry how many locations, those without any as 0.
+#[test]
+fn summarize_counts_locations_per_way() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("located.osm.pbf");
+    let header = block_builder::HeaderBuilder::new().build().expect("header");
+    let mut writer = PbfWriter::to_path(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: false,
-            show_id_ranges: false,
-            show_locations: false,
-            extended: true,
-            distrust_metadata: false,
-            direct_io: false,
-        },
-        &crate::common::test_host(),
+        Compression::default(),
+        &header,
+        crate::common::test_executor(),
     )
-    .expect("inspect");
+    .expect("writer");
+    let mut bb = BlockBuilder::new();
+    let at = [(10, 20), (30, 40), (50, 60)];
+    for (id, count) in [(1, 3_usize), (2, 2), (3, 3)] {
+        let refs = &[7, 8, 9][..count];
+        bb.add_way_with_locations(id, [], refs, &at[..count], None);
+    }
+    bb.add_way(4, [], &[7, 8], None);
+    let bytes = bb.take().expect("take").expect("a block");
+    writer.write_primitive_block(bytes).expect("write");
+    writer.flush().expect("flush");
 
-    // Basic keys
-    assert_eq!(report.get_value("file.format"), Some("PBF".to_string()));
-    assert_eq!(report.get_value("elements.total"), Some("6".to_string()));
-    assert_eq!(report.get_value("elements.nodes"), Some("3".to_string()));
-    assert_eq!(report.get_value("indexed"), Some("true".to_string()));
+    let locations = summarize_all(&input).locations_per_way.expect("asked for");
+    assert_eq!(
+        locations.into_iter().collect::<Vec<_>>(),
+        [(0, 1), (2, 1), (3, 2)]
+    );
+    // The printed distribution is of the ways that have some.
+    let request = pbfhogg::inspect::InspectRequest {
+        way_locations: true,
+        ..Default::default()
+    };
+    let json = pbfhogg::inspect::inspect_report(&input, &request, &crate::common::test_host())
+        .expect("inspect")
+        .to_json();
+    assert_eq!(json["locations"]["without_locations"], 1);
+    assert_eq!(json["locations"]["with_locations"], 3);
+    assert_eq!(json["locations"]["coords_per_way"]["min"], 2);
+}
 
-    // Extended keys
-    assert!(report.get_value("data.objects_ordered").is_some());
-    assert!(report.get_value("metadata.all_objects.version").is_some());
-
-    // Unknown key
-    assert!(report.get_value("nonexistent.key").is_none());
+/// The report from the claims shows ID ranges only on request, although the claims
+/// always have them.
+#[test]
+fn id_ranges_are_shown_only_on_request() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    for asked in [false, true] {
+        let report = pbfhogg::inspect::inspect_report(
+            &input,
+            &inspect_opts(asked, false),
+            &crate::common::test_host(),
+        )
+        .expect("inspect");
+        assert_eq!(report.to_json()["id_ranges"].is_null(), !asked);
+        let mut text = Vec::new();
+        report.write_report(&mut text).expect("write to memory");
+        let text = String::from_utf8(text).expect("utf8");
+        assert_eq!(text.contains("monotonic"), asked, "{text}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -907,14 +1342,10 @@ fn node_stats_count_deleted_nodes_at_the_undefined_location() {
     assert_eq!(r.longitude.bit_widths, widths(&[(0, 1)]));
 }
 
-/// A coordinate that does not fit is refused at its blob, not wrapped to a
-/// place in the range.
-#[test]
-fn node_stats_refuse_a_coordinate_that_does_not_fit() {
-    let dir = crate::common::test_scratch();
-    let input = dir.path().join("wrapping.osm.pbf");
-    write_multi_block_test_pbf(&input, &generate_nodes(4, 1), &[], &[], 2);
-    let bytes = std::fs::read(&input).expect("read the fixture");
+/// Four nodes in two blobs, the second at a latitude that does not fit.
+fn write_far_nodes(input: &std::path::Path) {
+    write_multi_block_test_pbf(input, &generate_nodes(4, 1), &[], &[], 2);
+    let bytes = std::fs::read(input).expect("read the fixture");
     let forged = crate::common::adversarial::mutate_blob_payload(&bytes, 2, |payload| {
         // PrimitiveBlock.lat_offset (field 19): 429.4967296 degrees, which is
         // 2^32 decimicrodegrees and wraps to 0.
@@ -926,7 +1357,16 @@ fn node_stats_refuse_a_coordinate_that_does_not_fit() {
         }
         payload.push(offset.to_le_bytes()[0]);
     });
-    std::fs::write(&input, forged).expect("write the forged file");
+    std::fs::write(input, forged).expect("write the forged file");
+}
+
+/// A coordinate that does not fit is refused at its blob, not wrapped to a
+/// place in the range.
+#[test]
+fn node_stats_refuse_a_coordinate_that_does_not_fit() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("wrapping.osm.pbf");
+    write_far_nodes(&input);
     let err = pbfhogg::inspect::measure_node_coordinates(
         &input,
         &Default::default(),
@@ -1551,21 +1991,14 @@ fn report_header_quotes_file_name_and_features() {
     let input = dir.path().join("x\nProgram:  forged.osm.pbf");
     crate::common::write_test_pbf_impl(&input, &generate_nodes(2, 1), &[], &[], true, None);
 
-    let mut report = pbfhogg::inspect::inspect(
+    let report = pbfhogg::inspect::inspect_report(
         &input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: false,
-            show_id_ranges: false,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
-        },
+        &pbfhogg::inspect::InspectRequest::default(),
         &crate::common::test_host(),
     )
     .expect("inspect");
     let mut out: Vec<u8> = Vec::new();
-    report.write_report(&mut out, None).expect("write_report");
+    report.write_report(&mut out).expect("write_report");
     let text = String::from_utf8(out).expect("utf8 output");
     assert!(
         text.starts_with("File:     \"x\\nProgram:  forged.osm.pbf\" ("),
@@ -1581,7 +2014,9 @@ fn report_header_quotes_file_name_and_features() {
     );
     // `--get` stays the raw value: a scripting interface, not framed text.
     assert_eq!(
-        report.get_value("file.name").as_deref(),
+        get(&input, "file.name", &Default::default())
+            .expect("get")
+            .as_deref(),
         Some("x\nProgram:  forged.osm.pbf")
     );
 }
@@ -1752,14 +2187,13 @@ fn find_element_marks_a_timestamp_whose_scaling_overflows() {
 
 use crate::common::adversarial::raw_frame;
 
-fn full_decode_opts(extended: bool) -> pbfhogg::inspect::InspectOptions {
-    pbfhogg::inspect::InspectOptions {
-        show_blocks: true,
-        show_id_ranges: true,
-        show_locations: false,
+fn full_decode_opts(extended: bool) -> pbfhogg::inspect::InspectRequest {
+    pbfhogg::inspect::InspectRequest {
+        blocks: Some(pbfhogg::inspect::BlockDetail::All),
+        id_ranges: true,
         extended,
-        distrust_metadata: true,
-        direct_io: false,
+        distrust_blob_indexes: true,
+        ..Default::default()
     }
 }
 
@@ -1810,13 +2244,13 @@ fn full_decode_skips_an_unknown_frame_without_parsing_its_body() {
     std::fs::write(&input, spliced).expect("write");
 
     for extended in [false, true] {
-        let json = pbfhogg::inspect::inspect(
+        let json = pbfhogg::inspect::inspect_report(
             &input,
             &full_decode_opts(extended),
             &crate::common::test_host(),
         )
         .expect("inspect")
-        .to_json(None);
+        .to_json();
         assert_eq!(json["elements"]["nodes"], 3, "extended {extended}");
         assert_eq!(json["elements"]["ways"], 2);
         assert_eq!(json["elements"]["relations"], 1);
@@ -1831,7 +2265,7 @@ fn full_decode_refuses_a_corrupt_leading_data_frame_as_header_less() {
     let input = dir.path().join("headless.osm.pbf");
     std::fs::write(&input, raw_frame("OSMData", &[0xff, 0xff, 0xff])).expect("write");
     for extended in [false, true] {
-        let Err(err) = pbfhogg::inspect::inspect(
+        let Err(err) = pbfhogg::inspect::inspect_report(
             &input,
             &full_decode_opts(extended),
             &crate::common::test_host(),
@@ -1862,7 +2296,7 @@ fn inspect_extended_checks_raw_size_before_projecting() {
         let mut file = header.to_vec();
         file.extend(raw_frame("OSMData", &body));
         std::fs::write(&input, file).expect("write");
-        let result = pbfhogg::inspect::inspect(&input, &opts, &host);
+        let result = pbfhogg::inspect::inspect_report(&input, &opts, &host);
         if declared == 4 {
             result.expect("correct raw_size");
         } else {
@@ -1913,10 +2347,13 @@ fn full_decode_judges_id_order_across_blob_boundaries() {
     for (i, (blocks, ordered)) in cases.iter().enumerate() {
         let input = dir.path().join(format!("case{i}.osm.pbf"));
         write_node_id_blocks(&input, blocks);
-        let json =
-            pbfhogg::inspect::inspect(&input, &full_decode_opts(true), &crate::common::test_host())
-                .expect("inspect")
-                .to_json(Some(0));
+        let json = pbfhogg::inspect::inspect_report(
+            &input,
+            &full_decode_opts(true),
+            &crate::common::test_host(),
+        )
+        .expect("inspect")
+        .to_json();
         let count: usize = blocks.iter().map(|b| b.len()).sum();
         assert_eq!(json["elements"]["nodes"], count, "case {i}");
         assert_eq!(
@@ -1952,11 +2389,11 @@ fn inspect_empty_payload_is_visible_but_neutral_to_ordering() {
     for mode in 0..3 {
         let mut opts = inspect_opts(true, mode == 0);
         opts.extended = mode == 1;
-        opts.show_locations = mode == 2;
-        opts.show_blocks = true;
-        let report =
-            pbfhogg::inspect::inspect(&path, &opts, &crate::common::test_host()).expect("inspect");
-        let json = report.to_json_filtered(Some(0), true);
+        opts.way_locations = mode == 2;
+        opts.blocks = Some(pbfhogg::inspect::BlockDetail::Anomalies);
+        let report = pbfhogg::inspect::inspect_report(&path, &opts, &crate::common::test_host())
+            .expect("inspect");
+        let json = report.to_json();
         assert_eq!(json["blocks"]["total"], 1);
         assert_eq!(json["blocks"]["empty"]["count"], 1);
         assert_eq!(json["blocks"]["mixed"]["count"], 0);

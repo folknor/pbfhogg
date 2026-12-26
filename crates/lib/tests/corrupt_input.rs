@@ -764,16 +764,9 @@ fn inspect_rejects_oversized_header_length_via_walker() {
     let path = dir.path().join("adversarial.osm.pbf");
     std::fs::write(&path, 65536u32.to_be_bytes()).unwrap();
 
-    let result = pbfhogg::inspect::inspect(
+    let result = pbfhogg::inspect::inspect_report(
         &path,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: false,
-            show_id_ranges: false,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
-        },
+        &pbfhogg::inspect::InspectRequest::default(),
         &crate::common::test_host(),
     );
     let err = match result {
@@ -924,16 +917,9 @@ fn inspect_rejects_oversized_datasize_via_walker() {
     append_oversized_datasize_frame(&mut data, MAX_BLOB_DATASIZE);
     std::fs::write(&path, &data).unwrap();
 
-    let result = pbfhogg::inspect::inspect(
+    let result = pbfhogg::inspect::inspect_report(
         &path,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks: false,
-            show_id_ranges: false,
-            show_locations: false,
-            extended: false,
-            distrust_metadata: false,
-            direct_io: false,
-        },
+        &pbfhogg::inspect::InspectRequest::default(),
         &crate::common::test_host(),
     );
     let err = match result {

@@ -178,7 +178,7 @@ fn fractional_timestamps_in_inspect_and_export() {
 
     let report = inspect().arg("--json").assert_success();
     let json: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
-    assert_eq!(json["schema_version"], 5);
+    assert_eq!(json["schema_version"], 6);
     assert_eq!(json["data"]["timestamp"]["first"], first);
     assert_eq!(json["data"]["timestamp"]["last"], last);
     assert_eq!(

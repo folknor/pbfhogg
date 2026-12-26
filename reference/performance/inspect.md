@@ -1,5 +1,28 @@
 # Inspect
 
+## The report as two operations, and a checked box (bygg, 2026-12-26, against `49de1ebd`)
+
+```sh
+brokkr bench --rounds 6 --commit 49de1ebd --commit VARIANT file-info --dataset germany --mode extended --cache warm
+brokkr bench --rounds 6 --commit 49de1ebd --commit VARIANT file-info --dataset germany --mode metadata --cache warm
+```
+
+`VARIANT` is the commit that added this section, measured before the section was
+written. The decode takes the box around the nodes from the lowest and highest raw
+coordinate of each blob, where it scaled every coordinate, and refuses one that does
+not fit. It collects by a set of flags in place of one need. The index-only walk
+checks the sum of the claimed counts and always keeps the ID ranges. Medians of the
+measured calls:
+
+| Mode | `49de1ebd` | Variant | Faster | Paired difference | Invocation |
+|---|---:|---:|---|---:|---|
+| `extended` | 1429.4 ms | 1403.2 ms | 6 of 6 | -21.8 ms | `bc707b5592aa44a29c149c1f50b527df` |
+| `metadata` (index-only) | 47.3 ms | 48.7 ms | 2 of 6 | +0.04 ms | `657c91e2b75d45d3a5c973bc80ac96cb` |
+
+The first is a small gain, the second no difference. `--locations` and the keys of
+`--get` were not measured. `--get data.has_negative_ids` now reads all IDs of a blob
+where it stopped at the first negative one.
+
 ## inspect --nodes refuses a coordinate that does not fit (bygg, 2026-12-26, against `828b0174`)
 
 ```sh

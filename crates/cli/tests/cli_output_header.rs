@@ -1642,7 +1642,7 @@ fn inspect_prints_the_replication_timestamp_as_utc_and_it_round_trips() {
             "text report: {text}"
         );
         let json: serde_json::Value = serde_json::from_str(&inspect(&file, &["--json"])).unwrap();
-        assert_eq!(json["schema_version"], 5);
+        assert_eq!(json["schema_version"], 6);
         assert_eq!(json["header"]["replication"]["timestamp"], spelled);
     }
 

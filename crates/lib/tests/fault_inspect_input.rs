@@ -3,13 +3,14 @@
 //!
 //! Each library entry decides for itself whether it pins:
 //!
-//! - `inspect::inspect` pins when its index-only scan may run, since a data
+//! - `inspect_report` pins when its walk over the claims may do, since a data
 //!   blob without indexdata sends it back to the start for a full decode:
 //!   one open (the header walk) on indexed input, two (the walk, then the
 //!   decode) on unindexed input. A run that only decodes (`--extended`,
 //!   `--locations`, `--distrust-metadata`) opens once and takes no pin, so a
 //!   path is opened plainly and a FIFO serves it; through a caller's pin its
-//!   one open is observable.
+//!   one open is observable. It is `summarize_blob_indexes` and `summarize`
+//!   under one pin, so what holds for its opens holds for theirs.
 //! - `measure_node_coordinates` pins and opens twice: the indexdata probe, then the
 //!   schedule walk whose descriptor the classify pool preads. Told to distrust
 //!   the indexdata, it has nothing to probe and opens once.
@@ -25,20 +26,10 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::inspect::InspectOptions;
+use pbfhogg::inspect::InspectRequest;
 use pbfhogg::read::input::InputSource;
 
 use crate::common::{TestNode, TestRelation, TestWay, generate_nodes};
-
-/// The report fields every inspect route fills.
-const KEYS: &[&str] = &[
-    "file.size",
-    "indexed",
-    "blocks.total",
-    "elements.nodes",
-    "elements.ways",
-    "elements.relations",
-];
 
 fn ways(node_start: i64) -> Vec<TestWay<'static>> {
     vec![
@@ -84,15 +75,12 @@ fn write_fixture(path: &Path, indexed: bool, nodes: &[TestNode], ways: &[TestWay
     }
 }
 
-fn size_of(path: &Path) -> String {
-    std::fs::metadata(path)
-        .expect("stat fixture")
-        .len()
-        .to_string()
+fn size_of(path: &Path) -> u64 {
+    std::fs::metadata(path).expect("stat fixture").len()
 }
 
 // ---------------------------------------------------------------------------
-// inspect::inspect
+// inspect_report
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -105,14 +93,12 @@ struct Route {
 }
 
 impl Route {
-    fn options(self) -> InspectOptions {
-        InspectOptions {
-            show_blocks: false,
-            show_id_ranges: true,
-            show_locations: false,
+    fn request(self) -> InspectRequest {
+        InspectRequest {
+            id_ranges: true,
             extended: self.decode_only,
-            distrust_metadata: false,
-            direct_io: self.direct,
+            direct_reads: self.direct,
+            ..Default::default()
         }
     }
 }
@@ -121,21 +107,29 @@ fn run_inspect<'a>(
     route: Route,
     input: impl Into<InputSource<'a>>,
     host: &pbfhogg::host::Host,
-) -> pbfhogg::Result<Vec<Option<String>>> {
-    let report = pbfhogg::inspect::inspect(input, &route.options(), host)?;
-    Ok(KEYS.iter().map(|key| report.get_value(key)).collect())
+) -> pbfhogg::Result<Vec<serde_json::Value>> {
+    let json = pbfhogg::inspect::inspect_report(input, &route.request(), host)?.to_json();
+    // The fields every inspect route fills.
+    Ok(vec![
+        json["file_size"].clone(),
+        json["indexed"].clone(),
+        json["blocks"]["total"].clone(),
+        json["elements"]["nodes"].clone(),
+        json["elements"]["ways"].clone(),
+        json["elements"]["relations"].clone(),
+    ])
 }
 
 /// What the unreplaced run of `route` on `input` reports.
-fn expected(route: Route, input: &Path) -> Vec<Option<String>> {
+fn expected(route: Route, input: &Path) -> Vec<serde_json::Value> {
     // One block per kind, whichever writer framed them.
     vec![
-        Some(size_of(input)),
-        Some(route.indexed.to_string()),
-        Some("3".to_string()),
-        Some("30".to_string()),
-        Some("2".to_string()),
-        Some("1".to_string()),
+        size_of(input).into(),
+        route.indexed.into(),
+        3.into(),
+        30.into(),
+        2.into(),
+        1.into(),
     ]
 }
 
@@ -464,7 +458,7 @@ fn a_decode_only_run_reads_a_fifo() {
         direct: false,
     };
     let mut expected = expected(route, &input);
-    expected[0] = Some("0".to_string());
+    expected[0] = 0.into();
     let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
     let feeder = feed_fifo(&fifo, std::fs::read(&input).expect("read input"));
     let result = run_inspect(route, &fifo, &crate::common::test_host());

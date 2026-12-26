@@ -683,6 +683,32 @@ fn inspect_show_rejects_every_other_mode_flag() {
     }
 }
 
+/// A header field that the file does not have fails `--get` the same way whether the
+/// header alone is read or the file is scanned as well, and prints nothing.
+#[test]
+fn inspect_get_of_a_missing_header_field_says_so_on_every_route() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_two_nodes(&input, 110_000_000);
+
+    for scan in [&[][..], &["--extended"], &["--locations"]] {
+        let out = CliInvoker::new(&invocation_scratch)
+            .arg("inspect")
+            .arg(input.as_os_str())
+            .args(["--get", "header.replication.url"])
+            .args(scan)
+            .run();
+        let stderr = out.stderr_str();
+        assert_eq!(out.status.code(), Some(2), "{scan:?}: {stderr}");
+        assert_eq!(out.stdout_str(), "", "{scan:?}");
+        assert!(
+            stderr.contains("key header.replication.url has no value in this file"),
+            "{scan:?}: {stderr}"
+        );
+    }
+}
+
 /// `--force` and `-j/--jobs` are wired only into the `--nodes` scan.
 /// Passing them to any other inspect mode did nothing and said nothing.
 #[test]

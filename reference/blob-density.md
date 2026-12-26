@@ -89,7 +89,7 @@ encodings:
   to back with read-ahead and walks no headers
 - `sort` and `cat --dedupe` pass 1 (`crates/lib/src/commands/blob_merge.rs::index_inputs`) - **not
   dispatched**, separate seek-skip mechanism (see below)
-- `inspect` index-only (`crates/lib/src/commands/inspect/scan.rs::try_index_only_scan`)
+- `inspect` index-only (`crates/lib/src/commands/inspect/blob_indexes.rs::walk_claims`)
 
 **Shape 2 - pure parallel classify (decompression-bound, IMPROVES or
 stays flat on density).** Build a per-kind schedule cheaply, then

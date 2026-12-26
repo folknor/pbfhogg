@@ -84,17 +84,6 @@ borrowed decoded block per worker result, encoded by the batch), then
 a matched planet cell. The way phase (280 s at 7.8 cores) likely has the
 same shape and was not attributed.
 
-## CMD-122 - The inspect JSON module doc still says it is gated on commands
-
-Reported by: the accounting of the command-group feature gates (2026-12-25);
-read from source.
-
-The module doc of `commands/inspect/json.rs` says it is "Gated on the
-`commands` feature to avoid pulling in `serde_json` for library-only
-consumers". `cc2f5044` removed the gate: the module is built wherever
-`inspect` is, and the `inspect` feature itself brings `serde_json`. Drop the
-sentence.
-
 ## CMD-123 - commands/spatial.rs says commands share it, and only extract does
 
 Reported by: the scouts and the implementer of the command-group feature
@@ -121,11 +110,9 @@ not the output, and it takes a damaged or crafted file.
 `way_locations::Stats::merge` refuses the same overflow with `InvalidData`,
 which `reference/indexdata-trust.md` states for add-locations-to-ways.
 
-The same question elsewhere, read from source. `inspect` adds counts taken from
-indexdata without a check (`commands/inspect/scan.rs`, and the totals in
-`json.rs` and `report.rs`), so two blobs claiming very high counts would wrap or
-panic. `sort`, `merge` and others instead let a claimed count stop at the
-maximum, where add-locations-to-ways refuses. Both are documented; whether one
+The same question elsewhere, read from source. `sort`, `merge` and others let a
+claimed count stop at the maximum, where add-locations-to-ways and `inspect`
+refuse. Both are documented; whether one
 rule should hold for all is open.
 
 ## CMD-125 - Filtering a change file by tags can drop a deletion
@@ -472,17 +459,6 @@ toward zero (`decimicro` in `scan/node.rs`) and times rounded down
 negative time go different ways. The docs of `repack` and
 `add_locations_to_ways` already say "cut" and "rounded down". Other operations
 may say the same in other words.
-
-## CMD-148 - The inspect report docs misdescribe a block limit of None
-
-Reported by: the scout of the `inspect` entry points (2026-12-25); read from
-source, not run.
-
-The docs of `InspectReport::write_report` and `to_json` say that a
-`block_limit` of `None` gives no block detail. With blocks collected, the text
-report then prints all of them (`limit = block_limit.unwrap_or(0)`), and the
-JSON has a `blocks_detail` of null where the doc says the field is absent. The
-work that designs the report's API may settle it.
 
 ## CMD-149 - Open questions about which error an inspect operation gives
 

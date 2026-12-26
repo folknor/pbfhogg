@@ -8,9 +8,8 @@ In 0.7, turning the default `commands` off still compiles most commands. PR 5
 (KnorpelSenf) made it a real gate, and is now on local main with `osc`,
 `geocode-reader` and `commands`; `geocode-builder` and the command groups
 followed. The entry points of `changes`, `subset` and `transform` are documented, in
-`pbfhogg::changes`, `pbfhogg::subset` and `pbfhogg::transform`. Of `inspect`,
-all but the report of the command `inspect` are, in `pbfhogg::inspect`. That
-report and the group `geojson` are not yet.
+`pbfhogg::changes`, `pbfhogg::subset` and `pbfhogg::transform`, and so are those
+of `inspect`, in `pbfhogg::inspect`. The group `geojson` is not yet.
 
 ## Layout
 
@@ -83,48 +82,27 @@ get the allowance so new children and single-group code stay checked.
 The OSC writer, sorted overlay and batch replay compile with `changes`,
 sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
-These were steps 1 to 6 and 8 to 10. Of step 7, `changes`, `subset` and
-`transform` are done. `degrade` has no documented function (ADR-0012). Of
-`inspect`, `find_element`, `count_tags`, `measure_node_coordinates`, `digest`
-and the five checks are done.
+These were steps 1 to 6 and 8 to 10. Of step 7, `changes`, `subset`,
+`transform` and `inspect` are done. `degrade` has no documented function
+(ADR-0012).
 
 Still to do:
 
-7. Design and document the remaining entry points of `inspect`, then those of
-   `geojson`. ADR-0012 has the shape they share, and `crates/lib/src/changes.rs`,
+7. Design and document the entry points of `geojson`. ADR-0012 has the shape the
+   groups share, and `crates/lib/src/changes.rs`,
    `subset.rs`, `transform.rs` and `inspect.rs` are the examples to follow.
-
-   What remains of `inspect` is the report (`inspect`, `inspect_with_get`,
-   `inspect_header`), an item of its own. `InspectReport` is opaque: a caller can
-   only print it, turn it into JSON or look up a key. It needs typed fields that
-   keep what the indexdata claims apart from what was decoded. The keys of
-   `--get` are command line plumbing. The shared list of errors in `inspect.rs`
-   must not promise an error for a partial index or a false kind claim, since the
-   checks report those or stop at them.
-
-   What else the report's item needs to know:
-   - `inspect.rs` re-exports the old items of the report, hidden, at the paths
-     they had; the item that replaces them removes that, and the sentence in the
-     module docs that says the report has no function yet;
-   - the bbox of `--extended` is the last place that wraps a coordinate that does
-     not fit, instead of refusing the file (CORRECTNESS.md, "Coordinate domain
-     checks"). `read::dense_coords::representable` shows how to refuse one from
-     the lowest and highest raw value, without a test for each node. The
-     `nano_*_wrapping` accessors go when it does;
-   - with `--nodes` the command line makes two calls under one pin, the report
-     and `measure_node_coordinates`. `--distrust-metadata` reaches only the
-     report, so the two can disagree on a file with false claims;
-   - the `block_limit` of the report's printers says that `None` gives no block
-     detail, and the text report then prints all of it.
 
    `geojson` shares
    its way location code with add-locations-to-ways: the export with way
    locations takes a `RunScratch`, whose place is right after the output, and
    `commands/way_locations` works for it as it is. Its module is `export`,
-   which has to build without `transform`. For each part:
+   which has to build without `transform`. Two things to decide there: the plain
+   export takes any writer and the one with way locations a `BindOutput` that it
+   publishes, and the number of missing locations only reaches the diagnostics, where
+   the result should have it. What to do:
    - put it in the public module named after the feature, make its modules
      in `commands` private to the crate, and drop their re-exports from the
-     crate root; the last group makes `commands` itself private and finds a
+     crate root; as the last group it also makes `commands` itself private and finds a
      hidden home for what the CLI still takes from it, such as
      `parse_rfc3339_utc` (the parsers of extract's config file and of ID
      arguments and files are hidden re-exports of `subset`). `commands/mod.rs`
@@ -136,12 +114,8 @@ Still to do:
      locations refuses;
    - keep numbers taken from indexdata out of counted ones, in fields with
      `claimed` in their name, unless the route makes sure that they are right.
-     `AddLocationsToWaysStats` is an example. The report of `inspect` can come
-     from indexdata alone;
-   - use the same names where nothing is written: `inspect`'s `direct_io` and
-     `force` become `direct_reads` and `allow_unindexed`. `distrust_metadata`
-     of `inspect` becomes `distrust_blob_indexes`, as in
-     `FilterByTagsOptions`;
+     `AddLocationsToWaysStats` is an example;
+   - use the names that ADR-0012 lists for the shared options;
    - document `direct_reads` only where element data is read directly on some
      route, and say which reads are not. Elsewhere the field stays, hidden
      from the docs, since `--direct-io` needs it and later passes will take

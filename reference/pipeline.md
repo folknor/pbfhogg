@@ -1144,7 +1144,7 @@ The input is pinned before the header read (see "One input, one file, across pas
 
 ### inspect
 
-The report comes from one of two scans (`inspect/scan.rs`). The index-only walk reads blob headers without decompression and serves the whole report, `--blocks` included, from the blobs' indexdata; it runs unless `--locations`, `--extended` or `--distrust-metadata` is set, and falls back to the full-decode scan from the start when a data blob lacks indexdata. The full-decode scan reads the file once through the ordered read pipeline, summarizing each blob on the decode workers and folding the summaries in file order. `--nodes` is a separate read, `measure_node_coordinates` on the classify pool over a node schedule, or over every blob for a library caller that distrusts the indexdata. It decodes with wrapping arithmetic and proves each blob's coordinates representable from the lowest and highest raw value of each axis (`read::dense_coords::representable`), as the columnar decode does per dense group.
+The report comes from one of two scans, each a library operation of its own. The index-only walk (`summarize_blob_indexes`, `inspect/blob_indexes.rs`) reads blob headers without decompression and serves the whole report, `--blocks` included, from the blobs' indexdata; it gives up at the first data blob without any. The full-decode scan (`summarize`, `inspect/scan.rs`) looks at indexdata only to count the blobs that have it, and takes nothing from it: it reads the file once through the ordered read pipeline, summarizing each blob on the decode workers and folding the summaries in file order. The command line (`inspect_report`) takes the walk unless `--locations`, `--extended` or `--distrust-metadata` is set, and the decode from the start where the walk gives up. A `--get` key (`inspect_get`) goes the same way with a scan that collects only what the key needs (`Collect`), and always decodes for a `data.*` or `metadata.*` key. Those keys check that every timestamp can be scaled, whether their value uses one or not; beside `--extended` a key collects all of the extended scan. Without a scanning flag, a header or file key goes to `inspect_header` instead. The box of `--extended` comes from the lowest and highest raw coordinate of each blob, which also decide whether they all fit. `--nodes` is a separate read, `measure_node_coordinates` on the classify pool over a node schedule, or over every blob for a library caller that distrusts the indexdata. It decodes with wrapping arithmetic and proves each blob's coordinates representable from the lowest and highest raw value of each axis (`read::dense_coords::representable`), as the columnar decode does per dense group.
 
 For an uncompressed blob, the inspect projection borrows its payload from
 the worker's input blob after checking the size limit and `raw_size`.
@@ -1152,13 +1152,12 @@ Compressed blobs use pooled decode storage. Both forms validate through
 the same block validator and keep offset tables in worker scratch.
 [Uncompressed Denmark measurements](performance/read-pipeline.md#borrowing-uncompressed-inspect-payloads-bygg-2026-11-29-08dd2a13).
 
-Pinning (see "One input, one file, across passes") is decided per library entry: the scan pins when its index-only walk may run, since a data blob without indexdata sends it back to the start for a full decode; a decode-only scan (`--extended`, `--locations`, `--distrust-metadata`) opens once and takes no pin; `measure_node_coordinates` pins (indexdata probe, unless the caller distrusts indexdata, then schedule walk); `find_element` (`--show`) opens once and takes no pin; the `--get` header route (`inspect::inspect_header`) opens once and takes `file.size` from that open's descriptor. The CLI pins once itself when `--nodes` joins the scanning report, and hands the pin to every call (`--indexed` is refused beside the report, so it never joins one).
+Pinning (see "One input, one file, across passes") is decided per library entry: the report pins when its index-only walk may run, since a data blob without indexdata sends it back to the start for a full decode; a decode-only report (`--extended`, `--locations`, `--distrust-metadata`), and `summarize`, opens once and takes no pin; `measure_node_coordinates` pins (indexdata probe, unless the caller distrusts indexdata, then schedule walk); `find_element` (`--show`) opens once and takes no pin; the `--get` header route (`inspect::inspect_header`) opens once and takes `file.size` from that open's descriptor. The CLI pins once itself when `--nodes` joins the scanning report, and hands the pin to every call (`--indexed` is refused beside the report, so it never joins one).
 
-Opt-in block and anomaly listings retain all per-blob records. The scan
-accepts `show_blocks`, but limits and anomaly filters belong to later
-render calls on the reusable report. A first/last ring would lose records
-needed by another render, exact per-kind distributions and median-based
-anomaly selection; bounding retention requires a scan-time contract.
+Opt-in block and anomaly listings retain all per-blob records, although the
+request says beforehand which of them are printed (`InspectRequest::blocks`).
+The exact distributions of every sort of blob, and the anomalies, which go by the
+median, need them all.
 
 ### check
 

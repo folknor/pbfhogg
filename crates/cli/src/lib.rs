@@ -2225,7 +2225,7 @@ enum Command {
         locations: bool,
         #[arg(
             long,
-            help = "Show blocks outside inspect's per-type median thresholds, plus mixed blocks"
+            help = "Show blocks outside inspect's per-type median thresholds, plus mixed and empty blocks"
         )]
         anomalies: bool,
         /// Extended scan: timestamp range, data bbox, metadata coverage, ordering
@@ -2248,7 +2248,7 @@ enum Command {
         )]
         show: Option<ElementId>,
         /// Get a single value by key path (e.g. "header.bbox", "data.timestamp.first").
-        /// Data and metadata paths enable extended stats automatically.
+        /// Data and metadata paths decode the file, for what the key needs.
         /// Not with --blocks, --anomalies or --id-ranges, which only shape
         /// the full report, nor --nodes, whose report is not a value: the
         /// output is the one value and nothing else. --extended, --locations
@@ -5036,6 +5036,20 @@ fn run_show_element(
     Ok(Outcome::Positive)
 }
 
+/// A `--get` key that exists, and how it was written.
+#[derive(Clone, Copy)]
+struct GetKey<'a> {
+    path: &'a str,
+    key: pbfhogg::inspect::InspectGetKey,
+}
+
+impl GetKey<'_> {
+    /// The value to print, or the error of a file that has none.
+    fn require(self, value: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
+        value.ok_or_else(|| format!("key {} has no value in this file", self.path).into())
+    }
+}
+
 /// Which of `run_inspect`'s four execution shapes a flag combination
 /// resolves to, decided once up front.
 ///
@@ -5051,21 +5065,13 @@ enum InspectMode<'a> {
     NodesOnly,
     /// `--get` with a header/file key and nothing else: read just the
     /// header blob.
-    HeaderGet {
-        key: &'a str,
-        known: Option<pbfhogg::inspect::InspectGetKeyKind>,
-    },
+    HeaderGet(GetKey<'a>),
     /// Everything else: full scan, with any requested extras folded in.
     Full,
 }
 
 impl<'a> InspectMode<'a> {
-    fn resolve(
-        flags: &InspectFlags,
-        blocks: Option<usize>,
-        get: Option<&'a str>,
-        get_lookup: Option<pbfhogg::inspect::InspectGetLookup>,
-    ) -> Self {
+    fn resolve(flags: &InspectFlags, blocks: Option<usize>, get: Option<GetKey<'a>>) -> Self {
         let scan_extras = flags.extended
             || flags.id_ranges
             || flags.locations
@@ -5078,15 +5084,11 @@ impl<'a> InspectMode<'a> {
         if flags.nodes && !scan_extras && get.is_none() {
             return Self::NodesOnly;
         }
-        if let Some(key) = get
-            && get_lookup
-                .is_some_and(|lookup| lookup.need() == pbfhogg::inspect::InspectGetNeed::Header)
+        if let Some(get) = get
+            && get.key.needs_only_the_header()
             && !scan_extras
         {
-            return Self::HeaderGet {
-                key,
-                known: get_lookup.and_then(pbfhogg::inspect::InspectGetLookup::kind),
-            };
+            return Self::HeaderGet(get);
         }
         Self::Full
     }
@@ -5102,8 +5104,15 @@ fn run_inspect(
     direct_io: bool,
     host: &pbfhogg::host::Host,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
-    let get_lookup = get.map(pbfhogg::inspect::inspect_get_lookup);
-    let mode = InspectMode::resolve(&flags, blocks, get, get_lookup);
+    // An unknown key is refused here rather than after a scan.
+    let get = match get {
+        Some(path) => match pbfhogg::inspect::InspectGetKey::parse(path) {
+            Some(key) => Some(GetKey { path, key }),
+            None => return Err(usage(&["inspect"], format!("unknown key: {path}"))),
+        },
+        None => None,
+    };
+    let mode = InspectMode::resolve(&flags, blocks, get);
     let InspectFlags {
         indexed: _,
         nodes,
@@ -5127,16 +5136,8 @@ fn run_inspect(
     // any blob metadata can change. (`--indexed` beside it is a clap
     // conflict.) Rejecting says so rather than accepting a flag that would
     // do nothing. Decided before the input is touched. (`--json` with `--nodes` or
-    // `--get`, which have no JSON shape, is refused by clap.) The key table is
-    // the whole set `get_value` answers, so an unknown key is refused here
-    // rather than after a scan.
-    if let (Some(key), Some(lookup)) = (get, get_lookup)
-        && lookup.kind().is_none()
-    {
-        return Err(usage(&["inspect"], format!("unknown key: {key}")));
-    }
-    let header_key =
-        get_lookup.is_some_and(|lookup| lookup.need() == pbfhogg::inspect::InspectGetNeed::Header);
+    // `--get`, which have no JSON shape, is refused by clap.)
+    let header_key = get.is_some_and(|get| get.key.needs_only_the_header());
     if distrust_metadata && (header_key || !matches!(mode, InspectMode::Full)) {
         return Err(usage(
             &["inspect"],
@@ -5185,44 +5186,18 @@ fn run_inspect(
             out.flush()?;
             return Ok(Outcome::Positive);
         }
-        InspectMode::HeaderGet { key, known } => {
+        InspectMode::HeaderGet(get) => {
             // One open: the header and the file size both come from it, so
             // `file.size` is the size of the file the header was read from.
             // A file without a header is the library's single missing-header
             // error.
             host.invocation.check()?;
             let read = pbfhogg::inspect::inspect_header(path, direct_io, host)?;
-            let header = &read.header;
-            let val = match known {
-                Some(pbfhogg::inspect::InspectGetKeyKind::FileName) => Some(
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string()),
-                ),
-                Some(pbfhogg::inspect::InspectGetKeyKind::FileSize) => {
-                    Some(read.file_size.to_string())
-                }
-                Some(pbfhogg::inspect::InspectGetKeyKind::FileFormat) => Some("PBF".to_string()),
-                Some(pbfhogg::inspect::InspectGetKeyKind::HeaderBbox) => header
-                    .bbox()
-                    .map(|bb| format!("{} {} {} {}", bb.left, bb.bottom, bb.right, bb.top)),
-                Some(pbfhogg::inspect::InspectGetKeyKind::HeaderWritingProgram) => {
-                    header.writing_program().map(String::from)
-                }
-                Some(pbfhogg::inspect::InspectGetKeyKind::HeaderReplicationUrl) => {
-                    header.osmosis_replication_base_url().map(String::from)
-                }
-                Some(pbfhogg::inspect::InspectGetKeyKind::HeaderReplicationSequence) => header
-                    .osmosis_replication_sequence_number()
-                    .map(|s| s.to_string()),
-                Some(pbfhogg::inspect::InspectGetKeyKind::HeaderReplicationTimestamp) => header
-                    .osmosis_replication_timestamp()
-                    .map(pbfhogg::inspect::format_replication_timestamp),
-                _ => return Err(format!("unknown key: {key}").into()),
-            };
-            let Some(v) = val else {
-                return Err(format!("key {key} has no value in this file").into());
-            };
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let v = get.require(get.key.of_header(&file_name, read.file_size, &read.header))?;
             // The completion decision, as for `--indexed`.
             host.invocation.check()?;
             let mut out = output::buffered();
@@ -5233,11 +5208,23 @@ fn run_inspect(
         InspectMode::Full => {}
     }
 
-    let show_blocks = blocks.is_some() || anomalies;
-    let block_limit = if anomalies && blocks.is_none() {
-        Some(0)
-    } else {
-        blocks
+    let request = pbfhogg::inspect::InspectRequest {
+        blocks: match blocks {
+            _ if anomalies => Some(pbfhogg::inspect::BlockDetail::Anomalies),
+            // 0 is no limit.
+            Some(limit) => Some(
+                std::num::NonZeroUsize::new(limit)
+                    .map_or(pbfhogg::inspect::BlockDetail::All, |ends| {
+                        pbfhogg::inspect::BlockDetail::Ends(ends)
+                    }),
+            ),
+            None => None,
+        },
+        id_ranges,
+        way_locations: locations,
+        extended,
+        distrust_blob_indexes: distrust_metadata,
+        direct_reads: direct_io,
     };
     // With `--nodes` the run is two library calls on one input (the scan and
     // the node statistics), each opening it afresh, so the input is pinned
@@ -5246,25 +5233,26 @@ fn run_inspect(
     // Alone, the scan decides for itself (it pins when it may read twice),
     // so a full-decode-only scan still reads a FIFO.
     host.invocation.check()?;
+    // clap refuses `--get` beside `--nodes`, so a value is all there is to print.
+    if let Some(get) = get {
+        // A key without a value fails the command whatever stdout does.
+        let value = get.require(pbfhogg::inspect::inspect_get(
+            path, get.key, &request, host,
+        )?)?;
+        // The completion decision, as for `--indexed`.
+        host.invocation.check()?;
+        let mut out = output::buffered();
+        let printed = writeln!(out, "{value}").and_then(|()| out.flush());
+        output::tolerate_reader_gone(printed)?;
+        return Ok(Outcome::Positive);
+    }
     let pin = if nodes {
         Some(pbfhogg::read::input::PinnedInput::pin(path, host)?)
     } else {
         None
     };
     let input: pbfhogg::read::input::InputSource<'_> = pin.as_ref().map_or(path.into(), Into::into);
-    let mut report = pbfhogg::inspect::inspect_with_get(
-        input,
-        &pbfhogg::inspect::InspectOptions {
-            show_blocks,
-            show_id_ranges: id_ranges,
-            show_locations: locations,
-            extended,
-            distrust_metadata,
-            direct_io,
-        },
-        get_lookup,
-        host,
-    )?;
+    let report = pbfhogg::inspect::inspect_report(input, &request, host)?;
 
     // --nodes combined with other flags: run node stats, printed below.
     //
@@ -5292,30 +5280,16 @@ fn run_inspect(
     // The completion decision, as for `--indexed`.
     host.invocation.check()?;
 
-    // Everything is computed; only output remains. The requested value is resolved before anything is written, so a key
-    // without a value fails the command whatever stdout does.
-    let got = match get {
-        Some(key) => match report.get_value(key) {
-            Some(val) => Some(val),
-            None => return Err(format!("unknown key: {key}").into()),
-        },
-        None => None,
-    };
+    // Everything is computed; only output remains.
     let printed = (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut out = output::buffered();
-        // clap refuses `--get` beside `--nodes`, so a value is never
-        // preceded by the node report.
-        if let Some(val) = got.as_ref() {
-            writeln!(out, "{val}")?;
+        if let Some(ref node_report) = node_report {
+            node_report.write_report(&mut out)?;
+        }
+        if json {
+            writeln!(out, "{}", report.to_json())?;
         } else {
-            if let Some(ref node_report) = node_report {
-                node_report.write_report(&mut out)?;
-            }
-            if json {
-                writeln!(out, "{}", report.to_json_filtered(block_limit, anomalies))?;
-            } else {
-                report.write_report_filtered(&mut out, block_limit, anomalies)?;
-            }
+            report.write_report(&mut out)?;
         }
         out.flush()?;
         Ok(())

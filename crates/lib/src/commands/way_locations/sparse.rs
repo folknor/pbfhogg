@@ -146,8 +146,9 @@ pub(in crate::commands) struct SparseArrayIndex {
     /// (negative IDs first), then loads the atomic value at `rank * 8`.
     referenced: RankedIdSet,
     mmap: memmap2::MmapMut,
-    /// The unlinked store, kept as the scratch file it was created as.
-    _file: crate::scratch::ScratchFile,
+    /// The unlinked store, kept as the scratch file it was created as. `None`
+    /// for a store without a slot.
+    _file: Option<crate::scratch::ScratchFile>,
 }
 
 impl SparseArrayIndex {
@@ -192,10 +193,12 @@ struct SharedSparseWriter<'a> {
 }
 
 impl<'a> SharedSparseWriter<'a> {
-    fn new(mmap: &'a mut memmap2::MmapMut, capacity_bytes: usize) -> Self {
-        assert!(capacity_bytes <= mmap.len());
+    fn new(mmap: &'a mut memmap2::MmapMut) -> Self {
+        let capacity_bytes = mmap.len();
         assert!(capacity_bytes.is_multiple_of(8));
-        // SAFETY: mmap is page-aligned, initialized, and covers capacity_bytes.
+        // SAFETY: mmap is page-aligned (the empty one too: a mapping of no bytes
+        // is still made, and starts on a page), initialized, and covers
+        // capacity_bytes.
         // Every u64 bit pattern is valid. All access during this exclusive
         // mapping borrow is through atomics, including duplicate node IDs.
         // The returned lifetime keeps the mmap borrowed until workers finish.
@@ -254,8 +257,7 @@ fn conflict_from_packed(node_id: i64, prev: u64, packed: u64) -> Error {
 pub(in crate::commands) struct StoreBuild {
     referenced: RankedIdSet,
     mmap: memmap2::MmapMut,
-    file: crate::scratch::ScratchFile,
-    capacity_bytes: usize,
+    file: Option<crate::scratch::ScratchFile>,
 }
 
 impl StoreBuild {
@@ -273,24 +275,26 @@ impl StoreBuild {
         host.invocation
             .counter("altw_pass1_store_bytes", total_bytes);
 
-        // No referenced nodes (e.g. every way has zero refs): posix_fallocate
-        // and mmap both reject a zero length, so back the store with one
-        // unused slot. The borrowed slot slice stays at `total_bytes`, so no
-        // rank can address it.
-        let file = open_anonymous_sparse_file(scratch, total_bytes.max(8))?;
-
-        // SAFETY: file is exclusively owned, opened read+write, sized to total_bytes.
-        let mmap = unsafe {
-            memmap2::MmapMut::map_mut(&file)
-                .map_err(|e| Error::from(e).context("failed to mmap sparse index values"))?
+        // Without a referenced node (no way, or no way with a ref) there is no
+        // file: it would hold nothing, `posix_fallocate` refuses a length of
+        // zero, and a run that needs no table must not fail for want of the
+        // space for one. So the store takes exactly the bytes that
+        // `exact_store_exceeds` charges, zero included. The pass over the nodes
+        // still runs, since it holds their blobs to their claims.
+        let (file, mapped) = if total_bytes == 0 {
+            (None, memmap2::MmapMut::map_anon(0))
+        } else {
+            let file = open_anonymous_sparse_file(scratch, total_bytes)?;
+            // SAFETY: file is exclusively owned, opened read+write, sized to total_bytes.
+            let mapped = unsafe { memmap2::MmapMut::map_mut(&file) };
+            (Some(file), mapped)
         };
-        let capacity_bytes = usize::try_from(total_bytes)
-            .map_err(|_| Error::internal("sparse index total_bytes does not fit in usize"))?;
+        let mmap =
+            mapped.map_err(|e| Error::from(e).context("failed to mmap sparse index values"))?;
         Ok(Self {
             referenced,
             mmap,
             file,
-            capacity_bytes,
         })
     }
 
@@ -301,7 +305,7 @@ impl StoreBuild {
     ) -> StoreSink<'a> {
         StoreSink {
             referenced: &self.referenced,
-            writer: SharedSparseWriter::new(&mut self.mmap, self.capacity_bytes),
+            writer: SharedSparseWriter::new(&mut self.mmap),
             counters,
         }
     }
@@ -402,8 +406,9 @@ crate::counters::counter_set! {
 /// 4 KB page. MADV_RANDOM disables that speculation for the store.
 /// Called after pass 1 completes so the near-sequential write pass
 /// keeps default behaviour. Advisory only - correctness is unaffected
-/// if the call fails - but the counter records whether it applied so a
-/// flat measurement can be told apart from a probe that never fired.
+/// if the call fails - but the counter records whether it succeeded so a
+/// flat measurement can be told apart from a probe that never fired. (On a
+/// store without a slot it succeeds with nothing to advise.)
 /// Counter-signal on file: external's stage-4 coord mmap measured
 /// MADV_RANDOM as a regression (killed useful readahead under 6
 /// workers streaming semi-ordered payloads); sparse pass 2 has no such
@@ -516,6 +521,28 @@ mod tests {
             panic!("platform allocation failed: {err}");
         }
         assert_eq!(file.metadata().expect("store metadata").len(), 4096);
+    }
+
+    /// A table without a slot takes no scratch space, so it cannot fail for want
+    /// of it, and no rank is inside it.
+    #[test]
+    fn a_store_of_no_nodes_is_empty() {
+        let dir = crate::path_guard::tests::scratch();
+        let host = crate::host::Host::for_tests();
+        let host = host.entered();
+        let scratch = crate::scratch::RunScratch::create(dir.path(), &host).unwrap();
+        let mut store =
+            super::StoreBuild::create(&scratch, crate::idset::IdSet::new(), &host).unwrap();
+        assert!(store.file.is_none());
+        assert_eq!(store.mmap.len(), 0);
+        let counters = super::Pass1Counters::default();
+        let tuple = |id| crate::scan::node::NodeTuple { id, lat: 1, lon: 2 };
+        store
+            .sink(&counters)
+            .store_blob(&[tuple(-1), tuple(0), tuple(1)], None)
+            .unwrap();
+        let index = store.finish(&counters, &host);
+        assert!([-1, 0, 1].iter().all(|&id| index.get(id).is_none()));
     }
 
     /// A failed preallocation leaves its file to the run directory, and the

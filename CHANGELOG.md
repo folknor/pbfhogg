@@ -154,6 +154,8 @@ Geocode indexes built with 0.7 can still be read.
 - `write::WriteOptions` and the module `write::options` are gone. `backend` is now an
   `Option<OutputBackend>`, and `OutputBackend` has no default, `from_flags` or
   `parallel_by_default` any more.
+- `OutputError::Unsynced` has a field `result`. A `match` that takes the variant apart
+  needs `..` or the field.
 - `Unresolved::WayNodeReferences` has a field, which says whether the input declares
   locations on its ways. A `match` needs `{ .. }` there.
 - Most result structs are `#[non_exhaustive]`, so that fields can be added without
@@ -416,6 +418,9 @@ In `geojson`:
   checked before a run, with `Region::validate`.
 - `pbfhogg::TagExpression`, a parsed tag filter expression.
 - `Element::id` and `Element::kind`.
+- `Error::published_result` has the result of an operation whose output is in place
+  although the call failed, because the directory could not be synced after that. The
+  result was lost.
 
 ### Fixed
 
@@ -442,8 +447,19 @@ In `geojson`:
   and does not send somebody who asked for ways to an export of nodes. If nodes are
   missing in a file whose ways have locations already, `export` and
   `add-locations-to-ways` no longer advise to put (0, 0) in the place of these.
-- `export` prints its summary, with the number of missing locations, also if the
-  directory of its output cannot be synced once the file is in place.
+- Every command that writes a file prints its summary also if the directory of the
+  output cannot be synced once the file is in place, and so do the other lines that
+  come after a run, such as the IDs that `getid --verbose` did not find. Among them is
+  the number of missing locations of `add-locations-to-ways` and `export`.
+- The note of `add-locations-to-ways --index-type sparse` about
+  `--index-type external` says that this does not go with `--force`, and no longer
+  that the external index takes the file, which was not checked.
+- An error about reading a blob again to copy it names the file and the blob in
+  `extract --simple` and `add-locations-to-ways`. Errors of `extract` about a blob now
+  say which one of the file it is, not only its offset.
+- The sparse index of `add-locations-to-ways` makes no temporary file if no way refers
+  to a node, and neither does `export --resolve-way-locations`. A full disk could
+  fail the run for a table with nothing in it.
 - An error of `export --metadata` about a user name names the element.
 - `tags-filter` on a change file keeps every create and modify with
   `visible="false"`, as it keeps every delete, and so does `changes::filter_changes`.

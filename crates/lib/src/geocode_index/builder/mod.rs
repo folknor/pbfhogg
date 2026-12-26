@@ -245,8 +245,7 @@ pub fn build_geocode_index<'a>(
     let mut output = output.0.bind_unissued(&host.invocation)?;
     host.invocation.check()?;
     let stats = build_geocode_index_to(input.into(), config, &mut output, host, scratch)?;
-    output.publish()?;
-    Ok(stats)
+    output.publish_with(stats)
 }
 
 /// [`build_geocode_index`] up to, and not including, publication. The

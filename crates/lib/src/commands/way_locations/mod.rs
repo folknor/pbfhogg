@@ -172,7 +172,8 @@ pub(in crate::commands) fn store_estimate_bytes(node_count: u64, saw_way: bool) 
 /// The rule for the counted store, pure: `referenced_count` slots of 8 bytes
 /// and `anon` bytes outside the allowance, against `budget`. Returns the
 /// verdict and the store's bytes. Widened, so no input can wrap it into a
-/// verdict.
+/// verdict. A store of no slot has no file (`StoreBuild::create`), so nothing is
+/// what it is charged.
 fn exact_store_exceeds(referenced_count: u64, anon: u128, budget: u64) -> (bool, u128) {
     let store = u128::from(referenced_count) * 8;
     let pct = u128::from(AUTO_STORE_BUDGET_PCT);

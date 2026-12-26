@@ -521,8 +521,7 @@ pub fn degrade<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = degrade_to(input.into(), &output, flags, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`degrade`] writing to a borrowed output it does not publish.

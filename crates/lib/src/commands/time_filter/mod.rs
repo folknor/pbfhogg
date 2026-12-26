@@ -207,8 +207,7 @@ pub fn snapshot_at<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = snapshot_at_to(input.into(), &output, cutoff, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`snapshot_at`] writing to a borrowed output it does not publish.

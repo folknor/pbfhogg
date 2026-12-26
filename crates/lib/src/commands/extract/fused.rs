@@ -300,19 +300,12 @@ pub(super) fn fused_pass(
         },
         |(), local: &mut Local, task| {
             let blobs = &schedule[components[task].clone()];
-            let locate = |d: &BlobDesc, e: crate::error::Error| {
-                e.locate(crate::error::Location::new(
-                    Some(source),
-                    None,
-                    Some(crate::ByteOffset(d.frame_offset)),
-                ))
-            };
             let mut prepared = Vec::with_capacity(blobs.len());
             for d in blobs {
                 if !prepared.is_empty() {
                     cancel.check()?;
                 }
-                let blob = prepare(shared_file, d, select, local).map_err(|e| locate(d, e));
+                let blob = prepare(shared_file, d, select, local).map_err(|e| d.locate(source, e));
                 local.read_buf.release_outlier(&host.invocation);
                 prepared.push(blob?);
             }
@@ -338,7 +331,7 @@ pub(super) fn fused_pass(
                         metrics,
                         local,
                     )
-                    .map_err(|e| locate(d, e))?,
+                    .map_err(|e| d.locate(source, e))?,
                 );
             }
             Ok(out)

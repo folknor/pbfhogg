@@ -156,8 +156,7 @@ pub fn select_parents<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = select_parents_to(input, &output, ids, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`select_parents`] writing to a borrowed output it does not publish.

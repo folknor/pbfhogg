@@ -113,6 +113,36 @@ mod geocode_smoke {
         files
     }
 
+    /// The error of an index that is in place, but whose directory could not be
+    /// synced, holds what the build returns otherwise.
+    #[test]
+    fn an_unsynced_index_keeps_its_stats() {
+        let dir = crate::common::test_scratch();
+        let input = dir.path().join("input.osm.pbf");
+        crate::common::write_synthetic_indexed_input(&input);
+        let index_dir = dir.path().join("index");
+        let host = crate::common::test_host();
+        host.invocation
+            .faults()
+            .arm_publish_fault(pbfhogg::test_hooks::PublishFault::DirSync);
+        let error = build_geocode_index(
+            &input,
+            &BuildConfig::default(),
+            index_output(
+                &index_dir,
+                pbfhogg::Overwrite::Refuse,
+                &pbfhogg::host::Diagnostics::discard(),
+            )
+            .unwrap(),
+            &host,
+            crate::common::scratch_in(dir.path()),
+        )
+        .unwrap_err();
+        Reader::open(&index_dir).expect("the index is in place");
+        let stats = error.published_result::<BuildStats>().expect("the stats");
+        assert_eq!(stats.smoke_test, SmokeOutcome::Passed);
+    }
+
     #[test]
     fn misfiled_fine_address_refuses_publication() {
         refuses_new_destination(GeocodeCellLevel::Fine, "fine");

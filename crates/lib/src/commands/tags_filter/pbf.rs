@@ -342,8 +342,7 @@ pub fn filter_by_tags<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = filter_by_tags_to(input, &output, expressions, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`filter_by_tags`] writing to a borrowed output it does not publish.

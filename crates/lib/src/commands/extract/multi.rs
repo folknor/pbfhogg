@@ -171,6 +171,7 @@ pub(super) fn try_extract_multi_single_pass(
                 bbox: meta.index.as_ref().and_then(|i| i.bbox),
                 index: meta.index,
                 passthrough: Passthrough::No,
+                blob_index: Some(meta.blob_index),
             };
             // Both decisions below are taken on indexdata claims, never decoded
             // to check: a blob claimed as nodes whose bbox misses every region
@@ -1420,6 +1421,7 @@ fn observed_node_write(
         bbox: None,
         index: None,
         passthrough: Passthrough::No,
+        blob_index: entry.blob_index(),
     };
     // Isolation against every observed node extent, no-hit and unkept blobs
     // included: a blob sharing a node ID with another needs the union of
@@ -1854,7 +1856,7 @@ impl MultiNodeConsumer<'_> {
         let frame = self
             .frame_buf
             .read_exact_at(&**self.input.file(), frame_start, blob.entry.frame_size())
-            .map_err(|e| self.input.locate_at(frame_start, e.into()))?;
+            .map_err(|e| self.input.locate_blob(&blob.entry, e.into()))?;
         for region in regions_of(&raw.mask) {
             self.cancel.check()?;
             self.writers[region].write_raw(frame)?;

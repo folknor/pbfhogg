@@ -1302,6 +1302,39 @@ fn altw_external_refuses_force_before_any_input() {
     );
 }
 
+/// What explicit sparse says about the external index is true whatever else was
+/// given: `--force` cannot go with it, and that the header declares the order
+/// does not make the input one that it takes.
+#[test]
+fn the_sparse_note_advises_nothing_that_is_refused() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("input.osm.pbf");
+    write_indexed_pbf(&input, &test_nodes(), &test_ways(), &[]);
+    for force in [false, true] {
+        let invocation_scratch = pbfhogg_test_scratch::scratch();
+        let mut run = CliInvoker::new(&invocation_scratch)
+            .arg("add-locations-to-ways")
+            .arg(&input)
+            .arg("-o")
+            .arg(dir.path().join(format!("out-{force}.osm.pbf")))
+            .args(["--index-type", "sparse"]);
+        if force {
+            run = run.arg("--force");
+        }
+        let out = run.run();
+        assert!(out.status.success(), "{}", out.stderr_str());
+        let stderr = out.stderr_str();
+        let note = stderr
+            .lines()
+            .find(|line| line.contains("--index-type external"))
+            .unwrap_or_else(|| panic!("no note on the external index:\n{stderr}"));
+        assert!(note.contains("Omit --index-type"), "{note}");
+        assert!(note.contains("without --force"), "{note}");
+        assert!(note.contains("requires sorted input"), "{note}");
+        assert!(!note.contains("eligible"), "{note}");
+    }
+}
+
 /// Without `--force`, an unindexed input on the external path is refused by
 /// the indexdata gate, which points at the indexed-generation workflow.
 #[test]

@@ -129,6 +129,24 @@ pub(super) struct BlobDesc {
     pub(super) index: Option<crate::blob_meta::BlobIndex>,
     /// Raw-passthrough state. See [`Passthrough`].
     pub(super) passthrough: Passthrough,
+    /// The blob's place in the file, to locate a failure of the work on it.
+    pub(super) blob_index: Option<u64>,
+}
+
+impl BlobDesc {
+    /// Locate a failure of the work on this blob of `source`.
+    #[cold]
+    pub(super) fn locate(
+        &self,
+        source: &std::sync::Arc<Path>,
+        err: crate::error::Error,
+    ) -> crate::error::Error {
+        err.locate_blob(crate::error::Location::new(
+            Some(source),
+            self.blob_index,
+            Some(crate::ByteOffset(self.frame_offset)),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +684,7 @@ pub(super) fn build_blob_schedule_with_passthrough(
                 } else {
                     Passthrough::No
                 },
+                blob_index: Some(meta.blob_index),
             });
         }
         Ok(())
@@ -740,7 +759,7 @@ where
     // local-scope Arc keeps the API simple.
     let shared_file = std::sync::Arc::new(input.open()?);
     // The input's identity, captured once; each worker borrows it to locate a
-    // failure with the frame offset the schedule handed it.
+    // failure with what the schedule says of the blob.
     let source: std::sync::Arc<Path> = std::sync::Arc::from(input.path());
     let source = &source;
 
@@ -767,6 +786,7 @@ where
         interleaved: crate::ordered_pool::Interleaved::new(decode_at),
         schedule,
         file: &shared_file,
+        source,
         frame_read_buf: Vec::new(),
         retained_nodes,
         reused_frames: 0,
@@ -807,13 +827,7 @@ where
                 Ok((frames, block_stats))
             })()
             // Cold: only a failure builds the location.
-            .map_err(|e| {
-                e.locate(crate::error::Location::new(
-                    Some(source),
-                    None,
-                    Some(crate::ByteOffset(d.frame_offset)),
-                ))
-            });
+            .map_err(|e| d.locate(source, e));
             // The read buffer follows its retention limit (read/read_buf.rs).
             local.read_buf.release_outlier(&host.invocation);
             result
@@ -868,6 +882,7 @@ struct PreadConsumer<'a> {
     interleaved: crate::ordered_pool::Interleaved<'a>,
     schedule: &'a [BlobDesc],
     file: &'a std::fs::File,
+    source: &'a std::sync::Arc<Path>,
     frame_read_buf: Vec<u8>,
     retained_nodes: Option<RetainedFrames>,
     reused_frames: usize,
@@ -907,7 +922,8 @@ impl PreadConsumer<'_> {
         // the decode route is equally exposed to.
         self.frame_read_buf.resize(d.frame_size, 0);
         self.file
-            .read_exact_at(&mut self.frame_read_buf, d.frame_offset)?;
+            .read_exact_at(&mut self.frame_read_buf, d.frame_offset)
+            .map_err(|e| d.locate(self.source, e.into()))?;
         self.writer
             .write_raw_owned(std::mem::take(&mut self.frame_read_buf))?;
         self.stats.nodes_in_region += nodes;

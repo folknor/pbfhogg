@@ -274,8 +274,7 @@ pub fn filter_changes(
         stream::Batching::PRODUCTION,
         host,
     )?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`filter_changes`] writing to a borrowed output it does not publish.

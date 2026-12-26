@@ -397,8 +397,7 @@ fn merge_and_publish(
     )?;
     // The run scratch goes before publication, as on every scratch path.
     drop(mode);
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`merge_and_publish`] writing to a borrowed output it does not publish.

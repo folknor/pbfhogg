@@ -143,8 +143,7 @@ pub fn reindex<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let stats = reindex_to(input.into(), &output, options, host)?;
-    output.publish()?;
-    Ok(stats)
+    output.publish_with(stats)
 }
 
 fn reindex_to(

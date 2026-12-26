@@ -199,7 +199,8 @@ fn diagnostic_prefix(kind: EventKind) -> Option<&'static str> {
 fn diagnostic_hint(key: &str) -> &'static str {
     match key {
         "altw.external_hint" => {
-            " Pass --index-type external to use it, or omit --index-type to let auto choose."
+            " Omit --index-type to let auto choose, or pass --index-type external, without \
+             --force, to use it."
         }
         "extract.passthrough_demoted" => " `pbfhogg check --index` checks it.",
         _ => "",

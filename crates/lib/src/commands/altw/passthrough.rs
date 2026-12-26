@@ -890,7 +890,7 @@ struct Pass2Consumer<'a> {
     rested: bool,
     file: &'a std::fs::File,
     writer: &'a mut PbfWriter<crate::file_writer::FileWriter>,
-    /// The input, to locate the blob whose claim does not fit.
+    /// The input, to locate a blob that cannot be read or whose claim does not fit.
     source: &'a std::sync::Arc<Path>,
     /// The scan for relation members ran, which held the claim of every blob of
     /// relations exact.
@@ -920,7 +920,17 @@ impl Pass2Consumer<'_> {
         // The frame is handed to the writer whole, so it is read into a
         // buffer of its own and the consumer keeps none between blobs.
         let mut frame = vec![0_u8; frame_size];
-        self.file.read_exact_at(&mut frame, desc.frame_offset)?;
+        let source = self.source;
+        let locate = |e: crate::error::Error| {
+            e.locate_blob(crate::error::Location::new(
+                Some(source),
+                Some(desc.blob_index),
+                Some(crate::ByteOffset(desc.frame_offset)),
+            ))
+        };
+        self.file
+            .read_exact_at(&mut frame, desc.frame_offset)
+            .map_err(|e| locate(e.into()))?;
         self.pt_pread_ns += t_pt.elapsed_ns();
         self.pt_bytes += frame_size as u64;
         self.pt_blobs += 1;
@@ -935,13 +945,9 @@ impl Pass2Consumer<'_> {
             Some(ElementKind::Relation) if self.relations_counted => {
                 counted.relations_written += desc.count;
             }
-            Some(ElementKind::Relation) => claimed.copy_relations(desc.count).map_err(|e| {
-                e.locate(crate::error::Location::new(
-                    Some(self.source),
-                    Some(desc.blob_index),
-                    Some(crate::ByteOffset(desc.frame_offset)),
-                ))
-            })?,
+            Some(ElementKind::Relation) => {
+                claimed.copy_relations(desc.count).map_err(locate)?;
+            }
             Some(ElementKind::Way) | None => {
                 // Ways never pass through (they need location splicing).
                 // `None` means a blob with no indexdata reached the consumer

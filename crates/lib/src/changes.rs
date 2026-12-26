@@ -42,7 +42,9 @@
 //!
 //! - [`Output`](crate::ErrorKind::Output): the output could not be put in its
 //!   place. An error after it replaced a file can leave the new one there:
-//!   see [`Output`](crate::Output#the-contract).
+//!   see [`Output`](crate::Output#the-contract). If only the sync of a directory
+//!   failed, with the output in its place, the error has the result of the
+//!   operation: see [`published_result`](crate::Error::published_result).
 //! - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output was
 //!   bound to another invocation than the host's.
 //!

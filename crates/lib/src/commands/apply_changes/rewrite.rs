@@ -388,8 +388,7 @@ pub fn apply_changes<'a>(
     // another file by now, or nowhere.
     output.keep_input(base.clone())?;
     let result = apply_changes_to(&base, changes, &output, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`apply_changes`] on valid options, writing to a borrowed output it does

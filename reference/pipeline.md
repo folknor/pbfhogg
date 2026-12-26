@@ -911,7 +911,7 @@ fallback keeps a separate store-only pass 1. Pass 1 workers store packed `(lat, 
 offset `numeric_rank_if_set(node_id) << 3` via relaxed `AtomicU64::swap`
 (a duplicate ID whose coordinates disagree is refused)
 directly into a pre-allocated, `MmapMut`-mapped values file
-(`referenced_count * 8` bytes) - no chunk format, no
+(`referenced_count * 8` bytes, and no file for no reference) - no chunk format, no
 serial writer bottleneck. Pass 2's `get(node_id)` is
 `numeric_rank_if_set(node_id)` plus an `AtomicU64::load` at the same offset;
 once pass 1 finishes, the store is advised `MADV_RANDOM` so pass 2's
@@ -1668,9 +1668,11 @@ so the innermost, most precise site wins. A pipeline sequence number is never a
 location: it counts a filtered subset, not the file. Errors that came out of a
 caller-supplied callback are never located by the library. The pread classify
 pools schedule `ScheduledBlob`s: `ScheduledBlob::location` stamps the frame
-start, and the blob ordinal only when the schedule knew it. Pools whose work
-items carry only a frame offset (extract's `pread_execute`, altw external
-stage 4) stamp the offset alone. None invents a blob ordinal.
+start, and the blob ordinal only when the schedule knew it. A pool whose work
+items carry only a frame offset (altw external stage 4) stamps the offset
+alone. None invents a blob ordinal. A consumer that reads a frame again to copy
+it locates that read as the workers locate theirs, and only the read: the write
+that follows is about the output.
 
 **Size refusals of re-encoded blocks.** The pipelined writer frames a block
 on the executor and returns a framing failure as that slot's ordered result,

@@ -602,29 +602,6 @@ set of positive IDs is also not charged when the table is judged
 (`way_locations/mod.rs` charges the negative ones). A fix charges
 `IdSet::footprint_bytes` while the sets grow.
 
-## CMD-173 - A run whose output is published but not synced loses its summary
-
-Reported by: the implementer of the located export (2026-12-26); read from
-source, not run.
-
-When the output is in place and only the directory sync fails, `export` now
-prints its summary. `add-locations-to-ways` does not, and with the summary goes
-the number of locations written as (0, 0). Other commands that write files are
-likely the same (not gone through). In the library the statistics are lost for
-good: the operation publishes by itself and returns only the error. A fix would
-carry them in the error or return them beside it.
-
-## CMD-174 - add-locations-to-ways advises a flag combination it then refuses
-
-Reported by: the scout and the implementer of the located export (2026-12-26);
-read from source, not run.
-
-On sorted, indexed input, `--index-type sparse --force` emits the note that
-advises `--index-type external` (`altw.external_hint`: the condition in
-`commands/altw/mod.rs` does not look at `allow_unindexed`, the flag text is in
-`crates/cli/src/host.rs`). `--index-type external` is refused together with
-`--force`. Leaving out `--index-type` works.
-
 ## CMD-176 - DEVIATIONS.md says more than osmium does about duplicate node IDs
 
 Reported by: the scout and the implementer of the located export (2026-12-26);
@@ -634,25 +611,6 @@ read from the vendored libosmium source, not run.
 says osmium's sparse index returns whichever record an unstable sort leaves
 first. `flex_mem` sorts only if IDs descend. On ordered input it returns the
 first record, and after a switch to its dense form the last.
-
-## CMD-177 - A failed reread of a verified frame in extract names no file
-
-Reported by: the scout of the error-location work (2026-12-26); read from
-source, not run.
-
-`PreadConsumer::passthrough` (`commands/extract/common.rs`) reads a verified
-node frame again with a bare `read_exact_at(..)?`, so an I/O failure there has
-neither path nor offset. The multi-region consumer locates its errors. This is
-an I/O fault only: an input rewritten during the run is outside the contract.
-
-## CMD-178 - The exact location table is charged 0 bytes where 8 are allocated
-
-Reported by: the implementer of the errors-and-limits work (2026-12-26); read
-from source.
-
-`exact_store_exceeds` (`commands/way_locations/mod.rs`) charges nothing for a
-store of no references, and `StoreBuild::create` (`sparse.rs`) makes one of at
-least 8 bytes. It only matters with a budget of a few bytes.
 
 ## CMD-179 - Limits in how a defect or a panic reaches the caller
 

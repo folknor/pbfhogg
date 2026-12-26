@@ -281,6 +281,8 @@ enum Prop {
     StagingDir,
     #[cfg_attr(not(pbfhogg_test_hooks), allow(dead_code))]
     SharedDir,
+    #[cfg_attr(not(pbfhogg_test_hooks), allow(dead_code))]
+    Unsynced,
 }
 
 struct Row {
@@ -1571,6 +1573,176 @@ fn a_quiet_run_prints_only_warnings_and_writes_the_same_outputs() {
     run_property(Prop::Quiet, quiet_run_prints_only_warnings, |row| {
         row.label != "diff (text)"
     });
+}
+
+/// Runs whose report the rows do not show: other summaries, and text that is
+/// printed beside a summary.
+#[cfg(pbfhogg_test_hooks)]
+const REPORTING: &[Row] = &[
+    reporting("cat", "cat --reindex", |c, i| {
+        Invocation::new(&["cat", "--reindex"])
+            .arg(c.fx.pbf(i))
+            .out("-o", pbf_out(c))
+    }),
+    reporting("cat", "cat --dedupe", |c, i| {
+        Invocation::new(&["cat", "--dedupe"])
+            .arg(c.fx.pbf(i))
+            .arg(c.fx.changed_pbf())
+            .out("-o", pbf_out(c))
+    }),
+    reporting("getid", "getid --verbose", |c, i| {
+        Invocation::new(&["getid", "--verbose"])
+            .arg(c.fx.pbf(i))
+            .out("-o", pbf_out(c))
+            .words(&["n1", "n987654"])
+    }),
+    reporting("getid", "getid --invert", |c, i| {
+        Invocation::new(&["getid", "--invert"])
+            .arg(c.fx.pbf(i))
+            .out("-o", pbf_out(c))
+            .words(&["n987654"])
+    }),
+    reporting("merge-changes", "merge-changes --simplify", |c, i| {
+        merge_changes_one_input(c, i).words(&["--simplify"])
+    }),
+    reporting("diff", "diff --osmium-summary", |c, i| {
+        diff_text(c, i).words(&["--osmium-summary"])
+    }),
+    reporting("diff", "diff of equal files", |c, i| {
+        Invocation::new(&["diff"])
+            .arg(c.fx.pbf(i))
+            .arg(c.fx.pbf(i))
+            .out("-o", c.out.join("diff.txt"))
+    }),
+];
+
+#[cfg(pbfhogg_test_hooks)]
+const fn reporting(
+    command: &'static str,
+    label: &'static str,
+    build: fn(&Ctx, Input) -> Invocation,
+) -> Row {
+    Row {
+        command,
+        label,
+        build,
+        kind: Kind::File,
+        tmp_dir: false,
+        ok_codes: &[0, 1],
+        gaps: &[],
+    }
+}
+
+/// Where the output is in place and only the sync of its directory fails, the
+/// run fails, and says everything a successful one says about that output. With
+/// nothing in place it reports nothing.
+#[cfg(pbfhogg_test_hooks)]
+fn an_unsynced_run_still_reports(fx: &Fx, row: &Row) -> Result<(), String> {
+    use pbfhogg::test_hooks::PublishFault;
+
+    let scratch = pbfhogg_test_scratch::scratch();
+    // Stderr with the output directory's name taken out.
+    let run = |faults: &[PublishFault]| {
+        let dir = crate::common::test_scratch();
+        let inv = (row.build)(
+            &Ctx {
+                fx,
+                out: dir.path(),
+            },
+            Input::Good,
+        );
+        let out = CliInvoker::new(&scratch)
+            .args(&inv.args)
+            .publish_faults(faults)
+            .run();
+        let present = inv.outputs.iter().filter(|path| path.exists()).count();
+        let text = out
+            .stderr_str()
+            .replace(&dir.path().display().to_string(), "OUT");
+        let lines: Vec<String> = text
+            .lines()
+            // The library's report of the index build ends in its wall time.
+            .filter(|line| !line.contains("Done in"))
+            .map(str::to_owned)
+            .collect();
+        (out, present == inv.outputs.len(), present, lines)
+    };
+    let (reference, _, _, wanted) = run(&[]);
+    ensure!(
+        exited_ok(row, &reference),
+        "the run without a fault failed; stderr:\n{}",
+        reference.stderr_str()
+    );
+    let (out, all_present, _, mut lines) = run(&[PublishFault::DirSync]);
+    ensure!(
+        out.status.code() == Some(crate::invoker::EXIT_FAILED) && all_present,
+        "exit {:?}, outputs in place: {all_present}; stderr:\n{}",
+        out.status.code(),
+        out.stderr_str()
+    );
+    let error = lines.pop().unwrap_or_default();
+    ensure!(
+        error.starts_with("Error: ") && error.contains("was published"),
+        "the last line must be the publication's error, not {error:?}"
+    );
+    ensure!(
+        lines == wanted,
+        "the unsynced run reported {lines:#?}, wanted {wanted:#?}"
+    );
+    let (out, _, present, lines) = run(&[PublishFault::BeforeInstall]);
+    ensure!(
+        out.status.code() == Some(crate::invoker::EXIT_FAILED) && present == 0,
+        "exit {:?}, {present} outputs in place; stderr:\n{}",
+        out.status.code(),
+        out.stderr_str()
+    );
+    // What a run says while it works comes first, and is the same. The index
+    // builder says all it has to say then.
+    let before = &lines[..lines.len() - 1];
+    ensure!(
+        wanted.starts_with(before)
+            && match wanted.get(before.len()) {
+                Some(next) => REPORT_OPENS.iter().any(|open| next.starts_with(open)),
+                None => row.kind == Kind::Dir,
+            },
+        "a run without an output printed {before:#?}, wanted what precedes the report in \
+         {wanted:#?}"
+    );
+    Ok(())
+}
+
+/// How the first line of each report on an output begins.
+#[cfg(pbfhogg_test_hooks)]
+const REPORT_OPENS: &[&str] = &[
+    "Rebuilt ",
+    "Reindexed ",
+    "Sorted ",
+    "Repacked ",
+    "Degraded ",
+    "Renumbered ",
+    "Wrote ",
+    "OSC filtered: ",
+    "Exported ",
+    "3 differences: ",
+    "3 changes: ",
+    "No differences ",
+    "Summary: ",
+    "Extract (",
+    "  [1] ",
+    "add-locations-to-ways: ",
+    "time-filter: ",
+    "Merge complete: ",
+    "Merged ",
+];
+
+#[cfg(pbfhogg_test_hooks)]
+#[test]
+fn a_published_but_unsynced_run_reports_what_it_wrote() {
+    run_property_on(
+        Prop::Unsynced,
+        an_unsynced_run_still_reports,
+        ROWS.iter().chain(REPORTING),
+    );
 }
 
 // ---------------------------------------------------------------------------

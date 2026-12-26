@@ -265,7 +265,13 @@ output any other way.
   `OutputError::Unsynced`, whose text says the output was published; every
   backup is then kept, its container synced best effort, and the error names
   each one (and says so if that sync failed too): until the replacement is
-  known to be durable, a backup may be the only durable copy. A lone file
+  known to be durable, a backup may be the only durable copy. The work was
+  complete, so the error also has the result that the operation would have
+  returned (`Error::published_result`): what the output holds, such as how
+  many locations were made up, is known nowhere else. It stays an error, not a
+  success with a flag, so that a caller cannot miss it, and one error type
+  serves every operation, at the price that the caller names the type of the
+  result. A lone file
   replaced under `Replace` has no backup to keep: its single rename is the
   replacement the caller asked for. Dropping an unpublished output removes
   only its staging entry.

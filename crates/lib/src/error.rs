@@ -676,6 +676,25 @@ impl Error {
         }
     }
 
+    /// The result of an operation whose output was published although the call
+    /// failed: only the sync of a directory failed after the output was in place
+    /// ([`OutputError::Unsynced`]). `T` is the type that the operation returns when
+    /// it succeeds, such as `AddLocationsToWaysStats`, or a `Vec` of
+    /// `ExtractStats` for `extract_many`.
+    ///
+    /// `None` for every other error, and for another type. Looks through
+    /// `io::Error` carriers and context, as [`is_cancelled`](Self::is_cancelled)
+    /// does, never through the cause of another error.
+    /// The module docs of `pbfhogg::transform` have an example.
+    #[must_use]
+    pub fn published_result<T: 'static>(&self) -> Option<&T> {
+        match self.kind() {
+            ErrorKind::Output(OutputError::Unsynced { result, .. }) => result.downcast_ref(),
+            ErrorKind::Io(io) => carried_error(io)?.published_result(),
+            _ => None,
+        }
+    }
+
     /// Attach `location`, unless this error already has one. The location
     /// is applied as a unit, never field by field, and an all-empty one
     /// counts as none.
@@ -1127,11 +1146,17 @@ pub enum OutputError {
     /// publication moved aside is kept, never removed, at the paths in
     /// `kept`; `kept_synced` is false when syncing one of those backups
     /// failed as well, so their own durability is unconfirmed too.
+    ///
+    /// The work was complete, so an operation that published its own output has a
+    /// result all the same. `result` holds it, in the type that the operation
+    /// returns when it succeeds: see [`Error::published_result`]. From
+    /// `BoundOutput::publish` and its like, which return nothing, it is `()`.
     Unsynced {
         path: PathBuf,
         source: io::Error,
         kept: Vec<PathBuf>,
         kept_synced: bool,
+        result: Box<dyn std::any::Any + Send + Sync>,
     },
     /// The destination's name, or a directory on the way to it, is one of
     /// the names pbfhogg leaves behind (`component`): an output is never

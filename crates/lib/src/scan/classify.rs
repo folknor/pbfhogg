@@ -139,12 +139,13 @@ impl ScheduledBlob {
         })
     }
 
-    /// An entry for a blob known by its frame and payload position but not
-    /// its ordinal (a schedule of extract `BlobDesc`s): its failures are
+    /// An entry for a blob known by its frame and payload position (a schedule
+    /// of extract `BlobDesc`s). Without `blob`, its ordinal, its failures are
     /// located with the file and the frame offset only. `claim` is the kind
     /// its indexdata claims, kept under [`KindClaims::Refuse`].
     pub(crate) fn at_frame(
         frame_start: u64,
+        blob: Option<u64>,
         data_offset: u64,
         data_size: usize,
         claim: Option<crate::ElementKind>,
@@ -152,7 +153,7 @@ impl ScheduledBlob {
     ) -> Result<Self> {
         Self::build(
             frame_start,
-            Self::UNKNOWN_ORDINAL,
+            blob.unwrap_or(Self::UNKNOWN_ORDINAL),
             data_offset,
             data_size,
             claim,

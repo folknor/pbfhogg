@@ -531,8 +531,7 @@ pub fn renumber<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = renumber_external_to(input, &output, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`renumber`] writing to a borrowed output it does not publish.

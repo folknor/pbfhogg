@@ -315,8 +315,7 @@ pub fn concatenate<'a, S: Into<InputSource<'a>> + Copy>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = cat_to(inputs, &output, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`concatenate`] writing to a borrowed output it does not publish.

@@ -365,8 +365,7 @@ pub fn select_by_id<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = select_by_id_to(input, &output, ids, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`select_by_id`] writing to a borrowed output it does not publish.
@@ -538,8 +537,7 @@ pub fn remove_by_id<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = remove_by_id_to(input, &output, ids, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`remove_by_id`] writing to a borrowed output it does not publish.

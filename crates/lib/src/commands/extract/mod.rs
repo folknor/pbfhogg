@@ -791,8 +791,7 @@ pub fn extract_many<'a>(
     // again through it.
     let pin = source.pin(host)?;
     let stats = extract_multi_to(&pin, regions, &outputs, options, host)?;
-    outputs.publish()?;
-    Ok(stats)
+    outputs.publish_with(stats)
 }
 
 /// Ask the host for the descriptors a multi-region run opens and holds, and
@@ -1209,8 +1208,7 @@ pub fn extract<'a>(
     // other open of it.
     let pin = input.into().pin(host)?;
     let result = extract_to(&pin, &output, region, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`extract`] writing to a borrowed output it does not publish.

@@ -81,7 +81,9 @@
 //!   reached again.
 //! - [`Output`](crate::ErrorKind::Output): the output could not be put in its
 //!   place. An error after it replaced a file can leave the new one there:
-//!   see [`Output`](crate::Output#the-contract).
+//!   see [`Output`](crate::Output#the-contract). If only the sync of a directory
+//!   failed, with the output in its place, the error has the result of the
+//!   operation: see [`published_result`](crate::Error::published_result).
 //! - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output was
 //!   bound to another invocation than the host's, or an operation that has
 //!   direct reads was asked for them in a build without the `linux-direct-io`
@@ -133,6 +135,30 @@
 //! )?;
 //! println!("{} blobs had no indexdata", stats.blobs_opened);
 //! # Ok::<(), pbfhogg::Error>(())
+//! ```
+//!
+//! Say what a file holds also if the call failed only once the file was in its
+//! place:
+//!
+//! ```rust,no_run
+//! use std::path::Path;
+//!
+//! use pbfhogg::transform::{SortOptions, SortStats, sort};
+//! use pbfhogg::{Output, Overwrite};
+//!
+//! # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+//! let output = Output::new(Path::new("sorted.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?;
+//! let sorted = sort(Path::new("a.osm.pbf"), output, &SortOptions::default(), host);
+//! let stats = match &sorted {
+//!     Ok(stats) => Some(stats),
+//!     // The file is there, but might not be after a crash of the system.
+//!     Err(error) => error.published_result::<SortStats>(),
+//! };
+//! if let Some(stats) = stats {
+//!     println!("{} blobs rewritten", stats.blobs_rewritten);
+//! }
+//! sorted.map(drop)
+//! # }
 //! ```
 
 pub use crate::commands::altw::{

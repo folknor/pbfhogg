@@ -213,8 +213,7 @@ pub fn sort<'a>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = sort_to(input, &output, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`sort`] writing to a borrowed output it does not publish.

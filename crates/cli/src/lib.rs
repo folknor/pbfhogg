@@ -2950,7 +2950,7 @@ pub fn run() -> process::ExitCode {
                              through unchanged",
                             ));
                         };
-                        let stats = pbfhogg::transform::reindex(
+                        let ran = pbfhogg::transform::reindex(
                             file,
                             output.open(&host)?,
                             &ReindexOptions {
@@ -2959,8 +2959,10 @@ pub fn run() -> process::ExitCode {
                                 direct_reads,
                             },
                             &host,
-                        )?;
-                        stats.write_summary(&mut host.diagnostics.summary_writer("cat.summary"))?;
+                        );
+                        reported(ran, |stats| {
+                            stats.write_summary(&mut host.diagnostics.summary_writer("cat.summary"))
+                        })?;
                         Ok(())
                     } else if dedupe {
                         let options = MergeOptions {
@@ -3646,22 +3648,24 @@ pub fn run() -> process::ExitCode {
                     // The output is checked before the scratch directory is made,
                     // so a missing output directory reports the output.
                     let output = output.open(&host)?;
-                    let stats = if simplify {
+                    let ran = if simplify {
                         let options = pbfhogg::changes::SimplifyChangesOptions {
                             allow_version_regression,
                             parallelism: jobs,
                         };
-                        pbfhogg::changes::simplify_changes(&changes, output, &options, &host)?
+                        pbfhogg::changes::simplify_changes(&changes, output, &options, &host)
                     } else {
                         // Made only where the run may spill (CommandPaths::of).
                         let scratch = paths.create_scratch_if_any(&host)?;
                         let options = pbfhogg::changes::MergeChangesOptions { parallelism: jobs };
-                        pbfhogg::changes::merge_changes(&changes, output, scratch, &options, &host)?
+                        pbfhogg::changes::merge_changes(&changes, output, scratch, &options, &host)
                     };
-                    stats.write_summary(
-                        &mut host.diagnostics.summary_writer("merge_changes.summary"),
-                        simplify,
-                    )?;
+                    reported(ran, |stats| {
+                        stats.write_summary(
+                            &mut host.diagnostics.summary_writer("merge_changes.summary"),
+                            simplify,
+                        )
+                    })?;
                     Ok(())
                 }
                 Command::Check {
@@ -4339,6 +4343,36 @@ fn run_tags_count(
     Ok(())
 }
 
+/// Print what a run reports about its output once that is in place: after a
+/// success, and where only the sync of a directory failed after that. How many
+/// locations were made up, say, is told nowhere else, and the output stays. The
+/// publication's error is then the one to report, whatever comes of `report`.
+fn reported<T: 'static>(
+    ran: pbfhogg::Result<T>,
+    report: impl FnOnce(&T) -> std::io::Result<()>,
+) -> pbfhogg::Result<T> {
+    match &ran {
+        Ok(result) => report(result)?,
+        Err(err) => {
+            if let Some(result) = err.published_result() {
+                drop(report(result));
+            }
+        }
+    }
+    ran
+}
+
+/// [`reported`] for text the CLI wrote to `output` itself: publish it, `stats`
+/// being what the run returned.
+fn publish_reported<T>(
+    output: pbfhogg::BoundOutput,
+    stats: T,
+    report: impl FnOnce(&T) -> std::io::Result<()>,
+) -> pbfhogg::Result<T> {
+    reported(output.publish(), |()| report(&stats))?;
+    Ok(stats)
+}
+
 fn run_cat(
     files: &[PathBuf],
     output: pbfhogg::Output,
@@ -4346,8 +4380,10 @@ fn run_cat(
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths: Vec<&std::path::Path> = files.iter().map(AsRef::as_ref).collect();
-    let stats = pbfhogg::transform::concatenate(&paths, output, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("cat.summary"))?;
+    reported(
+        pbfhogg::transform::concatenate(&paths, output, options, host),
+        |stats| stats.write_summary(&mut host.diagnostics.summary_writer("cat.summary")),
+    )?;
     Ok(())
 }
 
@@ -4357,9 +4393,14 @@ fn run_sort(
     options: &SortOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::transform::sort(file, output, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("sort.summary"))?;
-    host::note_unverified_claims(stats.elements_copied_claimed);
+    reported(
+        pbfhogg::transform::sort(file, output, options, host),
+        |stats| {
+            stats.write_summary(&mut host.diagnostics.summary_writer("sort.summary"))?;
+            host::note_unverified_claims(stats.elements_copied_claimed);
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -4369,10 +4410,14 @@ fn run_repack(
     options: &RepackOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::transform::repack(file, output, options, host)?;
-    stats.write_summary(
-        options.elements_per_blob,
-        &mut host.diagnostics.summary_writer("repack.summary"),
+    reported(
+        pbfhogg::transform::repack(file, output, options, host),
+        |stats| {
+            stats.write_summary(
+                options.elements_per_blob,
+                &mut host.diagnostics.summary_writer("repack.summary"),
+            )
+        },
     )?;
     Ok(())
 }
@@ -4384,10 +4429,14 @@ fn run_degrade(
     options: &DegradeOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::transform::degrade(file, output, flags, options, host)?;
-    stats.write_summary(
-        flags,
-        &mut host.diagnostics.summary_writer("degrade.summary"),
+    reported(
+        pbfhogg::transform::degrade(file, output, flags, options, host),
+        |stats| {
+            stats.write_summary(
+                flags,
+                &mut host.diagnostics.summary_writer("degrade.summary"),
+            )
+        },
     )?;
     Ok(())
 }
@@ -4398,9 +4447,14 @@ fn run_renumber(
     options: &RenumberOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::transform::renumber(file, output, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("renumber.summary"))?;
-    stats.report_warnings(&host.diagnostics);
+    reported(
+        pbfhogg::transform::renumber(file, output, options, host),
+        |stats| {
+            stats.write_summary(&mut host.diagnostics.summary_writer("renumber.summary"))?;
+            stats.report_warnings(&host.diagnostics);
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -4431,8 +4485,10 @@ fn run_tags_filter(
     options: &FilterByTagsOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::subset::filter_by_tags(file, output, expressions, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("tags_filter.summary"))?;
+    reported(
+        pbfhogg::subset::filter_by_tags(file, output, expressions, options, host),
+        |stats| stats.write_summary(&mut host.diagnostics.summary_writer("tags_filter.summary")),
+    )?;
     Ok(())
 }
 
@@ -4444,8 +4500,12 @@ fn run_tags_filter_osc(
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let options = pbfhogg::changes::FilterChangesOptions { parallelism };
-    let stats = pbfhogg::changes::filter_changes(changes, output, expressions, &options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("tags_filter.osc.summary"))?;
+    reported(
+        pbfhogg::changes::filter_changes(changes, output, expressions, &options, host),
+        |stats| {
+            stats.write_summary(&mut host.diagnostics.summary_writer("tags_filter.osc.summary"))
+        },
+    )?;
     Ok(())
 }
 
@@ -4546,8 +4606,7 @@ fn run_locate_and_export_ways(
 }
 
 /// Run an export into a staged file, publish it, and print what is in it once
-/// it is in place, also where the publication then failed to sync the directory:
-/// how many locations were made up is said nowhere else. The input/output alias
+/// it is in place ([`publish_reported`]). The input/output alias
 /// refusal already ran, against the destination, when the command's paths were
 /// checked.
 fn export_to_file<T>(
@@ -4561,21 +4620,7 @@ fn export_to_file<T>(
     let stats = export(&mut writer)?;
     // The checked flush that lets the output be published.
     writer.finish()?;
-    let published = output.publish();
-    match &published {
-        Ok(()) => summary(&stats)?,
-        Err(err)
-            if matches!(
-                err.kind(),
-                pbfhogg::ErrorKind::Output(pbfhogg::OutputError::Unsynced { .. })
-            ) =>
-        {
-            // The publication's failure is the one to report.
-            drop(summary(&stats));
-        }
-        Err(_) => {}
-    }
-    published
+    publish_reported(output, stats, summary).map(drop)
 }
 
 /// getid's and getparents' IDs: the positional ones already parsed (they
@@ -4713,6 +4758,17 @@ fn run_diff(
         suppress_common,
         verbose,
     };
+    let report = |stats: &pbfhogg::changes::DiffStats| {
+        if osmium_summary {
+            stats.write_osmium_summary(
+                &mut host.diagnostics.summary_writer("diff.osmium_summary"),
+            )?;
+        } else {
+            stats.write_summary(&mut host.diagnostics.summary_writer("diff.summary"))?;
+        }
+        host::note_unverified_claims(stats.common_claimed);
+        Ok(())
+    };
     let stats = if quiet {
         // The answer is the exit code: count, formatting nothing.
         // `validate_diff` refused every flag that shapes the text.
@@ -4724,8 +4780,7 @@ fn run_diff(
         out.finish()?;
         // A diff that found differences is a completed answer, not a
         // failure: its output is published like any other.
-        output.publish()?;
-        stats
+        publish_reported(output, stats, report)?
     } else {
         // A reader that leaves early stops the diff here, before its verdict
         // exists, so the run ends with success rather than with the
@@ -4735,18 +4790,9 @@ fn run_diff(
         // Past the comparison the verdict exists: a reader met only at the
         // final flush must not cost it.
         output::tolerate_reader_gone(out.flush())?;
+        report(&stats)?;
         stats
     };
-    if !quiet {
-        if osmium_summary {
-            stats.write_osmium_summary(
-                &mut host.diagnostics.summary_writer("diff.osmium_summary"),
-            )?;
-        } else {
-            stats.write_summary(&mut host.diagnostics.summary_writer("diff.summary"))?;
-        }
-        host::note_unverified_claims(stats.common_claimed);
-    }
     Ok(if stats.has_differences() {
         Outcome::Negative
     } else {
@@ -4912,8 +4958,10 @@ fn run_derive_changes(
         parallelism,
         direct_reads: direct_io,
     };
-    let stats = pbfhogg::changes::derive_changes(old, new, output, scratch, &options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("derive.summary"))?;
+    let stats = reported(
+        pbfhogg::changes::derive_changes(old, new, output, scratch, &options, host),
+        |stats| stats.write_summary(&mut host.diagnostics.summary_writer("derive.summary")),
+    )?;
     // The same verdict as a text diff: an OSC diff that holds changes is a
     // completed answer whose output is published, and exits 1.
     Ok(if stats.creates + stats.modifies + stats.deletes > 0 {
@@ -4934,11 +4982,16 @@ fn run_getid(
     if options.report_found {
         print_requested_ids(&id_set);
     }
-    let stats = pbfhogg::subset::select_by_id(input, output, &id_set, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("getid.summary"))?;
-    if let Some(found) = stats.found.as_ref() {
-        print_missing_ids(&id_set, found);
-    }
+    reported(
+        pbfhogg::subset::select_by_id(input, output, &id_set, options, host),
+        |stats| {
+            stats.write_summary(&mut host.diagnostics.summary_writer("getid.summary"))?;
+            if let Some(found) = stats.found.as_ref() {
+                print_missing_ids(&id_set, found);
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -4950,8 +5003,10 @@ fn run_getparents(
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let id_set = sources.resolve(options.direct_reads, host)?;
-    let stats = pbfhogg::subset::select_parents(input, output, &id_set, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("getparents.summary"))?;
+    reported(
+        pbfhogg::subset::select_parents(input, output, &id_set, options, host),
+        |stats| stats.write_summary(&mut host.diagnostics.summary_writer("getparents.summary")),
+    )?;
     Ok(())
 }
 
@@ -4963,9 +5018,14 @@ fn run_removeid(
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let id_set = sources.resolve(options.direct_reads, host)?;
-    let stats = pbfhogg::subset::remove_by_id(input, output, &id_set, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("getid.summary"))?;
-    host::note_unverified_claims(stats.elements_copied_claimed);
+    reported(
+        pbfhogg::subset::remove_by_id(input, output, &id_set, options, host),
+        |stats| {
+            stats.write_summary(&mut host.diagnostics.summary_writer("getid.summary"))?;
+            host::note_unverified_claims(stats.elements_copied_claimed);
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -5000,10 +5060,14 @@ fn run_extract(
     options: &ExtractOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::subset::extract(file, output, region, options, host)?;
-    stats.write_summary(
-        options.strategy,
-        &mut host.diagnostics.summary_writer("extract.summary"),
+    reported(
+        pbfhogg::subset::extract(file, output, region, options, host),
+        |stats| {
+            stats.write_summary(
+                options.strategy,
+                &mut host.diagnostics.summary_writer("extract.summary"),
+            )
+        },
     )?;
     Ok(())
 }
@@ -5079,15 +5143,18 @@ fn run_extract_config(
     // Extraction is all-or-nothing, and so, as far as failures allow, is
     // publication: the set is published as a group, rolling back members
     // already installed if a later one fails.
-    let all_stats = pbfhogg::subset::extract_many(file, &regions, outputs, options, host)?;
-    for (i, stats) in all_stats.iter().enumerate() {
-        // One summary writer per region, the region's label written into it
-        // ahead of the summary, so the label and the summary's first line
-        // are one event and `--quiet` drops both.
-        let mut summary = host.diagnostics.summary_writer("extract.summary");
-        write!(summary, "  [{}] {} - ", i + 1, destinations[i].display())?;
-        stats.write_summary(options.strategy, &mut summary)?;
-    }
+    let ran = pbfhogg::subset::extract_many(file, &regions, outputs, options, host);
+    reported(ran, |all_stats| {
+        for (i, stats) in all_stats.iter().enumerate() {
+            // One summary writer per region, the region's label written into it
+            // ahead of the summary, so the label and the summary's first line
+            // are one event and `--quiet` drops both.
+            let mut summary = host.diagnostics.summary_writer("extract.summary");
+            write!(summary, "  [{}] {} - ", i + 1, destinations[i].display())?;
+            stats.write_summary(options.strategy, &mut summary)?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -5098,15 +5165,20 @@ fn run_add_locations_to_ways(
     options: &AddLocationsToWaysOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::transform::add_locations_to_ways(file, output, scratch, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("altw.summary"))?;
-    // Any of them: three claims need not have a sum.
-    host::note_unverified_claims(
-        stats
-            .nodes_copied_claimed
-            .max(stats.nodes_dropped_claimed)
-            .max(stats.relations_copied_claimed),
-    );
+    reported(
+        pbfhogg::transform::add_locations_to_ways(file, output, scratch, options, host),
+        |stats| {
+            stats.write_summary(&mut host.diagnostics.summary_writer("altw.summary"))?;
+            // Any of them: three claims need not have a sum.
+            host::note_unverified_claims(
+                stats
+                    .nodes_copied_claimed
+                    .max(stats.nodes_dropped_claimed)
+                    .max(stats.relations_copied_claimed),
+            );
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -5117,8 +5189,10 @@ fn run_time_filter(
     options: &SnapshotAtOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::subset::snapshot_at(file, output, cutoff, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("time_filter.summary"))?;
+    reported(
+        pbfhogg::subset::snapshot_at(file, output, cutoff, options, host),
+        |stats| stats.write_summary(&mut host.diagnostics.summary_writer("time_filter.summary")),
+    )?;
     Ok(())
 }
 
@@ -5419,15 +5493,20 @@ fn run_apply_changes(
     opts: &pbfhogg::changes::ApplyChangesOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::changes::apply_changes(base, changes, output, opts, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("apply_changes.summary"))?;
-    // Any of them: three claims need not have a sum.
-    host::note_unverified_claims(
-        stats
-            .nodes_copied_claimed
-            .max(stats.ways_copied_claimed)
-            .max(stats.relations_copied_claimed),
-    );
+    reported(
+        pbfhogg::changes::apply_changes(base, changes, output, opts, host),
+        |stats| {
+            stats.write_summary(&mut host.diagnostics.summary_writer("apply_changes.summary"))?;
+            // Any of them: three claims need not have a sum.
+            host::note_unverified_claims(
+                stats
+                    .nodes_copied_claimed
+                    .max(stats.ways_copied_claimed)
+                    .max(stats.relations_copied_claimed),
+            );
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -5438,9 +5517,14 @@ fn run_merge_pbf(
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths: Vec<&std::path::Path> = inputs.iter().map(AsRef::as_ref).collect();
-    let stats = pbfhogg::transform::merge(&paths, output, options, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("cat.dedupe.summary"))?;
-    host::note_unverified_claims(stats.elements_copied_claimed);
+    reported(
+        pbfhogg::transform::merge(&paths, output, options, host),
+        |stats| {
+            stats.write_summary(&mut host.diagnostics.summary_writer("cat.dedupe.summary"))?;
+            host::note_unverified_claims(stats.elements_copied_claimed);
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 

@@ -456,7 +456,7 @@ mod tests {
         let second = PrimitiveBlock::from_vec(nodes(3..7)?.bytes)?;
         let second_bytes = Source::weight(&second);
         plan.budget = second_bytes.max(Source::weight(&first));
-        let entry = ScheduledBlob::at_frame(0, 4, 1, None, KindClaims::Refuse)?;
+        let entry = ScheduledBlob::at_frame(0, None, 4, 1, None, KindClaims::Refuse)?;
         let mut worker = config.worker();
         plan.ingest(entry, encode::decode(first, &mut worker, &config)?)?;
         let previous = Arc::downgrade(&plan.kinds[0].open.slices[0].source);

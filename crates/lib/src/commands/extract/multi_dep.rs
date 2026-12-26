@@ -237,6 +237,7 @@ pub(super) fn try_extract_multi_dependent(
                 bbox: idx.and_then(|i| i.bbox),
                 index: idx.copied(),
                 passthrough: Passthrough::No,
+                blob_index: Some(meta.blob_index),
             });
             // Kind and bbox are indexdata claims, believed without a decode
             // (reference/indexdata-trust.md), as in the single-region engines.
@@ -1260,13 +1261,7 @@ pub(super) fn write_pass(
                 Ok((frames, counts))
             })()
             // Cold: only a failure builds the location.
-            .map_err(|e| {
-                e.locate(crate::error::Location::new(
-                    Some(source),
-                    None,
-                    Some(crate::ByteOffset(d.frame_offset)),
-                ))
-            });
+            .map_err(|e| d.locate(source, e));
             // The read buffer follows its retention limit (read/read_buf.rs).
             local.read_buf.release_outlier(&host.invocation);
             result

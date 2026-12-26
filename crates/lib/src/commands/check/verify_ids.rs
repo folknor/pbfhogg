@@ -1676,6 +1676,7 @@ mod tests {
             .map(|&f| {
                 ScheduledBlob::at_frame(
                     f,
+                    None,
                     f + 10,
                     1,
                     None,

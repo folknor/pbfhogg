@@ -282,6 +282,7 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
                 bbox,
                 index: idx.copied(),
                 passthrough: Passthrough::No,
+                blob_index: Some(meta.blob_index),
             });
             // Kind and bbox are indexdata claims, believed without a decode: a
             // mislabelled blob lands in the wrong per-kind schedule and a node

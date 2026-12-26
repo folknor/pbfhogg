@@ -2298,6 +2298,42 @@ impl Drop for Target {
     }
 }
 
+/// What an authorized publication came to once every member was in place.
+#[must_use]
+enum Installed {
+    Synced,
+    /// Syncing a directory that the publication changed failed; the fields are
+    /// those of [`OutputError::Unsynced`].
+    Unsynced {
+        path: PathBuf,
+        source: io::Error,
+        kept: Vec<PathBuf>,
+        kept_synced: bool,
+    },
+}
+
+impl Installed {
+    /// The outcome for the caller. `result` says what the output holds, which is
+    /// as true of one that was not synced, so the error takes it along.
+    fn with<T: Send + Sync + 'static>(self, result: T) -> Result<T> {
+        match self {
+            Self::Synced => Ok(result),
+            Self::Unsynced {
+                path,
+                source,
+                kept,
+                kept_synced,
+            } => Err(new_output_error(OutputError::Unsynced {
+                path,
+                source,
+                kept,
+                kept_synced,
+                result: Box::new(result),
+            })),
+        }
+    }
+}
+
 /// Admit, decide and execute one publication unit: the one publication
 /// routine behind every shape (Decision B of the library harness design,
 /// ADR-0017 and ADR-0019).
@@ -2321,7 +2357,7 @@ fn publish_unit(
     targets: &mut [Target],
     invocation: &crate::host::Recorder,
     unit: &Enlisted,
-) -> Result<()> {
+) -> Result<Installed> {
     use crate::publication::{Decided, Decision};
     invocation.checkpoint_hook();
     {
@@ -2371,7 +2407,11 @@ fn publish_unit(
         Decided::Now {
             decision: Decision::RefusedError,
             ..
-        } => return ready,
+        } => {
+            return Err(ready.err().unwrap_or_else(|| {
+                Error::internal("an output that was ready was refused as not ready")
+            }));
+        }
         Decided::Earlier(_) => {
             return Err(Error::internal("an output's publication was decided twice"));
         }
@@ -2434,7 +2474,7 @@ fn execute(
     targets: &mut [Target],
     faults: &Faults,
     invocation: &crate::host::Recorder,
-) -> Result<()> {
+) -> Result<Installed> {
     let sync = PublishSync::new(invocation);
     let metrics = &sync;
     // The caller's timers stop here: the work is done, and what follows is
@@ -2533,19 +2573,19 @@ fn execute(
         kept.extend(target.commit(member, remove_backups, faults));
     }
     let Some((path, source)) = unsynced else {
-        return Ok(());
+        return Ok(Installed::Synced);
     };
     let mut kept_synced = true;
     for container in &kept {
         kept_synced &= sync_dir(container, metrics).is_ok();
     }
     // Cleanup warnings are emitted when the targets drop, after all of this.
-    Err(new_output_error(OutputError::Unsynced {
+    Ok(Installed::Unsynced {
         path,
         source,
         kept,
         kept_synced,
-    }))
+    })
 }
 
 /// Best effort after a rollback: the restored names are visible now; syncing
@@ -3377,13 +3417,22 @@ impl BoundOutput {
     /// published and only the directory sync failed. Publishing from a
     /// callback of a publication in progress under the same invocation is
     /// an invalid argument.
-    pub fn publish(mut self) -> Result<()> {
+    pub fn publish(self) -> Result<()> {
+        self.publish_with(())
+    }
+
+    /// [`publish`](Self::publish) for an operation that has `result` to return: the
+    /// error of an output that is in place but not synced holds it
+    /// ([`Error::published_result`]). Private to the crate, so that what an error
+    /// keeps alive is a plain result and never something of the caller's, such as
+    /// another output.
+    pub(crate) fn publish_with<T: Send + Sync + 'static>(mut self, result: T) -> Result<T> {
         let Some(unit) = self.unit.take() else {
             return Err(Error::internal("a set member was published on its own"));
         };
         // Under the unit's own permit, so never refused.
         let call = unit.permit.call();
-        publish_unit(std::slice::from_mut(&mut self.output.target), &call, &unit)
+        publish_unit(std::slice::from_mut(&mut self.output.target), &call, &unit)?.with(result)
     }
 }
 
@@ -3546,14 +3595,20 @@ impl BoundOutputDir {
     /// As [`BoundOutput::publish`]; [`OutputError::RollbackIncomplete`] if
     /// the swap failed and the previous directory could not be put back (the
     /// error names where it is kept).
-    pub fn publish(mut self) -> Result<()> {
+    pub fn publish(self) -> Result<()> {
+        self.publish_with(())
+    }
+
+    /// As [`BoundOutput::publish_with`].
+    pub(crate) fn publish_with<T: Send + Sync + 'static>(mut self, result: T) -> Result<T> {
         // Under the unit's own permit, so never refused.
         let call = self.unit.permit.call();
         publish_unit(
             std::slice::from_mut(&mut self.dir.target),
             &call,
             &self.unit,
-        )
+        )?
+        .with(result)
     }
 }
 
@@ -3786,14 +3841,19 @@ impl BoundOutputSet {
     /// # Errors
     /// As [`BoundOutput::publish`], plus [`OutputError::RollbackIncomplete`]
     /// naming every member whose previous state could not be restored.
-    pub fn publish(mut self) -> Result<()> {
+    pub fn publish(self) -> Result<()> {
+        self.publish_with(())
+    }
+
+    /// As [`BoundOutput::publish_with`].
+    pub(crate) fn publish_with<T: Send + Sync + 'static>(mut self, result: T) -> Result<T> {
         let mut targets: Vec<Target> = Vec::with_capacity(self.members.len());
         for member in self.members.drain(..) {
             targets.push(member.output.target);
         }
         // Under the unit's own permit, so never refused.
         let call = self.unit.permit.call();
-        publish_unit(&mut targets, &call, &self.unit)
+        publish_unit(&mut targets, &call, &self.unit)?.with(result)
     }
 }
 
@@ -5718,6 +5778,37 @@ mod tests {
             assert!(matches!(output_error(&err), OutputError::Unsynced { .. }));
             assert!(err.to_string().contains("was published"), "{err}");
             assert_eq!(fs::read(&dest).unwrap(), b"new");
+        }
+
+        /// The error of an output that is in place holds the operation's result,
+        /// in its own type and whatever the error went through. No other failure of
+        /// the publication does, nor an error that such a one only caused.
+        #[test]
+        fn an_unsynced_output_keeps_the_result() {
+            let publish = |name: &str, fault| {
+                let dir = scratch();
+                let out = Output::new(dir.path().join(name), Overwrite::Refuse, &discard())
+                    .unwrap()
+                    .bind(&armed(&[fault]))
+                    .unwrap();
+                stage(&out, b"new").unwrap();
+                out.publish_with(vec![7_u64, 8]).unwrap_err()
+            };
+            let err = publish("a", PublishFault::DirSync);
+            assert_eq!(err.published_result::<Vec<u64>>(), Some(&vec![7, 8]));
+            assert_eq!(err.published_result::<u64>(), None);
+            let carried = Error::from(io::Error::from(err.clone().context("while testing")));
+            assert_eq!(carried.published_result::<Vec<u64>>(), Some(&vec![7, 8]));
+            let nested = Error::from(io::Error::new(
+                io::ErrorKind::StorageFull,
+                io::Error::from(err.clone()),
+            ));
+            assert_eq!(nested.published_result::<Vec<u64>>(), Some(&vec![7, 8]));
+            let caused = Error::external(err);
+            assert_eq!(caused.published_result::<Vec<u64>>(), None);
+
+            let err = publish("b", PublishFault::BeforeInstall);
+            assert_eq!(err.published_result::<Vec<u64>>(), None);
         }
 
         /// A directory taken back out of its destination whose previous

@@ -958,14 +958,14 @@ fn simple_relations_two_phase(
 }
 
 /// The classify pools' schedule for `descs`, in the same order, so a pool
-/// position indexes `descs`. Failures are located by file and frame offset
-/// (an extract schedule carries no blob ordinal).
+/// position indexes `descs`.
 fn scheduled(descs: &[&BlobDesc]) -> Result<Vec<crate::scan::classify::ScheduledBlob>> {
     descs
         .iter()
         .map(|d| {
             crate::scan::classify::ScheduledBlob::at_frame(
                 d.frame_offset,
+                d.blob_index,
                 d.offset,
                 d.size,
                 d.kind,

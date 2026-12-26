@@ -675,7 +675,8 @@ Every output a command writes - PBF, OSC, diff text, GeoJSON, every file of
   rename itself is the last step, and the few failures possible after it are
   reported as such: a directory sync that fails after the output was put in
   place is an error that says the output *was* published (naming any backup
-  of a replaced output, which is then kept), and a group whose rollback
+  of a replaced output, which is then kept), after the summary that a
+  successful run prints, and a group whose rollback
   cannot complete names what is left where. A single file output that
   replaced an existing file keeps no copy of the previous version, so its
   rename is never undone: a failure after it leaves the new output in place

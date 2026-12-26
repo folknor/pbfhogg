@@ -30,8 +30,8 @@ pub enum LocationIndex {
     /// Look nodes up in one table.
     ///
     /// The table is a temporary file, mapped into memory, of 8 bytes for each
-    /// node that ways refer to, whether the input has it or not, and of 8 bytes
-    /// if there is none. For input with
+    /// node that ways refer to, whether the input has it or not. There is no file if
+    /// they refer to none. For input with
     /// indexdata it can be a table in memory of all nodes instead, if the
     /// [`Host`](crate::host::Host) knows of enough memory and
     /// [`inject_prepass`](AddLocationsToWaysOptions::inject_prepass) is off.
@@ -432,8 +432,7 @@ pub fn add_locations_to_ways<'a>(
     host.invocation.check()?;
     let result = add_locations_to_ways_to(input, &output, &scratch, options, host)?;
     drop(scratch);
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`add_locations_to_ways`] writing to a borrowed output it does not publish.
@@ -495,7 +494,10 @@ fn add_locations_to_ways_to<'a>(
     // Suggest external index for sorted indexed PBFs on *explicit* sparse
     // selection only. When auto resolved to sparse it has already explained
     // why on stderr (the store fits, or no budget could justify external);
-    // hinting external there would contradict that note.
+    // hinting external there would contradict that note. Nothing here has
+    // established that external takes this input (that needs a walk of its own:
+    // `walk_and_admit`), nor that the request may name it, so the text says what
+    // external needs and promises nothing.
     let hint_external =
         options.index == LocationIndex::Sparse && indexdata_present && front.is_sorted()?;
     drop(front);
@@ -504,11 +506,9 @@ fn add_locations_to_ways_to<'a>(
             host.diagnostics,
             Note,
             "altw.external_hint",
-            "this sorted indexed PBF is eligible for the external index, \
-             which uses bounded working memory and sequential I/O. Sparse is faster \
-             while its node store fits in the page cache; external avoids the \
-             page-cache thrashing sparse hits when it does not. The automatic \
-             choice picks between them from the estimated store size."
+            "the sparse index is the faster one while its node store fits in the \
+             page cache. Where it does not, the external index can avoid the \
+             page-cache thrashing. It requires sorted input with indexdata throughout."
         );
     }
 

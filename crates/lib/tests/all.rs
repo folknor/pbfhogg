@@ -196,6 +196,8 @@ mod publication;
 mod read_paths;
 #[cfg(feature = "transform")]
 mod renumber_external;
+#[cfg(any(feature = "subset", feature = "transform"))]
+mod reread_errors;
 mod roundtrip;
 #[cfg(all(feature = "changes", feature = "subset", feature = "transform"))]
 mod roundtrip_invariants;

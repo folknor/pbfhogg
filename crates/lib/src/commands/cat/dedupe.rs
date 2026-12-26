@@ -223,8 +223,7 @@ pub fn merge<'a, S: Into<InputSource<'a>> + Copy>(
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
     let result = merge_pbf_to(inputs, &output, options, host)?;
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`merge`] writing to a borrowed output it does not publish.

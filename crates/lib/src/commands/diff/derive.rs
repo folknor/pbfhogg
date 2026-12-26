@@ -174,8 +174,7 @@ pub fn derive_changes<'a, 'b>(
     host.invocation.check()?;
     let result = derive_changes_to(old.into(), new.into(), &output, &scratch, options, host)?;
     drop(scratch);
-    output.publish()?;
-    Ok(result)
+    output.publish_with(result)
 }
 
 /// [`derive_changes`] writing to a borrowed output it does not publish. The

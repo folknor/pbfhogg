@@ -179,7 +179,7 @@ impl LocateAndExportWaysStats {
 /// `scratch`, mapped into memory, of 8 bytes for each different node of the ways that
 /// [`expressions`](LocateAndExportWaysOptions::expressions) and
 /// [`properties`](LocateAndExportWaysOptions::properties) choose, whether the input
-/// has it or not (and of 8 bytes if there is none), or a
+/// has it or not (and no file if there is none), or a
 /// table in memory of all nodes, if the
 /// [`Host`](crate::host::Host) knows of enough memory. The IDs of the nodes are
 /// held in memory with the first. The box does not make the table smaller, as it

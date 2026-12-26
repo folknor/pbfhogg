@@ -19,6 +19,13 @@
 //! `RANDOM` (`InputSource::open_random_access`). A command that pins its input opens this front, and every pass
 //! after it, from the [`PinnedInput`](crate::PinnedInput), so
 //! the separate descriptions are all of one file.
+//!
+//! Under direct reads the front is opened `O_DIRECT` even where the passes
+//! after it are buffered (add-locations-to-ways, extract), and a system
+//! that refuses that open fails the run. That is on purpose (ADR-0012). Opening
+//! such a front buffered, or falling back to it, would drop what the caller
+//! asked for without a word, and the route, so what the passes read, is often
+//! decided by what the front says.
 
 use std::path::Path;
 

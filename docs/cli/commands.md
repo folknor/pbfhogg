@@ -3096,7 +3096,10 @@ Where commands use `--direct-io` (O_DIRECT bypass of page cache) and `--io-uring
 <!-- io-reach:end -->
 
 Only the listed paths bypass the page cache. A front read means the header
-and first-blob indexdata probe, not the bulk scan. `check --refs` and
+and first-blob indexdata probe, not the bulk scan. A direct open that the
+system refuses fails the command, even one for a front read where every later
+read would have been buffered: `--direct-io` is never quietly dropped for a
+read that has a direct path. `check --refs` and
 `check --locations` alone refuse `--direct-io`; select `--ids` or `--index`
 too to give it work. Input-dependent fallbacks keep accepting the flag. The flag remains accepted
 on paths that currently ignore it, including unfiltered `inspect tags`.

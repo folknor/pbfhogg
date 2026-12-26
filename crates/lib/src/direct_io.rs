@@ -202,8 +202,8 @@ mod imp {
     /// its reads must keep. The open `crate::read::input` has no flag for. A
     /// platform refusal names the path inside its source, as
     /// [`crate::error::direct_io_open_error_at`] renders it; any other
-    /// failure is an ordinary I/O error the caller names. Tests only:
-    /// production reads open through `crate::read::input`'s pinned opens.
+    /// failure is an ordinary I/O error with the path as context. Tests only:
+    /// production reads open through `crate::read::input`.
     #[cfg(all(test, feature = "linux-direct-io"))]
     pub(crate) fn open_for_read(path: &Path) -> Result<(File, usize)> {
         open_for_read_verified(path, path, 0, |_| Ok(()), |_| Ok(()), None)

@@ -1128,6 +1128,12 @@ impl DirectExtents {
             DIRECT_READ_AHEAD_JOBS,
             startup,
         )
+        .map_err(|e| {
+            e.context(format!(
+                "failed to set up direct reads of {}",
+                path.display()
+            ))
+        })
     }
 
     /// The source with `workers` read-ahead threads keeping `depth` jobs
@@ -1628,6 +1634,19 @@ mod tests {
             64 << 20,
         );
         walk(&mut h, &sizes);
+    }
+
+    /// A source that cannot be set up over an open file names the input. An
+    /// alignment no allocation can have stands in for memory running out.
+    #[test]
+    fn a_failed_setup_names_the_input() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.path().join("in.bin");
+        std::fs::write(&path, b"bytes").unwrap();
+        let file = File::open(&path).unwrap();
+        let err = DirectExtents::from_opened(file, 3, &path).err().unwrap();
+        let named = format!("failed to set up direct reads of {}", path.display());
+        assert!(err.report().contains(&named), "{}", err.report());
     }
 
     #[test]

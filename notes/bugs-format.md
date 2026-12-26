@@ -37,18 +37,6 @@ run. The parse tables beside it now follow the retention rule through
 path, where a stricter line already cost wall once, so a fix wants the
 release at the scan boundary and a planet cell. Not measured.
 
-## FMT-054 - InputFile::for_reads drops a direct-read request without the feature
-
-Reported by: the scouts of the shared output options (2026-12-25). Unverified
-suspicion: no caller that loses the setting is known.
-
-`InputFile::for_reads` (`read/input.rs`) opens through the page cache, saying
-nothing, when `direct` is true in a build without `linux-direct-io`. The
-callers looked at open the file earlier in a way that refuses such a request
-(renumber's last hop to that refusal was not read). A new caller without an
-earlier open would silently lose the setting. Refusing in `for_reads` itself
-would remove the reliance.
-
 ## FMT-055 - A user name in string 0 is dropped for a versionless dense node
 
 Reported by: the spar on the `inspect` digest (2026-12-26); read from source by

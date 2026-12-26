@@ -363,11 +363,12 @@ fn index_with_aliases(
     direct_io: bool,
     host: &crate::host::Entered<'_>,
 ) -> Result<(Vec<crate::HeaderBlock>, Indexed)> {
+    // The walk's own open refuses this too, but only after the pool has been
+    // started, where a cancellation can come first.
     #[cfg(not(feature = "linux-direct-io"))]
     if direct_io {
         return Err(crate::file_reader::direct_reads_unsupported());
     }
-    #[cfg(feature = "linux-direct-io")]
     if direct_io {
         return index_over(inputs, aliases, policy, host, |input| {
             HeaderWalker::open_direct(input, host)
@@ -1554,10 +1555,11 @@ pub(crate) fn open_sources(
     splice: bool,
     invocation: &crate::host::Recorder,
 ) -> Result<Sources> {
-    let direct = direct_reads && cfg!(feature = "linux-direct-io");
     let mut files = Vec::with_capacity(inputs.len());
     for pin in inputs {
-        files.push(Source::open(&pin, direct, invocation)?);
+        files.push(Source {
+            input: InputFile::for_reads(&pin, direct_reads, invocation)?,
+        });
     }
     Ok(Sources {
         files,
@@ -1599,19 +1601,6 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    fn open(pin: &PinnedInput, direct: bool, _invocation: &crate::host::Recorder) -> Result<Self> {
-        #[cfg(feature = "linux-direct-io")]
-        if direct {
-            return Ok(Self {
-                input: InputFile::direct(pin, _invocation)?,
-            });
-        }
-        let _ = direct;
-        Ok(Self {
-            input: InputFile::open(pin)?,
-        })
-    }
-
     /// Locate a failure at byte `offset` of this input.
     #[cold]
     pub(crate) fn locate_at(&self, offset: u64, err: Error) -> Error {
@@ -2525,5 +2514,35 @@ mod tests {
             matches!(refused.kind(), crate::ErrorKind::InvalidData { .. }),
             "{refused:?}"
         );
+    }
+
+    /// Both passes of a merge refuse direct reads in a build without them:
+    /// pass 1 before its pool, which would find the run cancelled here, and
+    /// pass 2 at each open.
+    #[cfg(not(feature = "linux-direct-io"))]
+    #[test]
+    fn a_build_without_direct_reads_refuses_both_passes() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("in.osm.pbf");
+        std::fs::write(&input, b"never read").expect("write");
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let policy = IndexPolicy {
+            require_sorted: None,
+            accept_partial_index: true,
+            distrust_metadata: false,
+            order_versions: false,
+        };
+        let pins = vec![PinnedInput::pin(&input, &host).expect("pin")];
+        host.invocation.cancel();
+        let pass_1 = index_merge_inputs(&pins, &policy, true, &host).err();
+        let pass_2 = open_sources(pins, true, false, &host.invocation).err();
+        for (pass, err) in [(1, pass_1), (2, pass_2)] {
+            assert!(
+                err.as_ref()
+                    .is_some_and(|e| matches!(e.kind(), crate::ErrorKind::InvalidArgument { .. })),
+                "pass {pass}: {err:?}"
+            );
+        }
     }
 }

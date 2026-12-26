@@ -885,7 +885,7 @@ impl HeaderWalker<crate::read::direct_positional::DirectPositional> {
     /// A filesystem that refuses `O_DIRECT`, or an alignment the buffers
     /// cannot keep, is the `direct-io` platform refusal, and a replaced
     /// pinned input its own refusal; any other open failure names the
-    /// input, as `FileReader` names it. No advice is given: there is no
+    /// input. No advice is given: there is no
     /// readahead to suppress. The walker cannot be moved to another thread
     /// (its reads share one aligned scratch buffer).
     pub(crate) fn open_direct<'a>(
@@ -894,16 +894,7 @@ impl HeaderWalker<crate::read::direct_positional::DirectPositional> {
     ) -> Result<Self> {
         let source = source.into();
         let path = source.path();
-        let (file, align) = source.open_direct(Some(&host.invocation)).map_err(|e| {
-            if matches!(
-                e.kind(),
-                crate::ErrorKind::PlatformUnsupported { .. } | crate::ErrorKind::InputReplaced
-            ) {
-                e
-            } else {
-                e.context(format!("failed to open {}", path.display()))
-            }
-        })?;
+        let (file, align) = source.open_direct(Some(&host.invocation))?;
         let file_size = stat_size(&file, path)?;
         #[cfg(test)]
         tests::record_direct_open();
@@ -919,6 +910,21 @@ impl HeaderWalker<crate::read::direct_positional::DirectPositional> {
             &host.invocation,
         ));
         Ok(Self::over(file, file_size, path, host))
+    }
+}
+
+#[cfg(not(feature = "linux-direct-io"))]
+impl HeaderWalker {
+    /// The refusal of an `O_DIRECT` walk in a build without
+    /// `linux-direct-io`, before anything is opened. It is an opener like the
+    /// other, so a caller choosing between the two walks has no build in
+    /// which it can drop the request. No such walk exists here, so the type
+    /// is the buffered walker's.
+    pub(crate) fn open_direct<'a>(
+        _source: impl Into<crate::read::input::InputSource<'a>>,
+        _host: &crate::host::Entered<'_>,
+    ) -> Result<Self> {
+        Err(crate::file_reader::direct_reads_unsupported())
     }
 }
 

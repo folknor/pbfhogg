@@ -113,7 +113,6 @@ pub(super) fn walk_blob_schedules(
     // starts at the beginning and consumes the leading frame itself; the
     // walker would accept a data blob there, so the leading-header contract
     // is the caller's earlier read, not this check.
-    #[cfg(feature = "linux-direct-io")]
     if direct {
         return walk(
             &mut crate::read::header_walker::HeaderWalker::open_direct(input, host)?,
@@ -122,7 +121,6 @@ pub(super) fn walk_blob_schedules(
             publisher,
         );
     }
-    let _ = direct;
     // Buffered, the walk has header helpers once pass 1's workers exist:
     // its pool opens the admission then.
     let admission = publisher.admission();

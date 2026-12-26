@@ -107,19 +107,6 @@ backend takes byte ranges (`OutputBackend::supports_copy_range`): with
 `--direct-io --io-uring`, or in the library with direct reads and any backend
 but `Direct`, the splice route runs.
 
-## CMD-127 - A refused O_DIRECT open fails runs that barely read directly
-
-Reported by: the implementer of the shared output options (2026-12-25); read
-from source, not reproduced.
-
-On indexed input, sparse add-locations-to-ways reads all node and way bodies
-through the page cache under `--direct-io`, and so do the external join's
-stages, yet a file system that refuses `O_DIRECT` fails the run at the small
-front read. The same seems to hold for repack, extract and multi-extract, by a
-first reading only. `notes/todo.md` "Direct reads for the remaining buffered
-worker pools" covers moving the reads to the direct path, not that the refusal
-today comes from a read that hardly matters.
-
 ## CMD-128 - Library error messages and docs name commands or the wrong stream
 
 Reported by: the scouts of the feature gates and of the shared output options

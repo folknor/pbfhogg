@@ -1702,7 +1702,9 @@ impl StdError for OpenFailed {
 /// refusal renders as `platform feature direct-io unavailable: failed to
 /// open <path>: <os text>`: the path rides inside the refusal's source, so
 /// the refusal stays the outermost text. Any other failure is an ordinary
-/// `Io` error without the path; the caller adds it as context.
+/// `Io` error with the context `failed to open <path>`, the text of the
+/// buffered open (`crate::read::input::open`). Named here, where the failed
+/// call is known to be the open, so no opener names it again.
 #[cfg(feature = "linux-direct-io")]
 pub(crate) fn direct_io_open_error_at(path: &Path, error: io::Error) -> Error {
     if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
@@ -1716,7 +1718,7 @@ pub(crate) fn direct_io_open_error_at(path: &Path, error: io::Error) -> Error {
         );
         Error::platform_unsupported("direct-io", named)
     } else {
-        Error::from(error)
+        Error::from(error).context(format!("failed to open {}", path.display()))
     }
 }
 

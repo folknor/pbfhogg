@@ -76,20 +76,6 @@ impl Drop for DirectStream {
     }
 }
 
-/// Name the file an open failed on, keeping the original error (and so its
-/// [`io::ErrorKind`] and OS error) as the cause, so callers matching on
-/// `NotFound` still match.
-///
-/// A bare `No such file or directory (os error 2)` is what a user saw for
-/// a mistyped input path: true, and useless on a command with several
-/// inputs. The path is known here and nowhere below here. The same text as
-/// [`crate::read::input::open`], which the buffered open goes through.
-#[cfg(feature = "linux-direct-io")]
-fn open_error(path: &Path, err: impl Into<Error>) -> Error {
-    err.into()
-        .context(format!("failed to open {}", path.display()))
-}
-
 /// The refusal of an `O_DIRECT` read in a build without `linux-direct-io`,
 /// shared by every read path that can be asked for one.
 #[cfg(not(feature = "linux-direct-io"))]
@@ -496,29 +482,15 @@ impl FileReader {
 }
 
 /// Open `source` with `O_DIRECT` and build a reader over it with `build`.
-/// A platform refusal already names the path inside its source, so it stays
-/// the outermost text, and a replaced pinned input is its own refusal; any
-/// other failure gets the context.
+/// Each names the input in its own failures.
 #[cfg(feature = "linux-direct-io")]
 fn open_direct_with<T>(
     source: InputSource<'_>,
     invocation: &crate::host::Recorder,
     build: impl FnOnce(std::fs::File, usize, &Path) -> Result<T>,
 ) -> Result<T> {
-    let path = source.path();
-    source
-        .open_direct(Some(invocation))
-        .and_then(|(file, align)| build(file, align, path))
-        .map_err(|e| {
-            if matches!(
-                e.kind(),
-                crate::ErrorKind::PlatformUnsupported { .. } | crate::ErrorKind::InputReplaced
-            ) {
-                e
-            } else {
-                open_error(path, e)
-            }
-        })
+    let (file, align) = source.open_direct(Some(invocation))?;
+    build(file, align, source.path())
 }
 
 impl FileReader {

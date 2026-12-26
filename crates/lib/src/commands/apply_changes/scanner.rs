@@ -95,12 +95,7 @@ pub(super) struct ScannerLocations {
 pub(super) struct ScannerConfig<'a> {
     /// The run's pinned base; the walker opens its own description of it.
     pub base: &'a PinnedInput,
-    /// Walk the base `O_DIRECT` (the run's `direct_reads`; ignored in a
-    /// build without `linux-direct-io`, as every direct read is).
-    #[cfg_attr(
-        not(feature = "linux-direct-io"),
-        allow(dead_code, reason = "read only by the direct walk")
-    )]
+    /// Walk the base `O_DIRECT` (the run's `direct_reads`).
     pub direct_reads: bool,
     pub diff: &'a SortedDiff,
     /// `Some` under `--locations-on-ways`, which enables the node→way
@@ -131,7 +126,6 @@ pub(super) struct ScannerConfig<'a> {
 pub(super) fn run_scanner(cfg: ScannerConfig<'_>, host: &crate::host::Entered<'_>) -> Result<u64> {
     // The span starts before the walker's open, as it always has.
     host.invocation.marker("MERGE_SCANNER_START");
-    #[cfg(feature = "linux-direct-io")]
     if cfg.direct_reads {
         let mut walker = HeaderWalker::open_direct(cfg.base, host)?.skipping_tagdata();
         return scan(&mut walker, cfg, host);

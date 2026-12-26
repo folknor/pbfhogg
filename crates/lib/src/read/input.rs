@@ -270,8 +270,7 @@ impl<'a> InputSource<'a> {
 
     /// A new `O_DIRECT` open file description of the input and the
     /// alignment its reads must keep, as `crate::direct_io::open_for_read`
-    /// returns them: a platform refusal names the input, an ordinary open
-    /// failure is left for the caller to name.
+    /// returns them. Every failure names the input.
     #[cfg(feature = "linux-direct-io")]
     pub(crate) fn open_direct(
         &self,
@@ -894,7 +893,7 @@ impl InputFile {
 
     /// `pin` opened `O_DIRECT`, carrying the alignment its reads keep.
     #[cfg(feature = "linux-direct-io")]
-    pub(crate) fn direct(pin: &PinnedInput, invocation: &crate::host::Recorder) -> Result<Self> {
+    fn direct(pin: &PinnedInput, invocation: &crate::host::Recorder) -> Result<Self> {
         let (file, align) = pin.open_direct(Some(invocation))?;
         Ok(Self {
             file: Arc::new(file),
@@ -903,22 +902,28 @@ impl InputFile {
         })
     }
 
+    /// The refusal of [`Self::for_reads`]' direct open in a build without
+    /// `linux-direct-io`, before anything is opened.
+    #[cfg(not(feature = "linux-direct-io"))]
+    fn direct(_pin: &PinnedInput, _invocation: &crate::host::Recorder) -> Result<Self> {
+        Err(crate::file_reader::direct_reads_unsupported())
+    }
+
     /// `pin` opened for a pool's positional reads in the transport the run
-    /// asked for: `O_DIRECT` when `direct` (the `direct_reads` option) and
-    /// the build has `linux-direct-io`, else buffered. Its readers read it
-    /// through `ReadBuf::read_input_at` (or another reader that honours
+    /// asked for: `O_DIRECT` when `direct` (the `direct_reads` option), which
+    /// a build without `linux-direct-io` refuses, else buffered. Its readers
+    /// read it through `ReadBuf::read_input_at` (or another reader that honours
     /// [`Self::direct_align`]), never as a plain `File`.
     pub(crate) fn for_reads(
         pin: &PinnedInput,
         direct: bool,
-        _invocation: &crate::host::Recorder,
+        invocation: &crate::host::Recorder,
     ) -> Result<Self> {
-        #[cfg(feature = "linux-direct-io")]
         if direct {
-            return Self::direct(pin, _invocation);
+            Self::direct(pin, invocation)
+        } else {
+            Self::open(pin)
         }
-        let _ = direct;
-        Self::open(pin)
     }
 
     /// `path` opened `O_DIRECT` without a pin, for the range-copy tests.
@@ -1166,6 +1171,77 @@ mod pin_tests {
         let err = pin.open_direct(None).unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::InputReplaced), "{err:?}");
         assert_eq!(err.source_path(), Some(input.as_path()));
+    }
+
+    /// A build without `linux-direct-io` refuses a direct request at the
+    /// opener itself, before anything is opened: the pinned file is gone from
+    /// its path here, so an open of any kind would fail as `InputReplaced` or
+    /// `NotFound` instead.
+    #[cfg(not(feature = "linux-direct-io"))]
+    #[test]
+    fn a_build_without_direct_reads_refuses_them_before_opening() {
+        let dir = crate::path_guard::tests::scratch();
+        let (input, _) = fixture(dir.path());
+        let host_owner = Host::for_tests();
+        let host = host_owner.entered();
+        let pin = PinnedInput::pin_with(&input, &host.invocation, true).unwrap();
+        assert!(super::InputFile::for_reads(&pin, false, &host.invocation).is_ok());
+        std::fs::remove_file(&input).unwrap();
+        let pooled = super::InputFile::for_reads(&pin, true, &host.invocation)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(pooled.kind(), ErrorKind::InvalidArgument { .. }),
+            "{pooled:?}"
+        );
+        let walked = crate::read::header_walker::HeaderWalker::open_direct(&pin, &host)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(walked.kind(), ErrorKind::InvalidArgument { .. }),
+            "{walked:?}"
+        );
+    }
+
+    /// An ordinary failure of a direct open names the input, once, whichever
+    /// opener asked for it: the pools' open, the frame reader and the header
+    /// walk.
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    fn a_failed_direct_open_names_the_input_once() {
+        let dir = crate::path_guard::tests::scratch();
+        let (input, _) = fixture(dir.path());
+        let host_owner = Host::for_tests();
+        let host = host_owner.entered();
+        let pin = PinnedInput::pin_with(&input, &host.invocation, true).unwrap();
+        std::fs::remove_file(&input).unwrap();
+        for (opener, err) in [
+            (
+                "pool",
+                super::InputFile::for_reads(&pin, true, &host.invocation).err(),
+            ),
+            (
+                "reader",
+                crate::file_reader::FileReader::open_in(&pin, true, &host.invocation).err(),
+            ),
+            (
+                "walk",
+                crate::read::header_walker::HeaderWalker::open_direct(&pin, &host).err(),
+            ),
+        ] {
+            let err = err.unwrap();
+            assert!(
+                matches!(err.kind(), ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::NotFound),
+                "{opener}: {err:?}"
+            );
+            let named = format!("failed to open {}", input.display());
+            assert_eq!(
+                err.report().matches(&named).count(),
+                1,
+                "{opener}: {}",
+                err.report()
+            );
+        }
     }
 
     /// Every later open is a description of its own (own offset), and none

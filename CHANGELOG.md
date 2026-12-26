@@ -434,6 +434,8 @@ In `geojson`:
 - An error about a header that cannot be decoded names the file in `extract` and
   `tags-filter`, and so does an error of `cat --type` about an element that it cannot
   write again.
+- With `--direct-io` or `direct_reads`, an error about opening the input once more
+  names the file in `apply-changes`, `renumber`, `sort` and `cat --dedupe` too.
 - pbfhogg makes no worker pool of more than 1024 threads, whatever `ElementReader::decode_threads`,
   `Parallelism::Fixed` or `-j` asks for. With an enormous number `par_map_reduce`
   could panic, and others tried to start that many.

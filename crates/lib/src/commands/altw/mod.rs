@@ -114,10 +114,12 @@ pub struct AddLocationsToWaysOptions {
     /// `linux-direct-io` feature.
     ///
     /// This covers the read of the header and the probe for indexdata that a run
-    /// starts with, and again if [`LocationIndex::Auto`] changes its choice. For input without indexdata it also covers the last of the passes
-    /// over the elements. Every other read of elements goes through the page
-    /// cache, so all of them for input with indexdata, and so do those of the
-    /// temporary files.
+    /// starts with, and again if [`LocationIndex::Auto`] changes its choice. For
+    /// input without indexdata it also covers the last of the passes over the
+    /// elements. Every other read of elements goes through the page cache, so all
+    /// of them for input with indexdata, and so do those of the temporary files.
+    /// The small reads at the start can still be what the system refuses, which
+    /// fails the call.
     pub direct_reads: bool,
     /// Accept input without indexdata, at the cost of decoding every blob, and
     /// more than once. Input with indexdata on only some of its blobs is
@@ -454,7 +456,8 @@ fn add_locations_to_ways_to<'a>(
     let pin = input.into().pin(host)?;
     let input = &pin;
     // Every precondition that depends on the input (sorted, indexed, the
-    // header) is answered by this one front read, whichever backend runs.
+    // header) is answered by this one front read, whichever backend runs. (A
+    // sparse run rerouted to external below opens a second front for it.)
     // The header walks that follow are separate and deliberate (see
     // `passthrough::build_schedule`). The reference-selected
     // sparse store and the external join check scratch space once their first

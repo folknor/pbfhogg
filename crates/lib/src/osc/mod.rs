@@ -1,12 +1,25 @@
-//! OpenStreetMap change format (OSC).
+//! Read OpenStreetMap change files (OSC). Needs the `osc` feature.
 //!
-//! This package unifies the OSC concerns:
+//! A change file, `.osc` or `.osc.gz`, lists elements that were created,
+//! modified or deleted. [`parse_osc_file`] reads one into memory, as a
+//! [`CompactDiffOverlay`], and [`parse_osc_file_into`] adds another to it. The
+//! overlay has the last change of each object: the elements to create or replace,
+//! and separately the IDs of the deleted ones. A change that would take an object
+//! back to a lower version is refused by default.
 //!
-//! - [`parse`]: input parser. `.osc.gz` files into [`CompactDiffOverlay`].
-//! - `write` (with `changes`): XML output writers (owned element types are private impl detail).
+//! To apply, combine, filter or make change files there is no need to parse
+//! them: `pbfhogg::changes` does that from file to file, and needs the `changes`
+//! feature. The library has no public writer for change files.
 //!
-//! The public API is re-exported at this module level so consumers continue to
-//! use `pbfhogg::osc::CompactDiffOverlay`, `pbfhogg::osc::parse_osc_file`, etc.
+//! # Example
+//!
+//! ```rust,no_run
+//! use std::path::Path;
+//!
+//! let changes = pbfhogg::osc::parse_osc_file(Path::new("today.osc.gz"))?;
+//! println!("{} ways to create or replace", changes.way_count());
+//! # Ok::<(), pbfhogg::Error>(())
+//! ```
 
 mod compact;
 mod interner;

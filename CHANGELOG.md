@@ -2,223 +2,296 @@
 
 ## 0.8.0 - unreleased
 
+A program can now say in `Cargo.toml` which part of the library it needs, and the
+operations behind nearly all commands are a documented library API. Who has to act:
+
+- Scripts that read the numbers of blobs from `inspect` or `check --index`, or
+  that check the `schema_version` of `inspect --json`. The command line has every
+  command, as before.
+- Programs that name `pbfhogg::write::options`, or use `WriteOptions` or the default
+  or helpers of `OutputBackend` from `pbfhogg::write`. Other code
+  that reads and writes PBFs stays as it is.
+- Programs that turn the default features off and read change files or call
+  commands. They have to name the features they need.
+- Programs that call the functions behind the commands, which until now were hidden
+  from the documentation. Their code has to change, with the default features on
+  too.
+
+Geocode indexes built with 0.7 can still be read.
+
 ### Breaking
 
-- Building the library with default features disabled now leaves out every
-  command and change file (OSC) parsing; before, most commands still came
-  along. If such a build breaks, add `features = ["osc"]` for
-  `pbfhogg::osc`, or `features = ["commands"]` for `pbfhogg::HeaderOverrides`
-  and everything else a command uses. Building a geocode index needs only the new `geocode-builder`.
-  `commands` includes `osc` and `geocode-builder`. Reading, writing, `has_indexdata` and
-  `has_tagdata` need no feature. Builds with default features, and the CLI,
-  are unaffected.
-- `pbfhogg::cat::CleanAttrs`, which `extract` takes too, is now
-  `pbfhogg::CleanAttrs`. It needs the `subset` or the `transform` feature.
-- The library functions on changes moved to `pbfhogg::changes`, with their
-  options in one struct each:
-  - `apply_changes::merge` is `changes::apply_changes`; the header overrides
-    are the `header` field of its `ApplyChangesOptions`. `compression`,
-    `backend` and `direct_reads` are fields of it too, and so is `force`,
-    as `allow_unindexed`. The location figures of `ApplyChangesStats` are in
-    `locations`;
-  - `merge_changes::merge_changes` is `changes::merge_changes`, which keeps
-    every change, and `changes::simplify_changes`, which keeps the last of
-    each object, instead of a `MergeMode`; `stream_writes_scratch` is
-    `MergeChangesOptions::requires_scratch`;
-  - `diff::diff` and `diff::diff_stats` are `changes::diff` and
-    `changes::diff_stats`, and `diff::derive::derive_changes` is
-    `changes::derive_changes`;
-  - `tags_filter::osc::tags_filter_osc` is `changes::filter_changes`. It
-    takes parsed `TagExpression`s and refuses an empty list.
-- `pbfhogg::extract` moved to `pbfhogg::subset`:
-  - `extract` and `extract_multi`, now `extract_many`, take everything after
-    the region and the output in one options struct each, `ExtractOptions` and
-    `ExtractManyOptions`: strategy, bounds, cleaning, compression, header
-    overrides (`header`), and `force` as `allow_unindexed`. The default
-    strategy is `CompleteWays`. `extract_many` has no output backend: it
-    ignored the one it was given;
-  - `parse_bbox(text)` is `text.parse::<pbfhogg::geo::Bbox>()`, and
-    `parse_geojson(path)` is `Polygon::from_geojson_file(path)`, which
-    returns the `Polygon`: `.into()` makes it a `Region`;
-  - `Region::contains`, which took degrees, is `Region::contains_decimicro`.
-    In degrees it could disagree with what an extract takes;
-  - `Polygon::new` refuses bad rings as an invalid argument, not as invalid
-    data;
-  - in `ExtractStats`, `nodes_in_bbox` is `nodes_in_region`, `ways_written` is
-    `ways_matched` and `relations_written` is `relations`; `strategy` is
-    gone, and more fields can be added without notice (`#[non_exhaustive]`);
-  - the functions that read a config file for several extracts are no longer
-    public API.
-- `pbfhogg::tags_filter`, `getid`, `getparents` and `time_filter` moved to
-  `pbfhogg::subset` too. Each operation takes one options struct, which has
-  the header overrides as `header` and, where it had an effect, `force` as
-  `allow_unindexed`. More fields can be added to the results without notice
-  (`#[non_exhaustive]`):
-  - `tags_filter` is `filter_by_tags`. It takes parsed `TagExpression`s and
-    refuses an empty list. `requires_indexdata` takes them too and returns a
-    plain `bool`. `add_referenced` is `references`, a `References`: `None` is
-    `Omit`, `Some` is `Include`, or `IncludeWithoutTags` with `remove_tags`.
-    `parallelism` is
-    a field of `FilterByTagsOptions` and works without references as well.
-    `distrust_metadata` is `distrust_blob_indexes`;
-  - `getid` is `select_by_id`, with the same `References`, and `removeid` is
-    `remove_by_id`. Each has its own result: only the first has `found`, and
-    `passthrough_claimed` is `RemoveByIdStats::elements_copied_claimed`;
-  - `getparents` is `select_parents`;
-  - `time_filter` is `snapshot_at`. In its result `versions_before_cutoff` is
-    `versions_up_to_cutoff`, `dropped_deleted` is `elements_deleted` and
-    `dropped_no_snapshot_version` is `elements_too_new`;
-  - `ElementIds` has methods instead of public fields, and collects from
-    `ElementId`s. `ElementRef` is `pbfhogg::ElementId`. `ElementIds::empty` is
-    `new`. `parse_ids(texts)` is parsing each text as an `ElementId`,
-    `parse_ids_from_pbf` is `ElementIds::from_pbf`, which has no `direct_io`
-    and refuses anything but a regular file, and `merge_id_sets` is
-    `ElementIds::merge`. The functions that take bare numbers or read an ID
-    file are no longer public API.
-- `pbfhogg::cat`, `pbfhogg::sort`, `pbfhogg::renumber`, `pbfhogg::repack` and
-  `pbfhogg::altw` moved to `pbfhogg::transform`. Each operation takes one
-  options struct. Where they apply, it has the former `WriteOptions` as
-  `compression`, `backend` and `direct_reads`, the header overrides as
-  `header`, and `force` as `allow_unindexed`. More fields can be added to the results without notice
-  (`#[non_exhaustive]`):
-  - `cat::cat` is `concatenate`. `type_filter` is a plain `TypeFilter`, by
-    default `TypeFilter::all()`. Every kind is no filter, so it takes the
-    same route as `None` did: input without indexdata needs no permission, and
-    its blobs are copied where they can be. `TypeFilter::none()` needs no
-    permission either;
-  - `cat::repair` is `concatenate` with `repair_repeated_info`.
-    `ConcatenateOptions::validate` tells in advance whether a repair can be
-    combined with the type filter;
-  - `cat::dedupe::merge_pbf` is `merge`, and `cat::reindex::reindex` is
-    `reindex`;
-  - `sort::sort` and `sort::sort_with` are `sort`. `distrust_metadata` is
-    `distrust_blob_indexes`;
-  - `renumber::renumber_external` is `renumber`. Its options have defaults;
-  - in the results, `blobs_passthrough` is `blobs_copied`,
-    `passthrough_claimed` is `elements_copied_claimed`, `blobs_total` is
-    `total_blobs()`, and `nodes`, `ways` and `relations` end in `_written`. In
-    `ConcatenateStats`, `elements_written` is `elements_reencoded` and
-    `blobs_payloads_opened` is `blobs_opened`; in `ReindexStats`, `blobs` is
-    `blobs_written` and `tagdata_changed` is `tag_keys_changed`; in
-    `RenumberStats`, `orphan_refs` is `missing_references`;
-  - `repack::repack` takes the number of elements per blob as an option, by
-    default 8000. `RepackStats` has the elements written by kind, and
-    `elements_written()` is their sum;
-  - `altw::add_locations_to_ways` takes the scratch directory right after the
-    output. `AltwOptions` is `AddLocationsToWaysOptions`, and `IndexType` is
-    `LocationIndex`, the field `index`, and is no longer read from or written as
-    text. `altw::Stats` is `AddLocationsToWaysStats`. In it, `blobs_passthrough`
-    is `blobs_copied`, and `blobs_decoded` is `blobs_rewritten`, which now has a
-    number for input without indexdata too. `blobs_omitted` is new. Numbers
-    taken from indexdata that the run does not make sure of have left
-    `nodes_written`, `nodes_dropped` and `relations_written` for
-    `nodes_copied_claimed`, `nodes_dropped_claimed` and
-    `relations_copied_claimed`; `nodes_read` was the sum of all for nodes.
-- `pbfhogg::tags_count` and `pbfhogg::digest` moved to `pbfhogg::inspect`.
-  More fields can be added to the results without notice
-  (`#[non_exhaustive]`):
-  - `tags_count` is `count_tags`. Its options, now `CountTagsOptions`, have
-    defaults and own their parsed `TagExpression`s, so `requires_indexdata`
-    returns a plain `bool`. `type_filter` is a plain `TypeFilter`, by default
-    `TypeFilter::all()`, `force` is `allow_unindexed`, and `sort` is
-    `order`, with `TagCountSort` now `TagCountOrder`. `TagCountStats` is gone:
-    `key_rows` and `pair_rows` are in `TagCounts`, and `retained_rows` was the
-    number of rows;
-  - `digest` takes the form and direct reads in a `DigestOptions`. `Form` is
-    `DigestForm`. `ALGORITHM` and `FULL_DOMAIN` are no longer public API;
-  - `tag_expr::validate_expressions` is gone: parse each text as a
-    `TagExpression`.
-- `pbfhogg::check` moved to `pbfhogg::inspect`, with options that have defaults.
-  In all of them `max_errors`, where 0 was no limit, is `max_violations`, an
-  `Option`: `None` is no limit and `Some(0)` describes none. `direct_io` is
-  `direct_reads`. `CheckOutcome` has `report()` and `into_report()` instead of
-  `complete()`, and `passed()` without an argument. `StoppedCheck` has no
-  `path`, its `offset` holds a `ByteOffset`, and it can be printed. More fields can
-  be added to the results without notice (`#[non_exhaustive]`):
-  - `verify_ids::verify_ids` is `check_ids`. `type_filter` is a plain
-    `TypeFilter`, by default `TypeFilter::all()`, and `full` is
-    `find_duplicates`. In `IdReport`, `nodes`, `ways` and `relations` hold the
-    number of elements, whether there are negative IDs and, new, the number of
-    duplicates. They are `None` for a kind that was left out. `passed` is a
-    method, and a violation names its element by an `ElementId`;
-  - `refs::check_refs` is `check_references`. `check_relations` is `relations`,
-    and `show_ids` is `max_violations`, by default 100: `None` was what
-    `Some(0)` is now. `ReferenceReport` counts
-    the missing elements and the references to them for each kind of reference
-    in a `MissingCount`. What was found about relations is an `Option`, `None`
-    if they were not checked;
-  - `pair::check_ids_and_refs` is `check_ids_and_references`. An error of the
-    check of the IDs no longer hides the outcome of a check of the references
-    that had ended, unless it is a defect in pbfhogg, so
-    `IdAndReferenceOutcomes` has a `Result` for each;
-  - `index::check_index` is `check_blob_indexes`. `BlobIndexViolation` has the
-    number of the blob in the file, the header being 0, where it counted only
-    data blobs, and boxes are `BlobBbox`es, whose edges can now be read;
-  - `locations::check_locations` is `check_way_locations`. `agreement` is
-    `require_agreement`, and what it finds is in `WayLocationReport::agreement`.
-    `partitions` is `comparison_passes` and `blob_decodes` is `blobs_decoded`.
-- `inspect::show_element_to` is `inspect::find_element`. It takes an
-  `ElementId` and returns the element instead of printing it: `None` if there is
-  none, otherwise a `FoundElement`, whose `element()` is an `Element`.
-- `inspect::node_stats::node_stats` is `inspect::measure_node_coordinates`, with
-  its settings in one options struct. `NodeStatsReport` is
-  `NodeCoordinateStats`, with `nodes` for `node_count`, and `latitude` and
-  `longitude` for `lat_stats` and `lon_stats`. `CoordStats` is `AxisStats`. Each
-  has its `range`, `None` without nodes, where
-  the lowest and highest values were 0. `bit_widths` counts the blocks for each
-  of the 33 widths, instead of six groups of them, and what follows from it is
-  gone: `total_bits_weighted`, `avg_bits()` and `bytes_per_block()`.
-  `total_blocks` is `blocks()`.
-  More fields can be added to the results without notice (`#[non_exhaustive]`).
-- `inspect::inspect` is two functions. `inspect::summarize` decodes the file and
-  counts, as `distrust_metadata` and `extended` did. `inspect::summarize_blob_indexes`
-  adds up what the blobs claim in their indexdata, and returns `None` if one has
-  none. Which one you get no longer depends on the file. The results have public
-  fields instead of printers. `show_blocks` is `list_blobs`, `show_id_ranges` is
-  `ids`, `show_locations` is `way_locations`, `extended` is `ids`, `metadata` and
-  `node_bounds`, and `direct_io` is `direct_reads`, in `SummarizeOptions` and
-  `SummarizeBlobIndexesOptions` instead of `InspectOptions`. `InspectReport`,
-  the keys of `inspect --get` and `inspect_header` are no longer
-  public API: `ElementReader::header` has the header.
+**CLI**
+
 - `inspect --json` is `schema_version` 6: the block numbers in `blocks_detail` and
   `ordering.segments_head` are the place of the block in the file, the header being
-  0. They counted only data blobs, which gives other numbers behind a frame of a
-  type that pbfhogg does not know. The text report has the same numbers.
-- `pbfhogg::export` moved to `pbfhogg::geojson`. More fields can be added to the
-  results without notice (`#[non_exhaustive]`):
-  - `export` takes its writer as `&mut`. `ExportOptions` has public fields and
-    defaults instead of `new`, and takes parsed `TagExpression`s. `ExportTypes` is
-    `ExportKinds`, the field `kinds`, with `NodesAndWays`, `Nodes` and `Ways` for `All`,
-    `NodesOnly` and `WaysOnly`. `ExportFormat::GeoJsonSeq` and `GeoJson`
-    are `NewlineDelimited` and `FeatureCollection`. In `ExportStats`, `nodes` and
-    `ways` end in `_written`, `features` is `features_written()`,
-    `skipped_untagged_nodes` is `nodes_without_tag_properties`,
-    `skipped_invalid_nodes` is `nodes_with_invalid_geometry`, and so for ways;
-  - `export_with_way_locations` is `locate_and_export_ways`. It has options of its
-    own, with `ignore_missing_nodes` among them, and takes the scratch directory right
-    after the output. It writes to any writer, where it took an `Output` or `BoundOutput` and
-    published it: to get a file that appears only if the run succeeds, write to an
-    `Output` as the example does. Unless missing nodes are ignored, no feature with one is
-    written before the call fails. Its result is a `LocateAndExportWaysStats`, which
-    has no numbers of nodes, and has the number of missing locations, which was only
-    in the diagnostics.
-- `pbfhogg::degrade` is no longer public API. The command `degrade` stays.
-- `pbfhogg::commands`, which was hidden from the documentation, is gone. Its
-  operations are in the modules above. `HeaderOverrides`, `FieldOverride`,
-  `OutputHeaderEntry`, `has_indexdata`, `has_indexdata_in` and `has_tagdata`
-  are at the crate root, as before. `parse_rfc3339_utc` and `TimestampError`
-  are no longer public API.
-- `pbfhogg::write::WriteOptions` is gone: each operation has the settings that
-  apply to it as fields of its own options. `backend` is an
-  `Option<OutputBackend>`. `None`, the default,
-  leaves the writer to the operation. A backend you name is now used as named:
-  before, `apply_changes` and sparse `add_locations_to_ways` took `Buffered`
-  for `Parallel`. `OutputBackend` has no default any more, and `from_flags` and
-  `parallel_by_default` are gone.
+  0. They counted only data blobs. The text report has the same numbers.
+- `check --index` numbers a blob in the same way, in its report and in `--json`,
+  as `check --ids` and error messages do.
+
+**Library: features**
+
+- With `default-features = false`, 0.7 still brought change files (OSC) and most
+  commands. Now it leaves out both, and has the readers and writers and what they
+  share with the rest. To get more, name what the program does: `osc` to read
+  change files, `changes`, `subset`, `transform`, `inspect` or `geojson` for the operations below,
+  `geocode-reader` or `geocode-builder` for the address index, or `commands` for
+  all of them, which is what the default is.
+- Some shared types need one of several features: `HeaderOverrides` and
+  `FieldOverride` need `changes`, `subset` or `transform`, `CleanAttrs` needs
+  `subset` or `transform`, and `TagExpression` needs `changes`, `subset`, `inspect`
+  or `geojson`.
+
+**Library: operations**
+
+- The functions behind the commands have moved to one module for each feature.
+  The old paths are gone, and so is `pbfhogg::commands`, which had the same
+  functions:
+
+  | Was in `pbfhogg::` | Is in `pbfhogg::` |
+  |---|---|
+  | `apply_changes::merge` | `changes::apply_changes` |
+  | `merge_changes::merge_changes` | `changes::merge_changes`, `changes::simplify_changes` |
+  | `diff::diff`, `diff::diff_stats` | `changes::diff`, `changes::diff_stats` |
+  | `diff::derive::derive_changes` | `changes::derive_changes` |
+  | `tags_filter::osc::tags_filter_osc` | `changes::filter_changes` |
+  | `extract::extract`, `extract::extract_multi` | `subset::extract`, `subset::extract_many` |
+  | `tags_filter::tags_filter` | `subset::filter_by_tags` |
+  | `getid::getid`, `getid::removeid` | `subset::select_by_id`, `subset::remove_by_id` |
+  | `getparents::getparents` | `subset::select_parents` |
+  | `time_filter::time_filter` | `subset::snapshot_at` |
+  | `cat::cat`, `cat::repair` | `transform::concatenate` |
+  | `cat::dedupe::merge_pbf` | `transform::merge` |
+  | `cat::reindex::reindex` | `transform::reindex` |
+  | `sort::sort`, `sort::sort_with` | `transform::sort` |
+  | `renumber::renumber_external` | `transform::renumber` |
+  | `repack::repack` | `transform::repack` |
+  | `altw::add_locations_to_ways` | `transform::add_locations_to_ways` |
+  | `inspect::inspect` | `inspect::summarize`, `inspect::summarize_blob_indexes` |
+  | `inspect::show_element_to` | `inspect::find_element` |
+  | `inspect::node_stats::node_stats` | `inspect::measure_node_coordinates` |
+  | `tags_count::tags_count` | `inspect::count_tags` |
+  | `digest::digest` | `inspect::digest` |
+  | `check::verify_ids::verify_ids` | `inspect::check_ids` |
+  | `check::refs::check_refs` | `inspect::check_references` |
+  | `check::pair::check_ids_and_refs` | `inspect::check_ids_and_references` |
+  | `check::index::check_index` | `inspect::check_blob_indexes` |
+  | `check::locations::check_locations` | `inspect::check_way_locations` |
+  | `export::export` | `geojson::export` |
+  | `export::export_with_way_locations` | `geojson::locate_and_export_ways` |
+  | `cat::CleanAttrs` | `CleanAttrs` |
+  | `write::options::OutputBackend` | `OutputBackend` |
+
+  The function behind the command `degrade` has no documented replacement. The
+  command stays.
+- An operation takes its settings in one options struct. Most options and results
+  are named after the function, as `ApplyChangesOptions` and `ApplyChangesStats`.
+  Beware of `MergeOptions`: in 0.7 it was for `apply_changes::merge`, and now it is
+  for `transform::merge`. Settings that several operations have are called the same
+  in all: `compression`, `backend`, `direct_reads` (was `direct_io` too), `header` for
+  the header overrides, `allow_unindexed` for `force`, and `distrust_blob_indexes`
+  for `distrust_metadata`. An operation documents only those that do something
+  in it.
+- `write::WriteOptions` and the module `write::options` are gone. `backend` is now an
+  `Option<OutputBackend>`, and `OutputBackend` has no default, `from_flags` or
+  `parallel_by_default` any more.
+- Most result structs are `#[non_exhaustive]`, so that fields can be added without
+  notice. Outside pbfhogg a struct literal cannot make one, and a pattern that takes
+  one apart needs `..`. So are `StopReason` and the enums of violations: a `match` on
+  one needs a wildcard arm.
+- Tag expressions are parsed first: parse each text as a `TagExpression`.
+  `tag_expr::validate_expressions` is gone. `requires_indexdata` returns a plain
+  `bool`. That of `FilterByTagsOptions` takes the expressions, and that of
+  `CountTagsOptions` has them.
+- `parse_rfc3339_utc` and `TimestampError` are no longer public API.
+
+Take care with these. Code that is changed only until it compiles can do something
+else than before:
+
+- `filter_by_tags` adds what the matched elements refer to unless told otherwise.
+  For what was `add_referenced: None`, set `references` to `References::Omit`.
+  `select_by_id` adds nothing by default.
+- A backend that you name is now used as named: before, `apply_changes` and sparse
+  `add_locations_to_ways` used `Parallel` where `Buffered` was named. `None`, the
+  default, leaves the choice to the operation.
+- For `check_references`, `show_ids: None` is now `max_violations: Some(0)`, a
+  `max_errors` of 0 is `None`, and any other number n is `Some(n)`. In the other
+  checks, too, 0 is now `None`.
+- The `properties` of an export are an `Option<HashSet<String>>`. `None` leaves
+  out no tag that an export can write. An empty set leaves out all, and so exports
+  nothing.
+- `concatenate` with a `type_filter` of all three kinds is now the same as without
+  one. Input without indexdata needs no permission for it, and its blobs are copied
+  where they can be, not all encoded anew.
+- `Region::contains_decimicro` takes the latitude and longitude as integers of
+  10^-7 degrees, where `Region::contains` took degrees. In degrees it could
+  disagree with what an extract takes.
+- The number of a blob in `BlobIndexViolation` is its place in the file, the
+  header being 0. It counted only data blobs.
+
+What else is different, by module. In `changes`:
+
+- `merge_changes` keeps every change, and `simplify_changes` keeps the last of
+  each object, the one that comes last in the input, instead of a
+  `MergeMode`. The first takes the scratch directory as an `Option`. The method `requires_scratch` of its options says
+  whether it needs one, as `stream_writes_scratch` did, and
+  `simplified` is gone from the result.
+- `diff_stats` takes `CompareOptions`: the type filter, locations, parallelism and
+  direct reads. `DiffOptions` has them in `compare`.
+- `derive_changes` takes the scratch directory right after the output, and has
+  `increment_version` and `timestamp` as `increment_delete_version` and
+  `delete_timestamp` in its options.
+- `filter_changes` refuses an empty list of expressions.
+- The location figures of `ApplyChangesStats` are in `locations`, `None` if the run
+  was not asked to keep locations, without the `loc_` in their names.
+  `loc_missing` is `nodes_missing`.
+
+In `subset`:
+
+- The default strategy of `extract` and `extract_many` is `CompleteWays`.
+  `extract_many` has no output backend: it ignored the one it was given.
+- `extract::Bbox` is only at `pbfhogg::geo::Bbox`.
+  `parse_bbox(text)` is `text.parse::<pbfhogg::geo::Bbox>()`, and
+  `parse_geojson(path)` is `Polygon::from_geojson_file(path)`, which returns the
+  `Polygon`: `.into()` makes it a `Region`. `Polygon::new` refuses bad rings as an
+  invalid argument, not as invalid data. The functions that read a config file for
+  several extracts are no longer public API.
+- In `ExtractStats`, `nodes_in_bbox` is `nodes_in_region`, `ways_written` is
+  `ways_matched` and `relations_written` is `relations`. `strategy` is gone.
+- `filter_by_tags` refuses an empty list of expressions. `add_referenced` is
+  `references`: `Some` is `Include`, or `IncludeWithoutTags` with `remove_tags`.
+  `parallelism` is a field of the options and works without references as well.
+- `select_by_id` and `remove_by_id` have results of their own: only the first has
+  `found`, and `passthrough_claimed` is `RemoveByIdStats::elements_copied_claimed`.
+- `ElementIds` has methods instead of public fields, and collects from
+  `pbfhogg::ElementId`s. That was `ElementRef`. `ElementIds::empty` is `new`,
+  `parse_ids_from_pbf` is `ElementIds::from_pbf`, which has no `direct_io` and
+  refuses anything but a regular file, and `merge_id_sets` is `ElementIds::merge`.
+  Instead of `parse_ids`, parse each text, such as `w123`, as an `ElementId`. The
+  functions that take bare numbers or read an ID file are no longer public API.
+- In the result of `snapshot_at`, `versions_before_cutoff` is
+  `versions_up_to_cutoff`, `dropped_deleted` is `elements_deleted` and
+  `dropped_no_snapshot_version` is `elements_too_new`.
+
+In `transform`:
+
+- The `type_filter` of `concatenate` is a plain `TypeFilter`, by default
+  `TypeFilter::all()`. Every kind is no filter, so it takes the same route as
+  `None` did: input without indexdata needs no permission, and its blobs are
+  copied where they can be. `TypeFilter::none()` needs no permission either.
+- `cat::repair` is the option `repair_repeated_info`.
+  `ConcatenateOptions::validate` tells in advance whether a repair can be combined
+  with the type filter.
+- In the results, `blobs_passthrough` is `blobs_copied`, `passthrough_claimed` is
+  `elements_copied_claimed`, `blobs_total` is `total_blobs()`, and `nodes`, `ways`
+  and `relations` end in `_written`. In `ConcatenateStats`, `elements_written` is
+  `elements_reencoded` and `blobs_payloads_opened` is `blobs_opened`; in
+  `ReindexStats`, `blobs` is `blobs_written` and `tagdata_changed` is
+  `tag_keys_changed`; in `RenumberStats`, `orphan_refs` is `missing_references`.
+- `repack` takes the number of elements per blob as an option, by default 8000.
+  `RepackStats` has the elements written by kind, and `elements_written()` is their
+  sum. It no longer has `elements_per_blob`.
+- `add_locations_to_ways` takes the scratch directory right after the output.
+  `AltwOptions` is `AddLocationsToWaysOptions`. `IndexType` is `LocationIndex`, the
+  field `index`, and is no longer read from or
+  written as text. `altw::Stats` is `AddLocationsToWaysStats`, without `merge`. In
+  it, `blobs_decoded` is `blobs_rewritten`, which now has a number for input
+  without indexdata too, and `blobs_omitted` is new. Numbers taken from indexdata
+  that the run does not verify are no longer in `nodes_written`, `nodes_dropped`
+  and `relations_written`, but in `nodes_copied_claimed`, `nodes_dropped_claimed` and
+  `relations_copied_claimed`; `nodes_read` was the sum of all for nodes.
+
+In `inspect`, counting and looking:
+
+- `inspect::inspect` is two functions. `summarize` decodes the file and counts, as
+  `distrust_metadata` and `extended` did. `summarize_blob_indexes` adds up what the
+  blobs claim in their indexdata, and returns `None` if one has none that can be
+  read. Which one you get no longer depends on the file. If the claims are enough
+  for you, and you want them where a file has them, pin the file once with
+  `PinnedInput::pin`, call the second function on the pin, and the first if that
+  returns `None`: its documentation has the code. The results have public fields
+  instead of printers. `show_blocks` is `list_blobs`. The others are options of
+  `summarize` alone: `show_id_ranges` is `ids`, `show_locations` is `way_locations`,
+  and `extended` is `ids`, `metadata` and `node_bounds`. The keys of `inspect --get` and
+  `format_replication_timestamp` are no longer public API, nor is `inspect_header`:
+  `ElementReader::header` has the header, without the size of the file.
+- `find_element` takes an `ElementId` and returns the element instead of printing
+  it: `None` if there is none, otherwise a `FoundElement`, whose `element()` is an
+  `Element`.
+- The result of `measure_node_coordinates` is `NodeCoordinateStats`, with `nodes` for
+  `node_count`, and `latitude` and `longitude` for `lat_stats` and `lon_stats`. Each
+  is an `AxisStats`, which was `CoordStats`, and has its `range`, `None` without
+  nodes, where the lowest and highest values were 0. `bit_widths` counts the blocks
+  for each of the 33 widths, where `bucket_counts` had six groups of them.
+  `total_bits_weighted`, `avg_bits()` and `bytes_per_block()` are gone: they follow
+  from `bit_widths` and `packed_bytes`. `total_blocks` is `blocks()`.
+- `CountTagsOptions` owns its parsed expressions, has a plain `TypeFilter`, by default
+  `TypeFilter::all()`, and has `order` for `sort`, a `TagCountOrder` for a
+  `TagCountSort`. `TagCountStats` is gone: `key_rows` and `pair_rows` are in
+  `TagCounts`, and `retained_rows` was the number of rows.
+- `digest` has `Form` as `DigestForm`. `ALGORITHM` and `FULL_DOMAIN` are no longer
+  public API.
+
+In `inspect`, checking:
+
+- `max_errors` is `max_violations`, an `Option`: `None` is no limit and `Some(0)`
+  describes none. `CheckOutcome` has `report()` and `into_report()` instead of
+  `complete()`, and for the reports of pbfhogg `passed()` without an argument.
+  `StoppedCheck` has no `path`, its `offset` is an `Option<ByteOffset>`, and it can
+  be printed, instead of `describe`. Instead of `contradiction()`, match its `reason`
+  against `StopReason::KindContradiction`.
+- `check_ids`: `type_filter` is a plain `TypeFilter`, by default `TypeFilter::all()`,
+  and `full` is `find_duplicates`. In `IdReport`, `nodes`, `ways` and `relations` are
+  `None` for a kind that was left out, and otherwise hold the number of elements,
+  whether there are negative IDs and, new, the number of duplicates, `None` if it
+  is not known. `passed` is a method. In `IdViolation`, `NonMonotonic` is `OutOfOrder`
+  and `TypeOrder` is `KindOrder`, and elements are `ElementId`s.
+- `check_references`: `check_relations` is `relations`, and `show_ids` is
+  `max_violations`, by default 100. `ReferenceReport`, which was `RefCheckResult`,
+  has a `MissingCount` for each kind of reference: `elements`, the missing ones, and
+  `references`, how often they are referred to. `total_missing()` is gone; it was the
+  sum of the `elements` over all kinds of reference. What was found about relations is an `Option`, `None` if
+  they were not checked. `is_valid()` is `passed()`.
+- `check_ids_and_references`: an error of the check of the IDs no longer hides the
+  outcome of a check of the references that had ended, unless it is a defect in
+  pbfhogg. So `IdAndReferenceOutcomes`, which was `PairOutcome`, has a `Result` for
+  each, `ids` and `references`.
+- `check_blob_indexes`: `BlobIndexViolation` has `blob` for `blob_ordinal`, and
+  `offset`, a `ByteOffset`, for `file_offset`. Boxes are `BlobBbox`es, whose edges
+  can now be read. What was called tagdata is called tag keys, in the names of fields and
+  variants too.
+- `check_way_locations`: the option `agreement` is `require_agreement`, and what it
+  finds is in `WayLocationReport::agreement`, with `nodes_absent` and
+  `nodes_disagreeing`. `partitions` is `comparison_passes` and `blob_decodes` is
+  `blobs_decoded`.
+
+In `geojson`:
+
+- `export` takes its writer as `&mut`. `ExportOptions` has public fields and defaults
+  instead of `new`. `ExportTypes` is
+  `ExportKinds`, the field `kinds`, with `NodesAndWays`, `Nodes` and `Ways` for `All`,
+  `NodesOnly` and `WaysOnly`. `ExportFormat::GeoJsonSeq` and `GeoJson` are
+  `NewlineDelimited` and `FeatureCollection`. In `ExportStats`, `nodes` and `ways` end
+  in `_written`, `features` is `features_written()`, `skipped_untagged_nodes` is
+  `nodes_without_tag_properties`, `skipped_invalid_nodes` is
+  `nodes_with_invalid_geometry`, and so for ways.
+- `locate_and_export_ways` has options of its own, with `ignore_missing_nodes` among
+  them, and takes the scratch directory right after the output. It writes to any
+  writer, where it took an `Output` or `BoundOutput` and published it: a call that
+  fails can have written part of the ways. To get a file that appears only if the run
+  succeeds, write to an `Output` as the example does. Unless missing nodes are
+  ignored, no feature with one is written before the call fails. Its result has no
+  numbers of nodes, and has the number of missing locations, which was only in the
+  diagnostics.
 
 ### Added
 
+- The library's documentation on docs.rs covers what the `linux-direct-io` and
+  `linux-io-uring` features enable, and is set up to mark which features an item
+  needs.
 - `pbfhogg::OutputBackend` and `pbfhogg::Compression` at the crate root.
+- An `osc` library feature: `pbfhogg::osc`, which reads change files, without the
+  commands.
 - A `geocode-builder` library feature: `geocode_index::builder` without the
   other commands. It includes `geocode-reader`.
 - A `changes` library feature with a documented module, `pbfhogg::changes`:
@@ -234,7 +307,7 @@
 - An `inspect` library feature with a documented module, `pbfhogg::inspect`:
   count what is in a PBF or add up what its indexdata claims, look at one element,
   count tags, measure how well the coordinates of nodes can
-  be packed, compute a digest that tells whether two PBFs hold the same, and
+  be packed, compute a digest to compare what two PBFs hold, and
   check the order of a PBF, its references, its indexdata and the locations its
   ways carry.
 - A `geojson` library feature with a documented module, `pbfhogg::geojson`: turn
@@ -266,11 +339,8 @@
   blobs where it can instead of encoding all of them anew, so that way
   locations, compression and unknown fields in the data are kept. A copied blob
   is not checked as thoroughly as one that is encoded anew.
-- `check --index` numbers a blob by its place in the file, the header being blob
-  0, in its report and in `--json`. It counted only data blobs, so the same blob
-  had another number than in `check --ids` and in error messages. For a list of
-  tag keys on a blob that cannot be indexed, it now says that the list cannot be
-  verified, not that it cannot be complete.
+- For a list of tag keys on a blob that cannot be indexed, `check --index` now says
+  that the list cannot be verified, not that it cannot be complete.
 - `time-filter` takes a negative number of seconds as its timestamp. It took
   `-1` for a flag it does not have. For a date with an impossible part, such as
   month 13, the error is about that part alone, and for anything else it

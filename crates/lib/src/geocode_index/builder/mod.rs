@@ -1,7 +1,35 @@
-//! Builder for the reverse geocoding index.
+//! Builder for the reverse geocoding index. Needs the `geocode-builder` feature.
 //!
 //! Reads an OSM PBF file in multiple passes and writes the set of binary index
 //! files defined by the `format` module.
+//!
+//! # Example
+//!
+//! [`Host`](crate::host::Host#example) shows how to build `host`.
+//!
+//! ```rust,no_run
+//! use std::path::Path;
+//!
+//! use pbfhogg::Overwrite;
+//! use pbfhogg::geocode_index::builder::{BuildConfig, build_geocode_index, index_output};
+//! use pbfhogg::scratch::RunScratch;
+//!
+//! # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+//! let stats = build_geocode_index(
+//!     Path::new("denmark-latest.osm.pbf"),
+//!     &BuildConfig {
+//!         // For a file without indexdata, as downloads commonly are.
+//!         allow_unindexed: true,
+//!         ..BuildConfig::default()
+//!     },
+//!     index_output("geocode-index", Overwrite::Refuse, &host.diagnostics)?,
+//!     host,
+//!     RunScratch::create(Path::new("."), host)?,
+//! )?;
+//! println!("{} address points", stats.addr_points);
+//! # Ok(())
+//! # }
+//! ```
 
 // Mmap offsets and record indices below require a 64-bit address space.
 #[cfg(not(target_pointer_width = "64"))]

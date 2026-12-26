@@ -10,6 +10,8 @@ use crate::block_builder::{DenseMetadata, PartialMetadata};
 /// which readers commonly take for no value; one that is missing stays
 /// missing. Nothing else changes: not the tags, nor whether an element is
 /// marked as deleted, nor how many versions of it are written.
+///
+/// Needs the `subset` or the `transform` feature.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CleanAttrs {
     /// The version of the element.

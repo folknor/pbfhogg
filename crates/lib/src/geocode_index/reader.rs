@@ -1,7 +1,30 @@
-//! Memory-mapped reader for the reverse geocoding index.
+//! Memory-mapped reader for the reverse geocoding index. Needs the
+//! `geocode-reader` feature.
 //!
-//! Opens an index directory, memory-maps all files, and provides two query
-//! levels: raw [`Candidates`] and ranked [`ReverseResult`].
+//! Opens an index directory, memory-maps its files, and provides two query
+//! levels: raw [`Candidates`] and ranked [`ReverseResult`]. Open an index once
+//! and use the [`Reader`] for all queries. The `builder` module makes an index.
+//!
+//! # Example
+//!
+//! The latitude comes first, in degrees. The address, the street and the
+//! interpolated house number are each `None` if the index has none near enough.
+//!
+//! ```rust,no_run
+//! use std::path::Path;
+//!
+//! use pbfhogg::geocode_index::reader::Reader;
+//!
+//! # fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let reader = Reader::open(Path::new("geocode-index"))?;
+//! let found = reader.query(55.6761, 12.5683)?;
+//! if let Some(address) = found.address {
+//!     let street = address.street.or(address.place).unwrap_or_default();
+//!     println!("{street} {}, {:.0} m away", address.house_number, address.distance_m);
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
 use std::marker::PhantomData;
 use std::path::Path;

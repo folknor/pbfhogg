@@ -2,9 +2,9 @@
 
 Rust library for reading, writing, and transforming OpenStreetMap PBF files. Designed for planet-scale operations on normal hardware.
 
-Read 59 million elements in 0.31s (parallel) or 1.3s (pipelined, preserving file order). Write them back with pipelined compression in 6.3s. All encoding and decoding is hand-rolled wire-format protobuf - no external protobuf dependencies, no per-element allocation.
+All encoding and decoding is hand-rolled wire-format protobuf: there is no `protoc` to install and no allocation per element. How fast it is, on which machine and file, is in the [performance guide](https://github.com/folknor/pbfhogg/blob/main/docs/guide/performance.md).
 
-Developed on Linux, untested elsewhere. Optional features for O_DIRECT and io_uring are Linux-only.
+Unix only. Developed and tested on Linux, untested elsewhere. The optional features for O_DIRECT and io_uring are Linux-only.
 
 For the CLI toolkit (`pbfhogg-cli`), see [the CLI crate](https://crates.io/crates/pbfhogg-cli).
 
@@ -15,23 +15,21 @@ For the CLI toolkit (`pbfhogg-cli`), see [the CLI crate](https://crates.io/crate
 pbfhogg = "0.7"
 ```
 
-The default `commands` feature enables all commands, OSC parsing and the geocode index. If you only read and write PBF files, disable default features:
+This enables all operations of the library. To read and write PBF files without the operations, turn the default features off. (In 0.7, change files and most commands still come along.)
 
 ```toml
 [dependencies]
 pbfhogg = { version = "0.7", default-features = false }
 ```
 
-For OSC parsing without the full command set, enable `osc`.
-
-For reverse geocoding queries (memory-mapped index reader), enable just the `geocode-reader` feature:
+To do more, name the features for what your program does. This one cuts regions out of PBFs:
 
 ```toml
 [dependencies]
-pbfhogg = { version = "0.7", default-features = false, features = ["geocode-reader"] }
+pbfhogg = { version = "0.8", default-features = false, features = ["subset"] }
 ```
 
-To build the index too, still without the other commands, enable `geocode-builder` (from 0.8).
+[Features](#features) lists them all.
 
 ### Reading
 
@@ -133,14 +131,32 @@ writer.flush()?;
 
 ## Features
 
-| Feature | Description |
-|---------|-------------|
-| `commands` (default) | All commands. Includes `osc`, `geocode-reader` and `geocode-builder`. |
-| `osc` | OpenStreetMap change file parsing with `pbfhogg::osc`. Included by `commands`. |
-| `geocode-reader` | Enables `geocode_index::reader::Reader` for reverse geocoding queries (depends on `s2`). Included by `commands`. |
-| `geocode-builder` | Enables `geocode_index::builder`, which builds the index the reader queries. 64-bit targets only. Includes `geocode-reader`; included by `commands`. |
-| `linux-direct-io` | O_DIRECT read/write paths - bypasses page cache for planet-scale I/O |
-| `linux-io-uring` | io_uring writer with registered buffers |
+| Feature | What your program does | What it enables |
+|---|---|---|
+| no feature | reads or writes PBF files | the readers and writers, `pbfhogg::geo` and `pbfhogg::geocode_index::format` |
+| `osc` | reads change files (OSC) | `pbfhogg::osc` |
+| `changes` | makes, combines, filters or applies change files, or compares two PBFs | `pbfhogg::changes`, and `osc` |
+| `subset` | takes part of a PBF, by region, tags, IDs or time | `pbfhogg::subset` |
+| `transform` | combines, sorts, renumbers or cleans PBFs, changes their blobs or indexdata, or adds node locations to ways | `pbfhogg::transform` |
+| `inspect` | gets a report or a digest of a PBF, counts tags, looks up one element, or checks a file | `pbfhogg::inspect` |
+| `geojson` | exports nodes and ways as GeoJSON | `pbfhogg::geojson` |
+| `geocode-reader` | looks up addresses in an index | `pbfhogg::geocode_index::reader` |
+| `geocode-builder` | builds that index, on a 64-bit target | `pbfhogg::geocode_index::builder`, and `geocode-reader` |
+| `commands` (default) | any of the above | every feature above |
+| `linux-direct-io` | bypasses the page cache with `O_DIRECT`, on Linux | direct reads and `OutputBackend::Direct`, which other builds refuse |
+| `linux-io-uring` | writes through io_uring, on Linux 5.1 or later | `OutputBackend::Uring`, which other builds refuse |
+
+`subset` reads the GeoJSON polygons that it cuts by, without `geojson`. To count or
+look at elements in code of your own, the readers are enough, without `inspect`.
+The default needs a 64-bit target, since it includes `geocode-builder`.
+
+Cargo combines the features that all dependencies of an application ask of the
+same pbfhogg. If one of them leaves the default features on, they are on for all.
+
+`commands`, `geocode-reader` and the two Linux features exist in 0.7 too. The
+others are new in 0.8.
+
+The [documentation](https://docs.rs/pbfhogg) of the module that a feature enables has an example. That of `changes`, `subset`, `transform`, `inspect` and `geojson` begins with a table of what the module can do.
 
 ## Compression
 
@@ -148,11 +164,11 @@ writer.flush()?;
 
 | Mode | Description |
 |------|-------------|
-| `Compression::Zlib(level)` | Standard PBF compression (default level 6), compatible with all tools |
-| `Compression::Zstd(level)` | Better ratio and faster decompression than zlib |
+| `Compression::zlib(level)` | Standard PBF compression (default level 6), compatible with all tools |
+| `Compression::zstd(level)` | Better ratio and faster decompression than zlib |
 | `Compression::None` | No compression - fastest writes, ideal for erofs or intermediate files |
 
-Zlib uses `zlib-rs` (pure Rust, no C compiler needed). With pipelined writes (`to_path`), compression is dispatched to rayon and all modes converge to the decode + serialization floor.
+The first two return an error for a level that does not exist. Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg needs a C compiler, whichever mode you use. With pipelined writes (`to_path`), compression is dispatched to rayon and all modes converge to the decode + serialization floor.
 
 ## BlobHeader extensions
 

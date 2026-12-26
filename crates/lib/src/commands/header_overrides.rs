@@ -5,6 +5,8 @@ use crate::error::{Error, Result};
 use crate::timestamp::parse_seconds_or_rfc3339;
 
 /// What becomes of one field of the output's header.
+///
+/// Needs one of the features `changes`, `subset` and `transform`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FieldOverride<T> {
     /// Write what the operation works out for the field.
@@ -20,6 +22,8 @@ pub enum FieldOverride<T> {
 ///
 /// Each operation works out the header its output should have and documents
 /// it. The default changes nothing of that.
+///
+/// Needs one of the features `changes`, `subset` and `transform`.
 #[derive(Clone, Debug, Default)]
 pub struct HeaderOverrides {
     /// The writing program. `None` writes what the operation works out, in

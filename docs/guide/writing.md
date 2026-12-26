@@ -377,7 +377,7 @@ The levels are checked types: `Compression::zlib(level)` and `Compression::zstd(
 
 With pipelined writes (`to_path`), compression is dispatched to rayon and all modes converge to the decode + serialization floor. The choice mainly affects file size and downstream read speed.
 
-Zlib uses `zlib-rs` (pure Rust, no C compiler needed).
+Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg needs a C compiler, whichever mode you use.
 
 ## Writer methods
 

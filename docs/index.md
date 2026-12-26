@@ -30,6 +30,6 @@ features:
     details: "inspect, sort, extract, apply-changes, add-locations-to-ways, tags-filter, diff, getid, and more. Cross-validated against osmium."
   - icon:
       src: /icons/globe.svg
-    title: Zero External Dependencies
-    details: "All protobuf encoding and decoding is hand-rolled wire format. Pure Rust zlib via zlib-rs. No C compiler required."
+    title: No Protobuf Toolchain
+    details: "All protobuf encoding and decoding is hand-rolled wire format. No protoc to install. Pure Rust zlib via zlib-rs."
 ---

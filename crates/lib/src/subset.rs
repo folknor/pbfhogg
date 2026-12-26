@@ -98,7 +98,7 @@
 //!     )?,
 //!     &bbox.into(),
 //!     &ExtractOptions {
-//!         // For a file without indexdata.
+//!         // For a file without indexdata, as downloads commonly are.
 //!         allow_unindexed: true,
 //!         ..ExtractOptions::default()
 //!     },

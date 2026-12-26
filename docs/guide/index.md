@@ -13,6 +13,8 @@ pbfhogg is a Rust library and CLI toolkit for reading, writing, and transforming
 pbfhogg = "0.7"
 ```
 
+This enables all operations of the library. A program that needs only some of them, or only reads and writes PBFs, can say so with [features](./install.md#features).
+
 ```rust
 use pbfhogg::{ElementReader, Element};
 

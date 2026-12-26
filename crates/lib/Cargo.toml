@@ -34,6 +34,13 @@ include = [
 # compiled; the test-module audit in crates/source-policy reports it.
 autotests = false
 
+# On top of the default, the features that gate public items of their own. The
+# profiling ones gate none. The `docs-rs` sweep in brokkr.d/checks.toml builds
+# the same shape, and the `features` source-policy rule keeps the two equal.
+[package.metadata.docs.rs]
+features = ["linux-direct-io", "linux-io-uring"]
+targets = ["x86_64-unknown-linux-gnu"]
+
 [features]
 default = ["commands"]
 geocode-reader = ["dep:s2", "dep:memmap2"]

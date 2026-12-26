@@ -3,7 +3,7 @@
 This document has two parts:
 
 1. **Pipeline inventory** - all read, write, and command pipelines in the codebase, how they compose, and which commands use them.
-2. **Author's production pipeline** - the specific deployment that drives pbfhogg's development: planet-scale PBF refresh feeding tile generation and reverse geocoding.
+2. **Author's production pipeline** - the specific deployment that drives pbfhogg's development: a daily refresh of an enriched planet PBF and its geocode index.
 
 ---
 
@@ -1281,7 +1281,7 @@ spills, so the run has no scratch.
 
 ## Author's Production Pipeline
 
-_The following describes the specific deployment that drives pbfhogg's development. It documents how the author uses pbfhogg in a planet-scale OSM refresh pipeline feeding tile generation and reverse geocoding. It is not part of the library's public API or general documentation - it records operational context, allocation budgets, and performance measurements specific to this ecosystem._
+_The following describes the specific deployment that drives pbfhogg's development. It documents how the author keeps a planet PBF and its geocode index up to date. It is not part of the library's public API or general documentation - it records operational context, allocation budgets, and performance measurements specific to this ecosystem._
 
 **Production pipeline** (ratified 2026-07-10):
 
@@ -1290,9 +1290,6 @@ Bootstrap (once):  pbfhogg cat → indexed planet PBF
 Daily refresh:     pbfhogg apply-changes                      (plain merge)
                    pbfhogg add-locations-to-ways              (external, re-enrichment)
                    pbfhogg build-geocode-index                (rebuild)
-                                      │
-                                      ├── elivagar → PMTiles → nidhogg (tile serving)
-                                      └── nidhogg (PBF ingest + reverse geocoding)
 ```
 
 **altw runs in the daily loop, not once at bootstrap.** The original
@@ -1328,61 +1325,6 @@ Consequences:
   file. NVMe endurance is the number to watch if the host changes.
 
 **`sort` is not in the pipeline.** Geofabrik and planet PBFs are always `Sort.Type_then_ID`, and every pipeline step preserves sorted order: `cat` copies blobs in input order, `merge` interleaves upserts at sorted positions, `add-locations-to-ways` passes through or decodes without reordering. The `sort` command exists for repairing unsorted PBFs from other tools (osmosis, custom exporters) - a one-time fix, not a recurring step.
-
-The two downstream consumers are:
-- **elivagar** (`~/Programs/elivagar`) - vector tile generator. Reads the enriched PBF (with inline way coordinates via `Way::node_locations()`) to produce PMTiles. Pre-processing with `add-locations-to-ways` eliminates elivagar's node store (~44 GB at planet scale), dropping peak RSS from ~65-75 GB to ~15-20 GB.
-- **nidhogg** (`~/Programs/nidhogg`) - planet refresh service. Reads the planet PBF for data ingest, then merges daily OSC diffs to keep it current.
-
-## Downstream Consumers
-
-**Elivagar** - tile generation (read-only)
-- `Cargo.toml`: `pbfhogg = { path = "../pbfhogg" }` (default features = `commands`)
-- Only uses the **read pipeline**; no writes
-- Locations-on-ways path (production shape): elivagar's own bounded read
-  loop over `BlobReader` + `Blob::to_primitiveblock()` - Option 3 of the
-  decode-backpressure decision (`reference/performance/read-pipeline.md`
-  "Pipelined-reader decode-admission bound"). The raw-Geofabrik path stays
-  on the legacy pipelined reader.
-- With injected-prepass landed 2026-07-11, that loop sets `parse_waymembers`
-  on `BlobReader` when the header declares `pbfhogg.WayMembers-v1` and
-  consumes `Blob::way_members()` / `Way::shared_node_pins()` (their
-  Bricks 4/5).
-- `Blob::to_primitiveblock_projecting` with a `WayProjection` is the route
-  for that loop to take its way count and each way's validated ref count
-  (the field-20 length check) in the validating pass instead of a second
-  walk over the built block. Its selective geometry decode runs after
-  acceptance and is not part of that pass.
-- API surface: `node.id()`, `.decimicro_lat()`, `.decimicro_lon()`, `.tags()`, `way.id()`, `.refs()`, `.node_locations()`, `.tags()`, `rel.id()`, `.tags()`, `.members()`
-- `Way::node_locations()` yields `WayNodeLocation` (lat/lon) from enriched PBFs - eliminates the node coordinate store entirely (~44 GB at planet; peak RSS ~65-75 GB → ~15-20 GB)
-- Also uses `protohoggr` directly for MVT/PMTiles protobuf encoding (unrelated to PBF I/O)
-
-**Nidhogg** - planet refresh pipeline (read + merge)
-- `Cargo.toml`: `pbfhogg = { path = "../pbfhogg" }` (default features = `commands`)
-- **Read path**: `ElementReader::from_path()` → `.for_each_pipelined(|element| ...)` - two-pass ingest
-  - File: `~/Programs/nidhogg/src/ingest/mod.rs:72-324`
-- **Merge path**: delegates entirely to `pbfhogg::apply_changes::merge(base, osc, output, &MergeOptions { .. })`
-  - File: `~/Programs/nidhogg/src/merge.rs:6`
-  - Currently: zlib compression, no direct I/O or io_uring, no locations_on_ways
-  - `locations_on_ways` stays `false` by design: the ratified steady
-    state re-runs `add-locations-to-ways` after each merge instead of
-    maintaining coordinates through the diff (the earlier TODO to enable
-    it is retired)
-- **No direct BlockBuilder/PbfWriter usage** - nidhogg never constructs PBF blocks itself
-- Also reads PBF headers via `BlobReader::from_path()` → `.to_headerblock()` for replication state
-  - File: `~/Programs/nidhogg/src/update.rs:95-114`
-
-## Cargo Features in Play
-
-Both consumers use default features. In practice:
-- `commands` feature: **enabled** (brings in `quick-xml`, `serde_json`, `s2`, `memmap2` and `xxhash-rust` - needed for merge + geocode builder)
-- `geocode-reader` feature: **implied by `commands`**. nidhogg can alternatively depend on just `geocode-reader` for the reverse geocoding reader, or on `geocode-builder` to build indexes as well, without the commands and `serde_json`.
-- `linux-direct-io`: **disabled** (nidhogg passes `false`)
-- `linux-io-uring`: **disabled** (nidhogg passes `false`)
-- Neither feature gates passthrough splicing (`copy_file_range`), the
-  sequential-readahead hint or altw scratch eviction: those run in every
-  Linux build, so the consumers get them with default features.
-- Zlib backend: **zlib-rs** (hardcoded, pure Rust, via flate2)
-- Zstd: available but **unused** - nidhogg hardcodes `Compression::Zlib(6)`
 
 ## One input, one file, across passes
 
@@ -1537,7 +1479,7 @@ blob's indexdata and provenance as well as its block; its reader refuses a
 frame of unknown type at that frame's header, in the same walk. It takes no pin of
 its own, reads a FIFO, and opens a caller's pin as it is.
 
-## Read-path internals (both consumers)
+## Read-path internals
 
 Upstream PBFs (Geofabrik/AWS) are zlib-compressed; the reader also decodes
 zstd and uncompressed blobs. Every compressed read decompresses.

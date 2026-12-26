@@ -1,5 +1,6 @@
 /*!
-A fast reader and writer for the OpenStreetMap PBF file format (\*.osm.pbf).
+A fast reader and writer for the OpenStreetMap PBF file format (\*.osm.pbf), and
+operations on such files: extracts, filters, changes, checks and more.
 
 Unix only. Positional reads and resource limits use Unix APIs (`libc` and
 `std::os::unix`) without a platform shim, so non-Unix targets do not build; no
@@ -7,12 +8,63 @@ port is planned.
 
 ## Usage
 
-Add this to your `Cargo.toml`:
+Add this to your `Cargo.toml` to get all operations of the library:
 
 ```toml
 [dependencies]
 pbfhogg = "0.7"
 ```
+
+To read and write PBF files without the operations, turn the default features off.
+(In 0.7, change files and most commands still come along.)
+
+```toml
+[dependencies]
+pbfhogg = { version = "0.7", default-features = false }
+```
+
+To do more, name the features for what your program does. This one cuts
+regions out of PBFs:
+
+```toml
+[dependencies]
+pbfhogg = { version = "0.8", default-features = false, features = ["subset"] }
+```
+
+## Features
+
+| Feature | What your program does | What it enables |
+|---|---|---|
+| no feature | reads or writes PBF files | the readers and writers, `pbfhogg::geo` and `pbfhogg::geocode_index::format` |
+| `osc` | reads change files (OSC) | `pbfhogg::osc` |
+| `changes` | makes, combines, filters or applies change files, or compares two PBFs | `pbfhogg::changes`, and `osc` |
+| `subset` | takes part of a PBF, by region, tags, IDs or time | `pbfhogg::subset` |
+| `transform` | combines, sorts, renumbers or cleans PBFs, changes their blobs or indexdata, or adds node locations to ways | `pbfhogg::transform` |
+| `inspect` | gets a report or a digest of a PBF, counts tags, looks up one element, or checks a file | `pbfhogg::inspect` |
+| `geojson` | exports nodes and ways as GeoJSON | `pbfhogg::geojson` |
+| `geocode-reader` | looks up addresses in an index | `pbfhogg::geocode_index::reader` |
+| `geocode-builder` | builds that index, on a 64-bit target | `pbfhogg::geocode_index::builder`, and `geocode-reader` |
+| `commands` (default) | any of the above | every feature above |
+| `linux-direct-io` | bypasses the page cache with `O_DIRECT`, on Linux | direct reads and `OutputBackend::Direct`, which other builds refuse |
+| `linux-io-uring` | writes through io_uring, on Linux 5.1 or later | `OutputBackend::Uring`, which other builds refuse |
+
+`subset` reads the GeoJSON polygons that it cuts by, without `geojson`. To count or
+look at elements in code of your own, the readers are enough, without `inspect`.
+The default needs a 64-bit target, since it includes `geocode-builder`.
+
+Cargo combines the features that all dependencies of an application ask of the
+same pbfhogg. If one of them leaves the default features on, they are on for all.
+
+`commands`, `geocode-reader` and the two Linux features exist in 0.7 too. The
+others are new in 0.8.
+
+The documentation of the module that a feature enables has an example. That of
+`changes`, `subset`, `transform`, `inspect` and `geojson` begins with a table of
+what the module can do. Most operations take a [`Host`](crate::host::Host), which says what
+they may do to the process they run in. The list of modules at the end of this page
+links to those whose features are on in this build of the documentation.
+
+Building needs a C compiler, for libzstd, and no `protoc`.
 
 ## Example: Count ways
 
@@ -97,12 +149,13 @@ writer.flush()?;
 # Ok::<(), pbfhogg::Error>(())
 ```
 
-## Example: inspecting an error
+## Example: Inspect an error
 
-Every fallible entry point returns [`Error`], which keeps the typed
+Nearly everything that can fail returns [`Error`], which keeps the typed
 [`ErrorKind`] and - for failures detected by the framing layer - the byte
-offset in the input. Converting to `std::io::Error` (via the [`From`] impl)
-boxes both away, so match on the kind instead:
+offset in the input. (Compression levels and geocode queries have small error
+types of their own.) A conversion to `std::io::Error` (via the [`From`] impl)
+hides both, so match on the kind instead:
 
 ```rust
 use pbfhogg::{ElementReader, ErrorKind};
@@ -120,7 +173,7 @@ match ElementReader::from_path("does-not-exist.osm.pbf") {
 }
 ```
 
-## Example: In-memory writing
+## Example: Write to memory
 
 For tests or small PBFs, use [`PbfWriter::new`](crate::writer::PbfWriter::new) with any [`Write`](std::io::Write) impl:
 
@@ -141,6 +194,9 @@ writer.flush()?;
 */
 
 #![recursion_limit = "1024"]
+// docs.rs sets `docsrs` and builds on nightly: its pages then say which
+// features an item behind a gate needs. The settings are in Cargo.toml.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 // Library code never writes stdout or stderr (ADR-0016): diagnostics go through
 // the host, debug output through `crate::debug`. Crate-level so it binds the
 // library target only (not pbfhogg-cli, examples, benches or `crates/lib/tests/`, which are

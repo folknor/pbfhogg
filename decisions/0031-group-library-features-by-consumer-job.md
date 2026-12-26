@@ -19,6 +19,8 @@ I/O and profiling switches stay independent.
   unrelated commands even with defaults off.
 - **Give each command a feature.** Commands share most of their machinery,
   including the merge engine in `cat` and `sort`, so finer gates save little.
+- **Split `derive_changes` off from the rest of `changes`.** One output format
+  of the command `diff` would depend on a second feature.
 - **Expose internal dependencies as feature dependencies.** Resolving way
   locations for GeoJSON would enable all of `transform` just to share one
   implementation.

@@ -16,7 +16,7 @@
 
 Rust library and CLI for reading, writing, and transforming OpenStreetMap PBF files. **The full planet (87 GB, 11.6B elements) processes on a 32 GB machine - every command, bounded memory, no compromises.**
 
-Developed on Linux, untested elsewhere.
+Unix only. Developed and tested on Linux, untested elsewhere.
 
 Built with LLMs. See [LLM.md](LLM.md).
 
@@ -82,6 +82,8 @@ The goal for pbfhogg 1.0 is that every CLI command must be planet-scale safe on 
 [dependencies]
 pbfhogg = "0.7"
 ```
+
+This enables all operations of the library. A program that needs only some of them, or only reads and writes PBFs, can say so with [features](docs/guide/install.md#features).
 
 ```rust
 use pbfhogg::{ElementReader, Element};
@@ -163,6 +165,7 @@ pbfhogg tags-filter <file> -o <out> <exp> Filter by tag expressions (PBF or OSC 
 pbfhogg getid <file> -o <out> <ids>       Extract elements by ID (--invert to remove)
 pbfhogg getparents <file> -o <out> <ids>  Find ways/relations referencing given IDs
 pbfhogg time-filter <file> -o <out> <ts>  Filter history PBF to a timestamp
+pbfhogg export <file> -o <out>            Export nodes and ways as GeoJSON
 pbfhogg build-geocode-index <f> -o <dir>  Build reverse geocoding index
 pbfhogg geocode-query <dir> <points>      Reverse geocode LAT LON lines, JSON per line
 ```

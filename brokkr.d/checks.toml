@@ -367,6 +367,20 @@ no_default_features = true
 features = ["transform", "geojson"]
 when = "gate"
 
+# The library as docs.rs documents it: the features of
+# `[package.metadata.docs.rs]` in crates/lib/Cargo.toml, and the cfg under which
+# the crate root turns on rustdoc's unstable `doc_cfg`. A nightly that no longer
+# takes it fails here, not in the published docs. It differs from docs.rs in
+# one way: the dependencies get the cfg too, so one that is behind a change of
+# nightly can fail this sweep and not docs.rs. Rustdoc only checks here, so a
+# change in how the pages look passes.
+[[lint_sweep]]
+name = "docs-rs"
+packages = ["pbfhogg"]
+features = ["linux-direct-io", "linux-io-uring"]
+rustflags = ["--cfg", "docsrs"]
+when = "gate"
+
 [[lint_sweep]]
 name = "io-uring-only"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]

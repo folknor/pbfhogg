@@ -107,6 +107,8 @@ pub(crate) struct TagMatcher {
 /// Text without a key does not parse, nor does a kind prefix with spaces
 /// around it: [`InvalidArgument`](crate::ErrorKind::InvalidArgument). A `/`
 /// after anything else is an ordinary character.
+///
+/// Needs one of the features `changes`, `subset`, `inspect` and `geojson`.
 // Parsing and single-tag semantics live here; consumers own the quantifier.
 // `count_tags` selects individual tags, while `filter_by_tags` and export select
 // whole elements. `count_tags` and export accept an empty expression list as

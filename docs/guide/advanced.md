@@ -38,9 +38,9 @@ Whether it beats buffered writes depends on output size and host: when the page 
 
 ## Embedding pbfhogg
 
-The [API documentation](https://docs.rs/pbfhogg) describes the library's operations. The ones on change files and on the differences between two PBFs are in `pbfhogg::changes`, which comes with the `changes` feature: `apply_changes`, `merge_changes`, `simplify_changes`, `filter_changes`, `derive_changes`, `diff` and `diff_stats`. This section covers what the library asks of the program around it.
+Nearly everything that the commands do, a program can do with the library. From 0.8 the operations are in the modules `pbfhogg::changes`, `subset`, `transform`, `inspect` and `geojson`, each brought by the [feature](./install.md#features) of its name, and the [API documentation](https://docs.rs/pbfhogg) of a module begins with a table that gives the function for each command. The geocode index is [below](#build-geocode-index). This section covers what the library asks of the program around it.
 
-The library never mutates process state, reads the environment or writes to stderr on its own (ADR-0016). Every command entry point takes a `&pbfhogg::host::Host`, which has no default: the caller states each policy the CLI used to decide for itself. `Host`'s public fields, with the CLI's choice for each:
+The library never mutates process state, reads the environment or writes to stderr on its own (ADR-0016). Every operation takes a `&pbfhogg::host::Host`, which has no default: the caller states each policy that the CLI decides for itself. The [documentation of `Host`](https://docs.rs/pbfhogg/latest/pbfhogg/host/struct.Host.html) shows one that suits most programs. `Host`'s public fields, with the CLI's choice for each:
 
 | Field | What it decides | The CLI's choice |
 |-------|-----------------|------------------|
@@ -83,7 +83,7 @@ scratch eviction. `O_DIRECT` readers bypass the page cache rather than issuing
 input eviction advice, subject to the filesystem caveats above. No read path
 promises to evict every page a command brought into cache.
 
-Scratch is not a `Host` policy: the entry points that write scratch (`transform::add_locations_to_ways`, `changes::derive_changes`, `geocode_index::builder::build_geocode_index`) take a `pbfhogg::scratch::RunScratch` by value. `changes::diff` and `changes::diff_stats` write none and take none, at any worker count. `changes::merge_changes` takes it as an `Option`: it is required exactly when `MergeChangesOptions::requires_scratch(input_count)` is true (several inputs, any parallelism but `Fixed(1)`). `changes::simplify_changes` writes none and takes none. `RunScratch::create(parent, &host)` checks that `parent` exists and is writable, makes the run's `.pbfhogg-run-*` directory in it, and removes the directory when the guard drops (a removal that fails is reported through `host.diagnostics` with the path left behind). Create it before opening any input, so a bad scratch location fails first. `scratch::find_stale(dir)` returns a typed `StaleScan` of what crashed runs left in a directory and `scratch::report_stale` renders it as warnings; nothing is ever deleted, and a `StaleKind::OutputBackup` entry can be the only copy of a previous output. The scratch parent and the path to it are trusted: they must stay stable for the run.
+Scratch is not a `Host` policy: the entry points that write scratch (`transform::add_locations_to_ways`, `changes::derive_changes`, `geojson::locate_and_export_ways`, `geocode_index::builder::build_geocode_index`) take a `pbfhogg::scratch::RunScratch` by value. `changes::diff` and `changes::diff_stats` write none and take none, at any worker count. `changes::merge_changes` takes it as an `Option`: it is required exactly when `MergeChangesOptions::requires_scratch(input_count)` is true (several inputs, any parallelism but `Fixed(1)`). `changes::simplify_changes` writes none and takes none. `RunScratch::create(parent, &host)` checks that `parent` exists and is writable, makes the run's `.pbfhogg-run-*` directory in it, and removes the directory when the guard drops (a removal that fails is reported through `host.diagnostics` with the path left behind). Create it before opening any input, so a bad scratch location fails first. `scratch::find_stale(dir)` returns a typed `StaleScan` of what crashed runs left in a directory and `scratch::report_stale` renders it as warnings; nothing is ever deleted, and a `StaleKind::OutputBackup` entry can be the only copy of a previous output. The scratch parent and the path to it are trusted: they must stay stable for the run.
 
 Neither the library nor the CLI changes allocator settings, and the library raises no allocator event: glibc's settings are process-global, so a program that wants one sets it once at start. `process::cap_malloc_arenas` (a `mallopt(M_ARENA_MAX, 2)` call, which overrides `GLIBC_TUNABLES=glibc.malloc.arena_max` for the rest of the process and cannot be raised again) and `process::set_mmap_threshold` (which overrides `glibc.malloc.mmap_threshold` and switches off glibc's sliding threshold) are there for a program that does. Two arenas make every worker's larger allocations queue on two locks: at planet, the re-encoding commands took 10 to 82 % more wall with them, and apply-changes twenty times as long, so cap arenas only for a workload measured to need it. glibc's sliding mmap threshold keeps freed blob-scale buffers resident in the arenas, which at planet raised multi-phase commands' peak memory by 4 to 41 %; a fixed threshold buys some of that back but costs wall where buffers are allocated per blob, and no value measured was better on every command ([reference/performance/memory.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/memory.md), "glibc's sliding mmap threshold across commands").
 
@@ -91,7 +91,7 @@ Neither the library nor the CLI changes allocator settings, and the library rais
 
 The values `--compression` accepts, and which blobs it reaches, are in the CLI reference's [Common flags](../cli/commands.md#common-flags). `none` gives the fastest writes and the largest files, `zlib` the format's standard compression, and `zstd` a better ratio and faster decompression; a higher level is smaller and slower. Compression runs on the parallel pool alongside encoding, so the choice affects file size and downstream read speed as well as write time.
 
-Zlib uses `zlib-rs` (pure Rust). No C compiler needed.
+Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg needs a C compiler, whichever mode you use.
 
 ## Add-locations-to-ways index types
 
@@ -155,14 +155,14 @@ From Rust, `geocode_index::builder::build_geocode_index` refuses, as the CLI doe
 
 Build time and memory use depend on the input and host. See [reference/performance/geocode.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/geocode.md) for measurements.
 
-The index can be queried from Rust using the `geocode-reader` feature:
+To query the index from Rust, a program needs only the `geocode-reader` feature:
 
 ```toml
 [dependencies]
 pbfhogg = { version = "0.7", default-features = false, features = ["geocode-reader"] }
 ```
 
-Building the index from Rust without the other commands takes the `geocode-builder` feature, from 0.8.
+To build the index too, name `geocode-builder` instead, which is new in 0.8 and needs a 64-bit target. In 0.7 that takes the default features.
 
 `Reader::query` and `Reader::candidates` return a `Result`: a non-finite or
 out-of-range latitude or longitude is a typed `QueryError` rather than a
@@ -194,8 +194,9 @@ data.
 
 The on-disk format carries a version number. Readers reject any version but
 their own outright with a message naming `build-geocode-index` as the remedy,
-so an index built by an earlier release must be rebuilt rather than migrated -
-the index is a directory of regenerable derived files, not a document.
+so an index of another format version must be rebuilt rather than migrated -
+the index is a directory of regenerable derived files, not a document. The
+changelog says which releases change the version; 0.8 reads the indexes of 0.7.
 
 An index records which PBF it was built from: `Reader::input_xxh3_128` is
 the whole-file XXH3-128 (seed zero) of the input and `Reader::input_bytes`

@@ -23,11 +23,16 @@
 //!   crate, since a member that depends on the library turns features on in
 //!   its test builds;
 //! - the dependency rule on `minimal` forbids exactly the library's optional
-//!   crates.
+//!   crates;
+//! - docs.rs documents the default and the build features that gate public
+//!   items (`DOCUMENTED`), and the `docs-rs` lint sweep checks that shape;
+//! - each page that is some reader's first (`PAGES`) has the same table of
+//!   features, with every one that a consumer can name.
 //!
 //! The gate check is lexical: it refuses `feature = "commands"` wherever the
 //! three tokens stand, macro input included, and does not see a feature name
-//! a macro assembles.
+//! a macro assembles. The checks of the pages compare lines of text: whether a
+//! table is shown, and whether it is true, is for review.
 
 use std::collections::BTreeSet;
 
@@ -57,6 +62,22 @@ const BUILD: &[(&str, &[&str])] = &[
     ("linux-direct-io", &[]),
     ("linux-io-uring", &[]),
 ];
+
+/// The build features that gate public items. The others only profile.
+const DOCUMENTED: [&str; 2] = ["linux-direct-io", "linux-io-uring"];
+
+/// The target docs.rs builds for. Left open, it is docs.rs's to choose, and
+/// the documented features are for Linux.
+const DOCS_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+const CRATE_ROOT: &str = "crates/lib/src/lib.rs";
+
+/// What makes docs.rs say which feature an item needs.
+const DOC_CFG: &str = "#![cfg_attr(docsrs, feature(doc_cfg))]";
+
+/// The pages on crates.io, on the site and on docs.rs that a reader can meet
+/// first. Each has the feature table, word for word the same.
+const PAGES: [&str; 3] = ["LIBRARY.md", "docs/guide/install.md", CRATE_ROOT];
 
 /// The features that only sum others, which no gate may name.
 const SUMS: [&str; 2] = ["commands", "default"];
@@ -89,6 +110,82 @@ pub fn errors(corpus: &Corpus) -> Vec<String> {
     match config {
         Ok(config) => found.extend(config.errors()),
         Err(error) => found.push(format!("features: {error}")),
+    }
+    let mut pages = Vec::new();
+    for page in PAGES {
+        match std::fs::read_to_string(corpus.root.join(page)) {
+            Ok(text) => pages.push((page, text)),
+            Err(error) => found.push(format!("features: {page}: {error}")),
+        }
+    }
+    found.extend(page_errors(&pages));
+    if !pages
+        .iter()
+        .any(|(page, text)| *page == CRATE_ROOT && text.lines().any(|line| line == DOC_CFG))
+    {
+        found.push(format!(
+            "crates/lib/src/lib.rs: no `{DOC_CFG}`: docs.rs would not say which feature an item needs"
+        ));
+    }
+    found
+}
+
+// ---- pages ----------------------------------------------------------------
+
+/// The line a page's feature table begins with.
+const TABLE_HEAD: &str = "| Feature | What your program does | What it enables |";
+
+/// The first cell of the row for a build without features.
+const NO_FEATURE: &str = "no feature";
+
+/// The lines of a page's feature table, from its head to the first line that
+/// is no row.
+fn feature_table(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| *line != TABLE_HEAD)
+        .take_while(|line| line.starts_with('|'))
+        .collect()
+}
+
+/// What a row is for: the feature its first cell names, or the whole cell if
+/// it is anything else than one name in backticks.
+fn row_name(line: &str) -> &str {
+    let cell = line.split('|').nth(1).unwrap_or_default().trim();
+    if cell == "`commands` (default)" {
+        return "commands";
+    }
+    cell.strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+        .unwrap_or(cell)
+}
+
+fn page_errors(pages: &[(&str, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut wanted: Vec<&str> = CONSUMER
+        .iter()
+        .map(|(name, _)| *name)
+        .chain([NO_FEATURE, "commands"])
+        .chain(DOCUMENTED)
+        .collect();
+    wanted.sort_unstable();
+    let Some((first, text)) = pages.first() else {
+        return found;
+    };
+    let table = feature_table(text);
+    let mut got: Vec<&str> = table.iter().skip(2).map(|line| row_name(line)).collect();
+    got.sort_unstable();
+    if got != wanted || table.get(1) != Some(&"|---|---|---|") {
+        found.push(format!(
+            "{first}: the feature table must begin with `{TABLE_HEAD}` and have one row for \
+             each of {wanted:?}, not {got:?}"
+        ));
+    }
+    for (page, text) in &pages[1..] {
+        if feature_table(text) != table {
+            found.push(format!(
+                "{page}: the feature table differs from the one in {first}"
+            ));
+        }
     }
     found
 }
@@ -180,6 +277,39 @@ impl Config {
         found.extend(self.sweep_errors());
         found.extend(self.dependency_errors());
         found.extend(self.dev_member_errors());
+        found.extend(self.docs_errors());
+        found
+    }
+
+    /// What docs.rs builds, and the sweep that checks it. Held to the letter,
+    /// since most other keys, such as one that turns the default off, make another
+    /// build. One that does not is added here as well.
+    fn docs_errors(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut settings = Table::new();
+        settings.insert("features".into(), DOCUMENTED.to_vec().into());
+        settings.insert("targets".into(), vec![DOCS_TARGET].into());
+        let got = ["package", "metadata", "docs", "rs"]
+            .iter()
+            .try_fold(&self.library, |table, key| {
+                table.get(*key).and_then(Value::as_table)
+            });
+        if got != Some(&settings) {
+            found.push(format!(
+                "{LIB}Cargo.toml: [package.metadata.docs.rs] must be {settings:?}"
+            ));
+        }
+        let mut sweep = Table::new();
+        sweep.insert("name".into(), "docs-rs".into());
+        sweep.insert("packages".into(), vec!["pbfhogg"].into());
+        sweep.insert("features".into(), DOCUMENTED.to_vec().into());
+        sweep.insert("rustflags".into(), vec!["--cfg", "docsrs"].into());
+        sweep.insert("when".into(), "gate".into());
+        if named(&self.checks, "lint_sweep", "docs-rs") != Some(&sweep) {
+            found.push(format!(
+                "brokkr.d/checks.toml: the lint sweep `docs-rs` must be {sweep:?}"
+            ));
+        }
         found
     }
 
@@ -387,7 +517,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSUMER, Config, TEST_ROOT, gate_errors};
+    use super::{CONSUMER, Config, TABLE_HEAD, TEST_ROOT, gate_errors, page_errors};
     use crate::Corpus;
 
     fn gates(path: &str, src: &str) -> usize {
@@ -440,6 +570,9 @@ mod tests {
     }
 
     const LIBRARY: &str = r#"
+[package.metadata.docs.rs]
+features = ["linux-direct-io", "linux-io-uring"]
+targets = ["x86_64-unknown-linux-gnu"]
 [features]
 default = ["commands"]
 changes = ["osc", "dep:quick-xml"]
@@ -493,8 +626,18 @@ forbid = ["hotpath", "quick-xml", "serde_json"]
                      parallel = {{ budget = \"cores\" }}\n"
                 )
             })
+            .chain([DOCS_SWEEP.to_owned()])
             .collect()
     }
+
+    const DOCS_SWEEP: &str = r#"
+[[lint_sweep]]
+name = "docs-rs"
+packages = ["pbfhogg"]
+features = ["linux-direct-io", "linux-io-uring"]
+rustflags = ["--cfg", "docsrs"]
+when = "gate"
+"#;
 
     /// The findings with the first `from` in the named file made `to`.
     fn changed(file: &str, from: &str, to: &str) -> Vec<String> {
@@ -640,6 +783,24 @@ forbid = ["hotpath", "quick-xml", "serde_json"]
             "dev-dependency `pbfhogg-cli`",
         ),
         (
+            "library",
+            "features = [\"linux-direct-io\", \"linux-io-uring\"]",
+            "features = [\"linux-direct-io\"]",
+            "[package.metadata.docs.rs] must be",
+        ),
+        (
+            "library",
+            "targets = [\"x86_64-unknown-linux-gnu\"]",
+            "targets = [\"x86_64-unknown-linux-gnu\"]\nno-default-features = true",
+            "[package.metadata.docs.rs] must be",
+        ),
+        (
+            "checks",
+            "\"--cfg\", \"docsrs\"",
+            "",
+            "lint sweep `docs-rs` must be",
+        ),
+        (
             "workspace",
             ", package = \"serde_json\"",
             "",
@@ -653,6 +814,45 @@ forbid = ["hotpath", "quick-xml", "serde_json"]
             let found = changed(file, from, to);
             assert_eq!(found.len(), 1, "{to}: {found:?}");
             assert!(found[0].contains(needle), "{to}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_must_have_the_whole_table_and_the_same() {
+        let rows: String = CONSUMER
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["commands", "linux-direct-io", "linux-io-uring"])
+            .map(|name| format!("| `{name}` | does it | that |\n"))
+            .collect();
+        let table = format!("{TABLE_HEAD}\n|---|---|---|\n| no feature | reads | it |\n{rows}");
+        let errors = |first: &str, second: &str| {
+            page_errors(&[("a.md", first.to_owned()), ("b.md", second.to_owned())])
+        };
+        let other = format!("| `inspect` | elsewhere |\n\n{table}\n| `for_each` | order |\n");
+        assert_eq!(errors(&table, &other), Vec::<String>::new());
+
+        let reworded = table.replacen("does it", "does more", 1);
+        let short = table.replacen("| `subset` | does it | that |\n", "", 1);
+        let coreless = table.replacen("| no feature | reads | it |\n", "", 1);
+        let unruled = table.replacen("|---|---|---|\n", "", 1);
+        let twice = format!("{table}| `subset` | does it | that |\n");
+        let unknown = format!("{table}| `extract` | does it | that |\n");
+        let none = String::new();
+        for (first, second, needle) in [
+            (&table, &reworded, "b.md: the feature table differs"),
+            (&table, &coreless, "b.md: the feature table differs"),
+            (&table, &none, "b.md: the feature table differs"),
+            (&short, &short, "a.md: the feature table must"),
+            (&coreless, &coreless, "a.md: the feature table must"),
+            (&unruled, &unruled, "a.md: the feature table must"),
+            (&twice, &twice, "a.md: the feature table must"),
+            (&unknown, &unknown, "a.md: the feature table must"),
+            (&none, &none, "a.md: the feature table must"),
+        ] {
+            let found = errors(first, second);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].starts_with(needle), "{found:?}");
         }
     }
 }

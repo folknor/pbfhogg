@@ -166,6 +166,23 @@ from each arm. In order, elapsed milliseconds were base 47.3, variant
 base 43.3. All eight outputs were identical. These short runs check
 for obvious overhead on this copy workload only.
 
+After the rebase, `7e0e8d6e` (the change) against its parent `7785aa1d`, on
+bygg, 2026-12-25, script benches in `--rounds`. Medians in milliseconds:
+
+| Bench | Rounds | Base | Variant | First cells, base and variant |
+|---|---:|---:|---:|---|
+| `library-scenario` decode-pipelined, greater-london | 6 | 222.8 | 220.9 | `d09831ff`, `4f066a4a` |
+| `copy-pbf --clean yes --compression none`, greater-london | 6 | 148.2 | 142.2 | `b8293510`, `f660212d` |
+| `apply-diff --osc 4705`, denmark | 6 | 218.8 | 240.0 | `e25a38ce`, `919af40f` |
+| the same | 20 | 236.1 | 230.2 | `c593d4a4`, `d22bc36d` |
+| the same | 4 | 257.1 | 273.9 | `aa061914`, `5cc3df6c` |
+
+Reading and copying showed no slowdown. `apply-diff` was inconclusive: over 20
+rounds the variant had the lower median and each arm was faster in ten, while the
+two short invocations favoured the base. All three had very slow first cells, in
+both arms. There is no consistent sign of a slowdown that would call for looking at
+the thread change again.
+
 ### Workspace prototypes
 
 These local prototypes used `7785aa1d` before the worker change, with

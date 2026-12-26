@@ -634,7 +634,7 @@ fn runtime_failures_stay_2() {
 // ---------------------------------------------------------------------------
 
 /// `--show` returned early before any other flag was examined, so
-/// `inspect --show n1 --json --blocks --extended` ran `show_element` and
+/// `inspect --show n1 --json --blocks --extended` looked the element up and
 /// threw the rest away without a word. Each of these must now be
 /// rejected, and the message must name the offending flag so the user
 /// can act on it.

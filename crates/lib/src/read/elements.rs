@@ -26,9 +26,9 @@ use crate::error::Result;
 ///
 /// Only the representation is bounded, not the geographic domain.
 ///
-/// The crate-private `*_wrapping` forms keep the old modular scaling and
-/// `as i32` narrowing for the one consumer documented to report what that
-/// walk reports (`inspect --nodes` and its extended bbox).
+/// The crate-private `*_wrapping` forms keep the old modular scaling for the
+/// one consumer documented to report what that walk reports (the bbox of
+/// `inspect --extended`).
 ///
 /// Each type defines `lat_parts(&self)` / `lon_parts(&self)` returning
 /// `(offset, granularity, raw)`. `$e7_err` and `$nano_err` are the refusals.
@@ -113,22 +113,6 @@ macro_rules! impl_coordinate_conversions {
         pub(crate) fn nano_lon_wrapping(&self) -> i64 {
             let (offset, granularity, raw) = self.lon_parts();
             offset.wrapping_add(granularity.wrapping_mul(raw))
-        }
-
-        /// The modular latitude divided by 100 and narrowed with `as i32`.
-        /// Only for `inspect --nodes`.
-        #[inline]
-        #[allow(dead_code, clippy::cast_possible_truncation)]
-        pub(crate) fn decimicro_lat_wrapping(&self) -> i32 {
-            (self.nano_lat_wrapping() / 100) as i32
-        }
-
-        /// The longitude counterpart of
-        /// [`decimicro_lat_wrapping`](Self::decimicro_lat_wrapping).
-        #[inline]
-        #[allow(dead_code, clippy::cast_possible_truncation)]
-        pub(crate) fn decimicro_lon_wrapping(&self) -> i32 {
-            (self.nano_lon_wrapping() / 100) as i32
         }
     };
 }
@@ -1171,7 +1155,6 @@ mod tests {
             past_i32.decimicro_lat(),
             crate::ErrorKind::WireFormat { .. }
         );
-        assert_eq!(past_i32.decimicro_lat_wrapping(), 0);
         assert_eq!(past_i32.decimicro_lon().unwrap(), 0);
     }
 

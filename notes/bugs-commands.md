@@ -121,6 +121,13 @@ not the output, and it takes a damaged or crafted file.
 `way_locations::Stats::merge` refuses the same overflow with `InvalidData`,
 which `reference/indexdata-trust.md` states for add-locations-to-ways.
 
+The same question elsewhere, read from source. `inspect` adds counts taken from
+indexdata without a check (`commands/inspect/scan.rs`, and the totals in
+`json.rs` and `report.rs`), so two blobs claiming very high counts would wrap or
+panic. `sort`, `merge` and others instead let a claimed count stop at the
+maximum, where add-locations-to-ways refuses. Both are documented; whether one
+rule should hold for all is open.
+
 ## CMD-125 - Filtering a change file by tags can drop a deletion
 
 Reported by: the spar on the `changes` entry points (2026-12-25); confirmed by
@@ -177,6 +184,9 @@ established.
   requires" (`commands/renumber/`). `docs/cli/commands.md` says the library's
   text names no command or flag. Command line tests may match the texts; that
   was not looked up.
+- The diagnostics of `add_locations_to_ways` say "index type sparse", and its
+  refusals and stage errors say "force" or "even when forced"
+  (`commands/altw/external/mod.rs`), which are command line terms.
 
 ## CMD-129 - Some extract routes report a bad header without the file name
 
@@ -282,6 +292,14 @@ from source.
 - Other counters and markers follow the old operation names
   (`timefilter_dropped_deleted`, `GETID_SCAN_START`, the `TAGSFILTER_` set).
   They serve the benches and were left alone on purpose.
+- Likewise left alone on purpose: `altw_blobs_passthrough` and
+  `altw_blobs_decoded` for the counts now called copied and rewritten blobs;
+  the `TAGSCOUNT_*` markers and `tags_count_*` counters; `VERIFYIDS_*`,
+  `CHECKREFS_*`, `CHECKPAIR_*`, `checkloc_partitions` and
+  `checkloc_blob_decodes`; and the module names `verify_ids`, `refs`, `index`
+  and `locations`, `tests/tags_count.rs` and several test names.
+- In the paired check, `CHECKPAIR_SCAN_END` is written on more of the paths on
+  which the ID check fails than before, but still not on all.
 
 ## CMD-137 - getid's relation closure may not look for cancellation
 
@@ -401,3 +419,114 @@ points (2026-12-25); read from source.
 - The "Orphan references" part of the module doc of `commands/renumber/mod.rs`
   speaks of every relation member whose target is absent. A member of an
   unknown type is passed through and not counted (`wire_rewrite.rs`).
+- `reference/indexdata-trust.md`, on `cat`'s own refusals, says plain `cat`
+  refuses under a declared `WayMembers-v1` a way in an unindexed block that no
+  single index describes. It also refuses a single-kind way blob without
+  indexdata there, when it comes to add the indexdata (`commands/cat/mod.rs`).
+- ADR-0007 says a command declares the two `pbfhogg.*` prepass features only
+  where every way blob is copied whole. `Ways::PayloadsCopied`
+  (`commands/output_header.rs`) also keeps `SharedNodePins-v1` where payloads
+  are copied and blob headers rebuilt, as `docs/cli/commands.md` "Output
+  header" says.
+- Two doc comments are stacked on `reserve_pass0_sets`
+  (`way_locations/mod.rs`): the first sizes the sets from the node blobs'
+  claimed highest ID, the second says from the file length alone, which is what
+  the function takes.
+- `way_locations/reframe.rs` still speaks of a "dense" pass 2 and of errors
+  "returned as `String`" to `process_slot_batch`. The dense index is gone and
+  the function returns `crate::Result`.
+- Unverified: the doc of `enforce_missing_locations_policy`
+  (`way_locations/mod.rs`) links `add_locations_to_ways`, which that module
+  does not import and which a build with `geojson` alone does not compile. The
+  private docs of that build were not rendered.
+- The comment on `CoordStats::total_bits_weighted`
+  (`commands/inspect/node_stats.rs`) speaks of a weighted average. Every block
+  counts the same, partial ones included.
+- The table of claims in `reference/indexdata-trust.md` lists `tags-count` and
+  `inspect tags` as if they were two operations.
+
+## CMD-146 - Which missing references check describes can differ between runs
+
+Reported by: the implementer of the `inspect` checks (2026-12-26); read from
+source, not run. A documented limit, not fixed.
+
+The missing references that `check --refs --show-ids` prints and that
+`check_references` describes are in no fixed order, and under a limit the set
+described can differ from run to run: `Tally::merge_ways`, `merge_relations`
+and `resolve_deferred` (`commands/check/refs.rs`) take them as blobs finish.
+Missing members that are relations come last, so a limit can leave all of them
+out. The other checks choose the same ones every time. Matching them needs the
+blob's number through three merge paths, the judgements an unindexed file makes
+again, and the relation members kept apart by blob.
+
+## CMD-147 - Docs say re-encoding rounds coordinates, and it truncates them
+
+Reported by: the spar on the `transform` entry points (2026-12-25); read from
+source. It takes input finer than 10^-7 degree or a second.
+
+The public docs of `sort` (`commands/sort/mod.rs`) and of deduplication
+(`commands/cat/dedupe.rs`) say that encoding an element anew "rounds
+coordinates to 10^-7 degree and times to the second". Coordinates are truncated
+toward zero (`decimicro` in `scan/node.rs`) and times rounded down
+(`output_timestamp_seconds` in `read/owned.rs`), so a negative coordinate and a
+negative time go different ways. The docs of `repack` and
+`add_locations_to_ways` already say "cut" and "rounded down". Other operations
+may say the same in other words.
+
+## CMD-148 - The inspect report docs misdescribe a block limit of None
+
+Reported by: the scout of the `inspect` entry points (2026-12-25); read from
+source, not run.
+
+The docs of `InspectReport::write_report` and `to_json` say that a
+`block_limit` of `None` gives no block detail. With blocks collected, the text
+report then prints all of them (`limit = block_limit.unwrap_or(0)`), and the
+JSON has a `blocks_detail` of null where the doc says the field is absent. The
+work that designs the report's API may settle it.
+
+## CMD-149 - Open questions about which error an inspect operation gives
+
+Reported by: the implementer of the `inspect` digest and checks, with its spar
+partner (2026-12-26). Questions, not established defects.
+
+- A blob whose kind contradicts its indexdata is `IndexdataMismatch` in most
+  operations and `InvalidData` in `digest`, where it is one of four compared
+  claims. One kind for all four may be better. Documented as it is.
+- `ContentLocations` refuses a file that does not declare `LocationsOnWays` as
+  `InvalidArgument`, as `diff` does, and `check_way_locations` refuses a file
+  with history the same way. Both depend on the file, so `InvalidData` could be
+  argued by the rule that values built in code are arguments and faults read
+  from input are data.
+- In a file where one blob has indexdata that cannot be read and others have
+  indexdata that can, `check --ids`, `--refs` and `--locations` stop because
+  the file is partially indexed, while `check --index` reports that blob as
+  malformed and says nothing of the coverage (`verify_blob` in
+  `commands/check/index.rs` asks whether indexdata is there, the walk whether
+  it can be read). Both are documented. Whether they should use the same words
+  is not settled.
+
+## CMD-150 - A defect in pbfhogg may not arrive as the documented error
+
+Reported by: the implementer of the `inspect` entry points and its spar partner
+(2026-12-26); read from source, not tried. Both need a defect in pbfhogg to
+happen at all.
+
+- `stream_discovery` (`scan/classify.rs`) lets a refusal by the header walk
+  outrank whatever the workers found, on every streamed route. A partial index
+  late in a file therefore hides an internal error a worker met earlier, and a
+  check then says "stopped" where there was also a defect.
+- A panicking decode worker gives `ErrorKind::Panicked` in the pipeline `digest`
+  uses, while the pool `count_tags` uses appears to let the panic through to
+  the caller. The shared error list of `pbfhogg::inspect` names `Panicked` as a
+  kind an operation can return, not that every panic becomes one.
+
+## CMD-151 - An empty blob claiming ways can fail check --ids on an ordered file
+
+Reported by: the implementer of the `inspect` checks (2026-12-26). Documented
+and tested behaviour; whether it is right is open.
+
+A blob without elements counts, for the order of the kinds, as the kind its
+indexdata claims. An empty blob claiming ways before a node blob makes
+`check --ids` fail a file in which no element is out of order, and
+`distrust_blob_indexes` avoids it. By `reference/indexdata-trust.md` only a
+hand-made file has such a blob; that was not checked.

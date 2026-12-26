@@ -305,7 +305,7 @@ data blob whether the input is indexed and streams it when it is not; a filter
 on a library reader has no such check. Whether it is
 ahead or behind on `O_DIRECT` planet is unknown, and slower storage was not
 measured. The same mode serves the serial header-first walks (`cat --type`,
-`inspect --show-element`, a kind-restricted `diff`, the front probes). These
+`inspect --show`, a kind-restricted `diff`, the front probes). These
 walks advise readahead off and read 4 KiB header probes
 (`positional_source::Acquisition::PROBES_RANDOM`), with or without helpers.
 
@@ -1144,7 +1144,7 @@ The input is pinned before the header read (see "One input, one file, across pas
 
 ### inspect
 
-The report comes from one of two scans (`inspect/scan.rs`). The index-only walk reads blob headers without decompression and serves the whole report, `--blocks` included, from the blobs' indexdata; it runs unless `--locations`, `--extended` or `--distrust-metadata` is set, and falls back to the full-decode scan from the start when a data blob lacks indexdata. The full-decode scan reads the file once through the ordered read pipeline, summarizing each blob on the decode workers and folding the summaries in file order. `--nodes` is a separate read, `node_stats` on the classify pool over a node schedule.
+The report comes from one of two scans (`inspect/scan.rs`). The index-only walk reads blob headers without decompression and serves the whole report, `--blocks` included, from the blobs' indexdata; it runs unless `--locations`, `--extended` or `--distrust-metadata` is set, and falls back to the full-decode scan from the start when a data blob lacks indexdata. The full-decode scan reads the file once through the ordered read pipeline, summarizing each blob on the decode workers and folding the summaries in file order. `--nodes` is a separate read, `measure_node_coordinates` on the classify pool over a node schedule, or over every blob for a library caller that distrusts the indexdata. It decodes with wrapping arithmetic and proves each blob's coordinates representable from the lowest and highest raw value of each axis (`read::dense_coords::representable`), as the columnar decode does per dense group.
 
 For an uncompressed blob, the inspect projection borrows its payload from
 the worker's input blob after checking the size limit and `raw_size`.
@@ -1152,7 +1152,7 @@ Compressed blobs use pooled decode storage. Both forms validate through
 the same block validator and keep offset tables in worker scratch.
 [Uncompressed Denmark measurements](performance/read-pipeline.md#borrowing-uncompressed-inspect-payloads-bygg-2026-11-29-08dd2a13).
 
-Pinning (see "One input, one file, across passes") is decided per library entry: the scan pins when its index-only walk may run, since a data blob without indexdata sends it back to the start for a full decode; a decode-only scan (`--extended`, `--locations`, `--distrust-metadata`) opens once and takes no pin; `node_stats` pins (indexdata probe, then schedule walk); the `--get` header route (`inspect::inspect_header`) opens once and takes `file.size` from that open's descriptor. The CLI pins once itself when `--nodes` joins the scanning report, and hands the pin to every call (`--indexed` is refused beside the report, so it never joins one).
+Pinning (see "One input, one file, across passes") is decided per library entry: the scan pins when its index-only walk may run, since a data blob without indexdata sends it back to the start for a full decode; a decode-only scan (`--extended`, `--locations`, `--distrust-metadata`) opens once and takes no pin; `measure_node_coordinates` pins (indexdata probe, unless the caller distrusts indexdata, then schedule walk); `find_element` (`--show`) opens once and takes no pin; the `--get` header route (`inspect::inspect_header`) opens once and takes `file.size` from that open's descriptor. The CLI pins once itself when `--nodes` joins the scanning report, and hands the pin to every call (`--indexed` is refused beside the report, so it never joins one).
 
 Opt-in block and anomaly listings retain all per-blob records. The scan
 accepts `show_blocks`, but limits and anomaly filters belong to later

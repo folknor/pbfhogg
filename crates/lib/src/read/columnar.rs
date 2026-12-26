@@ -7,24 +7,9 @@
 //! can operate on directly, enabling autovectorization and better cache
 //! utilization vs element-by-element iteration.
 
-use super::dense_coords::decimicro;
+use super::dense_coords::{decimicro, representable};
 use super::region_grid::RegionGrid;
 use super::wire::{PackedSint64Iter, WireDenseNodes};
-
-/// Refuse an axis of a dense group unless the cumulative values at both of
-/// its ends scale to an `i32` decimicrodegree; see
-/// [`DenseNodeColumns::decode_append`] for why the ends decide the group.
-#[inline]
-fn representable(offset: i64, granularity: i64, min: i64, max: i64) -> crate::error::Result<()> {
-    use crate::scan::node::{scale_to_decimicro, unrepresentable_coordinate_err};
-    if scale_to_decimicro(offset, granularity, min).is_some()
-        && scale_to_decimicro(offset, granularity, max).is_some()
-    {
-        Ok(())
-    } else {
-        Err(unrepresentable_coordinate_err())
-    }
-}
 
 /// Decoded dense node columns - contiguous arrays of IDs and coordinates.
 ///
@@ -95,11 +80,8 @@ impl DenseNodeColumns {
     /// with the scanner's wire error (the columns are then partial and must
     /// not be used). The check costs no per-node branch: the loops track the
     /// minimum and maximum cumulative value of each axis, and only those two
-    /// endpoints are scaled exactly. `offset + granularity * raw` is monotone
-    /// in `raw`, so if both endpoints are representable every node of the
-    /// group is, its exact nanodegree value then fits `i64`, and the wrapping
-    /// arithmetic below already produced it, cancelling intermediates
-    /// included. If an endpoint is not representable, that node is not.
+    /// endpoints are scaled exactly ([`representable`] says why they decide
+    /// the group).
     pub fn decode_append(
         &mut self,
         dense: &WireDenseNodes<'_>,

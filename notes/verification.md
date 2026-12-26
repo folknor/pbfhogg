@@ -179,3 +179,44 @@ registered is in neither list, so nothing fails.
 
 Kind: coverage gap.
 
+## VER-184 - repack, degrade and add-locations-to-ways promises no library test holds
+
+Reported by: the implementer of the last `transform` entry points (2026-12-25);
+from test names, best effort.
+
+- No library test runs `repack` or `degrade` with a named output backend.
+- None shows that `add_locations_to_ways` drops, or warns of, prepass fields
+  that the input has and the run does not renew, which its docs promise.
+
+Kind: coverage gap.
+
+## VER-185 - verify compares neither forced add-locations-to-ways nor digest
+
+Reported by: the implementers of the last `transform` entry points and of the
+`inspect` digest (2026-12-25 and 2026-12-26); read from source.
+
+`crates/verify` passes `--force` on unindexed input for other commands but not
+for add-locations-to-ways, so that route is never compared with osmium on real
+data. `digest` has no check of its own; only the add-locations-to-ways check
+uses its full form.
+
+Kind: coverage gap.
+
+## VER-186 - Behaviour of the inspect operations that no test pins
+
+Reported by: the implementer of the `inspect` entry points (2026-12-26); not
+checked beyond test names.
+
+- That a malformed tag expression is refused before an ineffective `--force` in
+  `inspect tags`. The library test for a malformed expression is gone, since the
+  library now takes parsed expressions; a command line test remains.
+- That `ErrorKind::Panicked` ends the call for the paired ID and reference check
+  even where one check has an outcome. `Internal` is tested in the rule and in
+  one phase, neither in the pass over an unindexed file. A panicking worker is
+  raised again by `threads.rs` and may never arrive there as an error.
+- `check_ids` alone takes damaged blobs in file order, after what the header
+  walk refuses, so it should name the same fault every run. Its docs do not
+  promise that and no test was looked for.
+
+Kind: coverage gap.
+

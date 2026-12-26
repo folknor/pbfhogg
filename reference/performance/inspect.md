@@ -1,5 +1,30 @@
 # Inspect
 
+## inspect --nodes refuses a coordinate that does not fit (bygg, 2026-12-26, against `828b0174`)
+
+```sh
+brokkr bench --rounds 6 --commit 828b0174 --commit VARIANT file-info --dataset germany --mode nodes --cache warm
+```
+
+`VARIANT` is the commit that added this section, measured before the section was
+written. Each worker now tracks the lowest and highest raw `i64` value of each
+axis in a blob, to refuse a coordinate that does not fit an `i32`, and takes the
+reported range from the 128-value blocks instead of tracking it for each node.
+Child walls, warm:
+
+| Arm | Round 1 to 6 | Median |
+|---|---|---:|
+| `828b0174` | 550, 567, 557, 565, 564, 562 ms | 563.6 ms |
+| Variant | 537, 548, 554, 553, 547, 547 ms | 548.1 ms |
+
+Faster in 6 of 6, by 13.9 ms in the median pair (invocation
+`cf79043c460e4c22b88ad765f4c146e1`). Germany holds packed nodes. Input with plain
+nodes was not measured: their raw coordinates take 16 bytes of scratch each where
+the scaled ones took 8.
+
+On Denmark the node count and the four ends of the ranges equal those of
+`osmium fileinfo -e`.
+
 ## Index-only inspect probes beside its helpers (bygg, 2026-12-07, against `087cadf9`)
 
 Index-only `inspect` with no dense windows or advice in its header walk, and

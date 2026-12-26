@@ -48,3 +48,25 @@ callers looked at open the file earlier in a way that refuses such a request
 (renumber's last hop to that refusal was not read). A new caller without an
 earlier open would silently lose the setting. Refusing in `for_reads` itself
 would remove the reliance.
+
+## FMT-055 - A user name in string 0 is dropped for a versionless dense node
+
+Reported by: the spar on the `inspect` digest (2026-12-26); read from source by
+both, not run. Takes a nonconforming file.
+
+`DenseNodeInfo::claims` (`read/dense.rs`) takes user string index 0 as "no user"
+without looking at the string, for a packed node without a version of 1 or more.
+The reader accepts a file whose string 0 is not empty (see
+`PrimitiveBlock::string_table_entry`). Moving such a name between index 0 and
+another index then changes the full digest, which is documented not to depend on
+the order of a file's strings, and every other output of metadata. A fix touches
+every user of the claims and gives the full digest form a new version.
+
+## FMT-056 - Repeated prepass fields are not refused
+
+Reported by: the spar on the `inspect` digest (2026-12-26); read from source, not
+run. An open question.
+
+The declared prepass fields are parsed with "the last one counts" when a file
+repeats them, and `digest` checks only that one. Whether a repeated field should
+be refused is not settled.

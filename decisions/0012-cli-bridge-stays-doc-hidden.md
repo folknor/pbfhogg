@@ -29,6 +29,12 @@ What a person would type can still be an option: `count_tags` takes its tag
 expressions there, since without any it counts every key, where the filters
 take theirs as an argument and refuse an empty list.
 
+An answer that is an element is given as the reader's `Element`, not as a second
+model of one. `find_element` returns a value that owns the decoded blob and
+lends the element from it. So everything the reader's public view of an element
+offers can be asked, a user name that cannot be resolved included, and the answer holds
+nothing of the invocation, which can be sealed while the caller keeps it.
+
 An operation that checks a file has its answer in the result too. That a file
 does not pass is no error, so the result is `#[must_use]` and `passed` tells. A
 check stops where it would have to go on from a claim it has found false, or
@@ -68,8 +74,10 @@ has the field when some valid request gives it its documented effect:
   the version, time and user of an element. `allow_unindexed` does not cover
   the tag keys, which input without indexdata can have. An operation that
   trusts the header about the order of the elements inside a blob checks that
-  as well, since it decodes them anyway; its docs say so. It does not
-  accept a partially indexed file. Of two operations that share a read, both
+  as well, since it decodes them anyway; its docs say so. It is no
+  permission for a partially indexed file: an operation that refuses one
+  refuses it with this too. `find_element` never refuses one, since it passes
+  over each blob on that blob's own indexdata. Of two operations that share a read, both
   distrust if one is told to.
 - `max_violations: Option<usize>`: how many violations the report of a check
   describes. `None` is all. All are counted, whatever it says.

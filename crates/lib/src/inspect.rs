@@ -2,7 +2,9 @@
 //!
 //! | To | Call | Command |
 //! |---|---|---|
+//! | look at one element | [`find_element`] | `inspect --show` |
 //! | count the tags | [`count_tags`] | `inspect tags` |
+//! | measure the coordinates of the nodes | [`measure_node_coordinates`] | `inspect --nodes` |
 //! | compute a digest, to compare what files hold | [`digest`] | `digest` |
 //! | check that the elements are in order and no ID occurs twice | [`check_ids`] | `check --ids` |
 //! | check that what ways and relations refer to is there | [`check_references`] | `check --refs` |
@@ -10,7 +12,7 @@
 //! | check what the blobs claim about themselves | [`check_blob_indexes`] | `check --index` |
 //! | check the locations that ways carry | [`check_way_locations`] | `check --locations` |
 //!
-//! What the command `inspect` does besides has no documented function yet.
+//! The report of the command `inspect` has no documented function yet.
 //!
 //! # Calling an operation
 //!
@@ -64,8 +66,8 @@
 //!   [`MissingHeader`](crate::ErrorKind::MissingHeader) and
 //!   [`UnsupportedRequiredFeature`](crate::ErrorKind::UnsupportedRequiredFeature).
 //! - [`InputReplaced`](crate::ErrorKind::InputReplaced): the input was
-//!   replaced by another file during the run, and the first could not be
-//!   reached again.
+//!   replaced by another file during the run, or since the caller pinned it, and
+//!   the first could not be reached again.
 //! - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): an operation that
 //!   has direct reads was asked for them in a build without the
 //!   `linux-direct-io` feature.
@@ -127,14 +129,19 @@ pub use crate::commands::check::verify_ids::{
 };
 pub use crate::commands::check::{CheckOutcome, StopReason, StoppedCheck};
 pub use crate::commands::digest::{Digest, DigestForm, DigestOptions, KindDigest, digest};
+pub use crate::commands::inspect::find_element::{FindElementOptions, FoundElement, find_element};
+pub use crate::commands::inspect::node_stats::{
+    AxisStats, CoordinateRange, MeasureNodeCoordinatesOptions, NodeCoordinateStats,
+    measure_node_coordinates,
+};
 pub use crate::commands::tags_count::{
     CountTagsOptions, TagCount, TagCountOrder, TagCounts, count_tags,
 };
 
-// The command line's `inspect`, whose entry points are not designed yet.
+// The report of the command line's `inspect`, whose entry points are not designed yet.
 #[doc(hidden)]
 pub use crate::commands::inspect::{
     InspectGetKeyKind, InspectGetLookup, InspectGetNeed, InspectHeader, InspectOptions,
     InspectReport, format_replication_timestamp, inspect, inspect_get_lookup, inspect_header,
-    inspect_with_get, node_stats, show_element_to,
+    inspect_with_get,
 };

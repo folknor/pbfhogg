@@ -4824,12 +4824,11 @@ mod strict_validation_tests {
     /// multi-extract), the element accessors (every re-encoder and the other
     /// extract routes) and the node scanner (extract simple,
     /// altw, apply-changes -l) - accept and refuse the same coordinates and
-    /// agree with the wrapping conversion `inspect --nodes` keeps wherever
-    /// they accept. That holds on
+    /// give the same values, the columnar decode by wrapping arithmetic it
+    /// proves sound. That holds on
     /// the cancelling encoding, whose product overflows `i64` while the
     /// offset brings it back to 100 nanodegrees. On a block whose true
-    /// nanodegree value is past `i64` all three refuse, while the wrapping
-    /// conversion still answers with its wrapped value.
+    /// nanodegree value is past `i64` all three refuse.
     #[test]
     fn columnar_accessors_and_scanner_agree_on_coordinates() {
         let cases: [(i32, i64, i64); 6] = [
@@ -4863,24 +4862,18 @@ mod strict_validation_tests {
             let full =
                 PrimitiveBlock::from_vec(scaled_dense_block(granularity, lat_offset, raw_lat))
                     .unwrap();
-            let (checked, permissive): (Vec<Option<i32>>, Vec<i32>) = full
+            let checked: Option<Vec<i32>> = full
                 .elements()
                 .filter_map(|e| match e {
-                    Element::DenseNode(n) => {
-                        Some((n.decimicro_lat().ok(), n.decimicro_lat_wrapping()))
-                    }
+                    Element::DenseNode(n) => Some(n.decimicro_lat().ok()),
                     _ => None,
                 })
-                .unzip();
-            let checked: Option<Vec<i32>> = checked.into_iter().collect();
+                .collect();
             let scanned =
                 crate::scan::node::scale_to_decimicro(lat_offset, i64::from(granularity), raw_lat)
                     .map(|v| vec![v]);
             assert_eq!(columnar, scanned, "columnar, {case}");
             assert_eq!(checked, scanned, "checked accessor, {case}");
-            if let Some(scanned) = scanned {
-                assert_eq!(permissive, scanned, "permissive accessor, {case}");
-            }
         }
         // The cancelling encodings scan, at 1 and -1 decimicrodegrees.
         assert_eq!(

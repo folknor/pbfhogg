@@ -763,7 +763,9 @@ these checked conversions (extract, cat, repack, sort and `cat --dedupe`,
 degrade, tags-filter, time-filter, getid, getparents, apply-changes,
 add-locations-to-ways, diff, digest and derived OSC), so none places or
 compares a node at a wrapped coordinate. A blob copied without decoding is
-not judged. `inspect --nodes` and its extended bbox alone keep the wrapping
+not judged. `inspect --nodes` refuses such a coordinate as well: a wrapped one
+would be a plausible value inside the range it reports. The bbox of
+`inspect --extended` alone keeps the wrapping
 conversion, as a report of what the stored values wrap to. Bbox parsing,
 location joins, `check --locations`, the geocode builder and export have
 separate domain checks; export judges each position on the seven-decimal

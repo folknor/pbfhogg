@@ -9,8 +9,8 @@ In 0.7, turning the default `commands` off still compiles most commands. PR 5
 `geocode-reader` and `commands`; `geocode-builder` and the command groups
 followed. The entry points of `changes`, `subset` and `transform` are documented, in
 `pbfhogg::changes`, `pbfhogg::subset` and `pbfhogg::transform`. Of `inspect`,
-counting tags, the digest and the checks are, in `pbfhogg::inspect`. The command
-`inspect` and the group `geojson` are not yet.
+all but the report of the command `inspect` are, in `pbfhogg::inspect`. That
+report and the group `geojson` are not yet.
 
 ## Layout
 
@@ -85,7 +85,8 @@ sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
 These were steps 1 to 6 and 8 to 10. Of step 7, `changes`, `subset` and
 `transform` are done. `degrade` has no documented function (ADR-0012). Of
-`inspect`, `count_tags`, `digest` and the five checks are done.
+`inspect`, `find_element`, `count_tags`, `measure_node_coordinates`, `digest`
+and the five checks are done.
 
 Still to do:
 
@@ -93,19 +94,28 @@ Still to do:
    `geojson`. ADR-0012 has the shape they share, and `crates/lib/src/changes.rs`,
    `subset.rs`, `transform.rs` and `inspect.rs` are the examples to follow.
 
-   What remains of `inspect`, each part an item of its own. The shared list of
-   errors in `inspect.rs` must not promise an error for a partial index or a
-   false kind claim, since the checks report those or stop at them:
-   - showing one element (`show_element_to`, which prints it and returns
-     whether it was found) and the statistics of node coordinates
-     (`node_stats`). They do not depend on the report;
-   - the report (`inspect`, `inspect_with_get`, `inspect_header`).
-     `InspectReport` is opaque: a caller can only print it, turn it into JSON or
-     look up a key. It needs typed fields that keep what the indexdata claims
-     apart from what was decoded. The keys of `--get` are command line plumbing.
+   What remains of `inspect` is the report (`inspect`, `inspect_with_get`,
+   `inspect_header`), an item of its own. `InspectReport` is opaque: a caller can
+   only print it, turn it into JSON or look up a key. It needs typed fields that
+   keep what the indexdata claims apart from what was decoded. The keys of
+   `--get` are command line plumbing. The shared list of errors in `inspect.rs`
+   must not promise an error for a partial index or a false kind claim, since the
+   checks report those or stop at them.
 
-   Until then `inspect.rs` re-exports the old items of the last two parts,
-   hidden, at the paths they had; the item that replaces them removes that.
+   What else the report's item needs to know:
+   - `inspect.rs` re-exports the old items of the report, hidden, at the paths
+     they had; the item that replaces them removes that, and the sentence in the
+     module docs that says the report has no function yet;
+   - the bbox of `--extended` is the last place that wraps a coordinate that does
+     not fit, instead of refusing the file (CORRECTNESS.md, "Coordinate domain
+     checks"). `read::dense_coords::representable` shows how to refuse one from
+     the lowest and highest raw value, without a test for each node. The
+     `nano_*_wrapping` accessors go when it does;
+   - with `--nodes` the command line makes two calls under one pin, the report
+     and `measure_node_coordinates`. `--distrust-metadata` reaches only the
+     report, so the two can disagree on a file with false claims;
+   - the `block_limit` of the report's printers says that `None` gives no block
+     detail, and the text report then prints all of it.
 
    `geojson` shares
    its way location code with add-locations-to-ways: the export with way
@@ -132,8 +142,6 @@ Still to do:
      `force` become `direct_reads` and `allow_unindexed`. `distrust_metadata`
      of `inspect` becomes `distrust_blob_indexes`, as in
      `FilterByTagsOptions`;
-   - take one element as an `ElementId`: `inspect` can show one, and takes a
-     kind and a number;
    - document `direct_reads` only where element data is read directly on some
      route, and say which reads are not. Elsewhere the field stays, hidden
      from the docs, since `--direct-io` needs it and later passes will take

@@ -1259,60 +1259,39 @@ fn check_refs_non_indexed_parity() {
 // inspect --show-id
 // ---------------------------------------------------------------------------
 //
-// `show_element` gates blob-skip on `blob.index()`; non-indexed blobs
-// are decompressed and element-scanned unconditionally. Finding the
-// target element must work regardless. These tests pin the outcome
-// (found / not-found) and the rendered header line on both twins.
+// `find_element` passes a blob over on its indexdata; non-indexed blobs
+// are decompressed and searched unconditionally. Finding the
+// element must work regardless, and give the same one.
 
 #[test]
-fn show_element_non_indexed_parity() {
+fn find_element_non_indexed_parity() {
     let dir = crate::common::test_scratch();
     let in_idx = dir.path().join("in_idx.osm.pbf");
     let in_non = dir.path().join("in_non.osm.pbf");
     write_both(&in_idx, &in_non);
 
-    use pbfhogg::ElementKind;
-    use pbfhogg::inspect::show_element_to;
-
-    // Render one lookup into a buffer: (found, output text).
-    let show = |path: &std::path::Path, ty: ElementKind, id: i64| -> (bool, String) {
-        let mut out: Vec<u8> = Vec::new();
-        let found = show_element_to(path, ty, id, false, &mut out, &crate::common::test_host())
-            .expect("show_element_to");
-        (found, String::from_utf8(out).expect("utf8 output"))
-    };
-
-    // Hit: node 5 exists in the fixture.
-    let (idx_hit, idx_text) = show(&in_idx, ElementKind::Node, 5);
-    let (non_hit, non_text) = show(&in_non, ElementKind::Node, 5);
-    assert!(idx_hit, "node 5 must be found on indexed fixture");
-    assert!(non_hit, "node 5 must be found on non-indexed fixture");
-    assert!(idx_text.starts_with("node/5\n"), "got {idx_text:?}");
-    assert!(non_text.starts_with("node/5\n"), "got {non_text:?}");
-
-    // Miss: no node at id 999.
-    let (idx_miss, idx_miss_text) = show(&in_idx, ElementKind::Node, 999);
-    let (non_miss, non_miss_text) = show(&in_non, ElementKind::Node, 999);
-    assert!(!idx_miss, "node 999 must NOT be found on indexed fixture");
-    assert!(
-        !non_miss,
-        "node 999 must NOT be found on non-indexed fixture"
-    );
-    assert!(idx_miss_text.is_empty() && non_miss_text.is_empty());
-
-    // Hit on a way.
-    let (idx_way, idx_way_text) = show(&in_idx, ElementKind::Way, 1_000);
-    let (non_way, non_way_text) = show(&in_non, ElementKind::Way, 1_000);
-    assert!(idx_way, "way 1000 must be found on indexed fixture");
-    assert!(non_way, "way 1000 must be found on non-indexed fixture");
-    assert!(
-        idx_way_text.starts_with("way/1000\n"),
-        "got {idx_way_text:?}"
-    );
-    assert!(
-        non_way_text.starts_with("way/1000\n"),
-        "got {non_way_text:?}"
-    );
+    // Both as the command line prints them; node 999 is in neither.
+    for (id, there) in [("n5", true), ("n999", false), ("w1000", true)] {
+        let id: pbfhogg::ElementId = id.parse().expect("an element ID");
+        let [idx, non] = [&in_idx, &in_non].map(|path| {
+            let found = pbfhogg::inspect::find_element(
+                path,
+                id,
+                &Default::default(),
+                &crate::common::test_host(),
+            )
+            .expect("find_element")?;
+            assert_eq!(
+                (found.element().kind(), found.element().id()),
+                (id.kind, id.id)
+            );
+            let mut out = Vec::new();
+            found.write_report(&mut out).expect("write to memory");
+            Some(String::from_utf8(out).expect("utf8 output"))
+        });
+        assert_eq!(idx.is_some(), there, "{id}");
+        assert_eq!(idx, non, "{id}");
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -10,8 +10,10 @@
 //!   `--locations`, `--distrust-metadata`) opens once and takes no pin, so a
 //!   path is opened plainly and a FIFO serves it; through a caller's pin its
 //!   one open is observable.
-//! - `node_stats` pins and opens twice: the indexdata probe, then the
-//!   schedule walk whose descriptor the classify pool preads.
+//! - `measure_node_coordinates` pins and opens twice: the indexdata probe, then the
+//!   schedule walk whose descriptor the classify pool preads. Told to distrust
+//!   the indexdata, it has nothing to probe and opens once.
+//! - `find_element` opens once and takes no pin.
 //! - `inspect_header` opens once and takes no pin; the file size comes from
 //!   that open's descriptor.
 //!
@@ -312,7 +314,7 @@ fn fifo_bound() -> pbfhogg_test_scratch::HangBound {
 /// element after it: the pass over the frame reads through it, never seeks.
 #[cfg(unix)]
 #[test]
-fn show_element_reads_past_a_large_unknown_frame_in_a_fifo() {
+fn find_element_reads_past_a_large_unknown_frame_in_a_fifo() {
     let _bound = fifo_bound();
     let dir = crate::common::test_scratch();
     let input = dir.path().join("in.osm.pbf");
@@ -326,22 +328,19 @@ fn show_element_reads_past_a_large_unknown_frame_in_a_fifo() {
 
     let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
     let feeder = feed_fifo(&fifo, spliced);
-    let mut out = Vec::new();
-    let found = pbfhogg::inspect::show_element_to(
+    let found = pbfhogg::inspect::find_element(
         &fifo,
-        pbfhogg::ElementKind::Relation,
-        100,
-        false,
-        &mut out,
+        "r100".parse().expect("an element ID"),
+        &Default::default(),
         &crate::common::test_host(),
     );
     drop(feeder.finish());
-    assert!(
-        found.expect("the FIFO lookup runs"),
-        "relation 100 is found"
-    );
-    let out = String::from_utf8(out).expect("UTF-8");
-    assert!(out.contains("route"), "{out}");
+    let found = found.expect("the FIFO lookup runs");
+    let found = found.expect("relation 100 is found");
+    let pbfhogg::Element::Relation(relation) = found.element() else {
+        panic!("a relation was asked for: {found:?}");
+    };
+    assert_eq!(relation.tags().collect::<Vec<_>>(), [("type", "route")]);
 }
 
 /// An indexed input whose way blob is larger than a reader's 256 KiB buffer
@@ -390,24 +389,21 @@ fn write_large_way_blob_input(path: &Path) -> Vec<u8> {
 /// fails on a pipe.
 #[cfg(unix)]
 #[test]
-fn show_element_passes_a_large_ruled_out_blob_in_a_fifo() {
+fn find_element_passes_a_large_ruled_out_blob_in_a_fifo() {
     let _bound = fifo_bound();
     let dir = crate::common::test_scratch();
     let bytes = write_large_way_blob_input(&dir.path().join("in.osm.pbf"));
     let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
     let feeder = feed_fifo(&fifo, bytes);
-    let mut out = Vec::new();
-    let found = pbfhogg::inspect::show_element_to(
+    let found = pbfhogg::inspect::find_element(
         &fifo,
-        pbfhogg::ElementKind::Relation,
-        100,
-        false,
-        &mut out,
+        "r100".parse().expect("an element ID"),
+        &Default::default(),
         &crate::common::test_host(),
     );
     drop(feeder.finish());
     assert!(
-        found.expect("the FIFO lookup runs"),
+        found.expect("the FIFO lookup runs").is_some(),
         "relation 100 is found"
     );
 }
@@ -479,78 +475,68 @@ fn a_decode_only_run_reads_a_fifo() {
 }
 
 // ---------------------------------------------------------------------------
-// node_stats
+// measure_node_coordinates
 // ---------------------------------------------------------------------------
 
-/// Opens of the input by `node_stats`, after the pin: the probe, the walk.
-const NODE_STATS_OPENS: u64 = 2;
-
-/// The node count, coordinate ranges and FOR block count of a report.
 fn run_node_stats<'a>(
     input: impl Into<InputSource<'a>>,
     direct: bool,
+    distrust_blob_indexes: bool,
     host: &pbfhogg::host::Host,
-) -> pbfhogg::Result<NodeStats> {
-    let report = pbfhogg::inspect::node_stats::node_stats(
+) -> pbfhogg::Result<pbfhogg::inspect::NodeCoordinateStats> {
+    pbfhogg::inspect::measure_node_coordinates(
         input,
-        direct,
-        false,
-        pbfhogg::Parallelism::from_jobs(1),
+        &pbfhogg::inspect::MeasureNodeCoordinatesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+            direct_reads: direct,
+            distrust_blob_indexes,
+            ..Default::default()
+        },
         host,
-    )?;
-    Ok(NodeStats {
-        node_count: report.node_count,
-        ranges: [
-            report.min_lat,
-            report.max_lat,
-            report.min_lon,
-            report.max_lon,
-        ],
-        for_blocks: report.lat_stats.total_blocks,
-    })
+    )
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct NodeStats {
-    node_count: u64,
-    ranges: [i32; 4],
-    for_blocks: u64,
-}
-
-/// Check `node_stats` in every read mode through [`pinned_cell::check`]:
+/// Check `measure_node_coordinates` in every read mode through [`pinned_cell::check`]:
 /// the reference with its exact transports (the probe direct on a direct
 /// run, the classify walk buffered, following the `--nodes` part of the
 /// inspect row of `crates/cli/src/io_reach.rs`), then the replacement
 /// armed after each open in turn, in both reopen modes. Replaced between
 /// the probe and the walk, the walk refuses (path reopen) or reads the
-/// pinned file (stable reopen name).
+/// pinned file (stable reopen name). A run that distrusts the indexdata makes
+/// no probe, so its one open is the walk, buffered on a direct run too.
 #[test]
 fn node_stats_reads_only_the_pinned_input() {
+    for (distrust, opens, transports) in [(false, 2, "DB"), (true, 1, "B")] {
+        check_node_stats(distrust, opens, transports);
+    }
+}
+
+fn check_node_stats(distrust: bool, opens: u64, transports: &'static str) {
     for &direct in pinned_cell::modes() {
         let dir = crate::common::test_scratch();
         let input = dir.path().join("in.osm.pbf");
         let replacement = dir.path().join("replacement.osm.pbf");
         write_input(&input, true);
         let cell = Cell::new(
-            "node_stats",
+            format!("measure_node_coordinates, distrust {distrust}"),
             direct,
             &input,
             &replacement,
-            NODE_STATS_OPENS,
-            "DB",
+            opens,
+            transports,
         );
         pinned_cell::check(
             &cell,
-            |host| run_node_stats(&input, direct, host),
+            |host| run_node_stats(&input, direct, distrust, host),
             |stats| {
-                assert_eq!(stats.node_count, 30, "the unreplaced node count");
+                assert_eq!(stats.nodes, 30, "the unreplaced node count");
                 stats
             },
             |_, _| {
                 write_input(&input, true);
                 write_replacement(&replacement, true);
             },
-            |(), step| run_node_stats(step.pin, direct, step.host),
+            |(), step| run_node_stats(step.pin, direct, distrust, step.host),
             |expected, (), step, judged| {
                 if let Judged::Unaffected(got) = judged {
                     assert_eq!(
@@ -569,7 +555,7 @@ fn node_stats_reads_only_the_pinned_input() {
 fn node_stats_refuses_a_fifo() {
     let dir = crate::common::test_scratch();
     let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
-    let err = run_node_stats(&fifo, false, &crate::common::test_host())
+    let err = run_node_stats(&fifo, false, false, &crate::common::test_host())
         .err()
         .unwrap_or_else(|| panic!("a FIFO must be refused"));
     assert!(
@@ -577,6 +563,55 @@ fn node_stats_refuses_a_fifo() {
         "{err:?}"
     );
     assert!(err.to_string().contains("not a regular file"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// find_element
+// ---------------------------------------------------------------------------
+
+/// A lookup opens its input once, through a caller's pin, direct on a direct
+/// run, in every read mode through [`pinned_cell::check`]: a replacement after
+/// that open changes nothing. Node 30 is in the input only.
+#[test]
+fn find_element_reads_only_the_pinned_input() {
+    for &direct in pinned_cell::modes() {
+        let dir = crate::common::test_scratch();
+        let input = dir.path().join("in.osm.pbf");
+        let replacement = dir.path().join("replacement.osm.pbf");
+        write_input(&input, true);
+        write_replacement(&replacement, true);
+        let run = |source: &pbfhogg::read::input::PinnedInput, host: &pbfhogg::host::Host| {
+            let options = pbfhogg::inspect::FindElementOptions {
+                direct_reads: direct,
+                ..Default::default()
+            };
+            let id = "n30".parse().expect("an element ID");
+            pbfhogg::inspect::find_element(source, id, &options, host).map(|found| found.is_some())
+        };
+        let cell = Cell::new("find_element", direct, &input, &replacement, 1, "D");
+        pinned_cell::check(
+            &cell,
+            |host| run(&pbfhogg::read::input::PinnedInput::pin(&input, host)?, host),
+            |found| {
+                assert!(found, "node 30 is in the unreplaced input");
+                found
+            },
+            |_, _| {
+                write_input(&input, true);
+                write_replacement(&replacement, true);
+            },
+            |(), step| run(step.pin, step.host),
+            |expected, (), step, judged| {
+                // Only the caller-pin arm (replaced before the call) can
+                // refuse: after the one open nothing opens again.
+                let Judged::Unaffected(found) = judged else {
+                    assert_eq!(step.after, 0, "{}: the one open is the last", step.what);
+                    return;
+                };
+                assert_eq!(found, *expected, "{}", step.what);
+            },
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

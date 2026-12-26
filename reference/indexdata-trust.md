@@ -117,7 +117,8 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
 `time-filter` builds no per-kind schedule and reads no indexdata, so it has
 no kind claim to refuse (its order checks are below).
 `tags-filter --distrust-metadata`, `sort --distrust-metadata` and the
-library's `count_tags`, `check_ids` and `check_references` with
+library's `count_tags`, `find_element`, `measure_node_coordinates`,
+`check_ids` and `check_references` with
 `distrust_blob_indexes` believe no
 claim and are never refused for one. A blob a phase skips or copies on its claim without decoding
 it is still believed, which is the residual the table below records; in
@@ -642,7 +643,9 @@ Current behaviour recorded as such, not as a contract to preserve:
   `--get indexed` answer across every data blob, and `--indexed` refuses
   every report flag, so the two answers are never printed together.
 - Only `tags-filter`, `inspect` and `sort` have `--distrust-metadata`
-  (`inspect tags`, `check --ids` and `check --refs` have not, though the
-  library's `count_tags`, `check_ids` and `check_references` can be told to
+  (it does not reach `inspect --show`, `--nodes` and `tags`, and `check --ids`
+  and `check --refs` have none, though the
+  library's `find_element`, `measure_node_coordinates`, `count_tags`,
+  `check_ids` and `check_references` can be told to
   decode every blob); every
   other command believes the claims with no way to decline them.

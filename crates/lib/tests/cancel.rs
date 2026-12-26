@@ -820,24 +820,31 @@ fn inspect_header(
     pbfhogg::inspect::inspect_header(&i.path("base.osm.pbf"), false, host).map(drop)
 }
 
-fn node_stats(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::inspect::node_stats::node_stats(
+fn measure_node_coordinates(
+    i: &Inputs,
+    _: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    pbfhogg::inspect::measure_node_coordinates(
         &i.path("base.osm.pbf"),
-        false,
-        false,
-        pbfhogg::Parallelism::from_jobs(2),
+        &pbfhogg::inspect::MeasureNodeCoordinatesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(2),
+            ..Default::default()
+        },
         host,
     )
     .map(drop)
 }
 
-fn show_element(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::inspect::show_element_to(
+fn find_element(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+    pbfhogg::inspect::find_element(
         &i.path("base.osm.pbf"),
-        pbfhogg::ElementKind::Way,
-        20,
-        false,
-        &mut Vec::new(),
+        pbfhogg::ElementId {
+            kind: pbfhogg::ElementKind::Way,
+            id: 20,
+        },
+        &Default::default(),
         host,
     )
     .map(drop)
@@ -1139,8 +1146,8 @@ fn registry_tail() -> Vec<CommandCoverage> {
                 light("indexdata scan, blocks and ID ranges", inspect_indexed),
                 light("extended full decode", inspect_extended),
                 light("header only", inspect_header),
-                light("node statistics, two jobs", node_stats),
-                light("show one way", show_element),
+                light("node statistics, two jobs", measure_node_coordinates),
+                light("find one way", find_element),
             ],
             "Location diagnostics, distrusted metadata, direct reads and the get-key lookups are not exercised.",
         ),

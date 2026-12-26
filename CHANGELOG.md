@@ -157,6 +157,19 @@
   - `locations::check_locations` is `check_way_locations`. `agreement` is
     `require_agreement`, and what it finds is in `WayLocationReport::agreement`.
     `partitions` is `comparison_passes` and `blob_decodes` is `blobs_decoded`.
+- `inspect::show_element_to` is `inspect::find_element`. It takes an
+  `ElementId` and returns the element instead of printing it: `None` if there is
+  none, otherwise a `FoundElement`, whose `element()` is an `Element`.
+- `inspect::node_stats::node_stats` is `inspect::measure_node_coordinates`, with
+  its settings in one options struct. `NodeStatsReport` is
+  `NodeCoordinateStats`, with `nodes` for `node_count`, and `latitude` and
+  `longitude` for `lat_stats` and `lon_stats`. `CoordStats` is `AxisStats`. Each
+  has its `range`, `None` without nodes, where
+  the lowest and highest values were 0. `bit_widths` counts the blocks for each
+  of the 33 widths, instead of six groups of them, and what follows from it is
+  gone: `total_bits_weighted`, `avg_bits()` and `bytes_per_block()`.
+  `total_blocks` is `blocks()`.
+  More fields can be added to the results without notice (`#[non_exhaustive]`).
 - `pbfhogg::degrade` is no longer public API. The command `degrade` stays.
 - `pbfhogg::write::WriteOptions` is gone: each operation has the settings that
   apply to it as fields of its own options. `backend` is an
@@ -182,11 +195,15 @@
   indexdata, sort, renumber, give ways the locations of their nodes, and
   change how many elements a blob holds.
 - An `inspect` library feature with a documented module, `pbfhogg::inspect`:
-  count tags, compute a digest that tells whether two PBFs hold the same, and
+  look at one element, count tags, measure how well the coordinates of nodes can
+  be packed, compute a digest that tells whether two PBFs hold the same, and
   check the order of a PBF, its references, its indexdata and the locations its
   ways carry.
 - `CountTagsOptions::distrust_blob_indexes` counts from the elements alone,
   where false indexdata or a false list of tag keys can hide some.
+- `FindElementOptions::distrust_blob_indexes` and
+  `MeasureNodeCoordinatesOptions::distrust_blob_indexes` skip no blob on its
+  indexdata, which can hide the element or some of the nodes where it is false.
 - `CheckIdsOptions::distrust_blob_indexes` and the same field of
   `CheckReferencesOptions` check the elements alone, where false indexdata can
   hide a fault or stops the check. `check_ids_and_references` does so for both
@@ -210,6 +227,14 @@
   had another number than in `check --ids` and in error messages. For a list of
   tag keys on a blob that cannot be indexed, it now says that the list cannot be
   verified, not that it cannot be complete.
+- `inspect --nodes` refuses a file if a node it decodes has a coordinate that
+  does not fit a 32-bit integer of 10^-7 degrees. It counted such a coordinate as
+  another one. For a file without nodes it prints
+  the node count alone, without a range from 0 to 0. What it called the weighted
+  average bit-width is now called the mean per block, which it always was.
+- An error of `inspect --show` about a blob that cannot be decoded says which
+  blob of which file it is. A lookup that is cancelled before its end prints
+  nothing.
 - The summary of `add-locations-to-ways` says which of its numbers come from
   indexdata that the run did not make sure of, on a line of their own.
 - The summary of `degrade` gives only the number of blobs for a run that copies

@@ -5023,21 +5023,17 @@ fn run_show_element(
     direct_io: bool,
     host: &pbfhogg::host::Host,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let options = pbfhogg::inspect::FindElementOptions {
+        distrust_blob_indexes: false,
+        direct_reads: direct_io,
+    };
+    let Some(found) = pbfhogg::inspect::find_element(path, element_ref, &options, host)? else {
+        return Ok(Outcome::Negative);
+    };
     let mut out = output::buffered();
-    let found = pbfhogg::inspect::show_element_to(
-        path,
-        element_ref.kind,
-        element_ref.id,
-        direct_io,
-        &mut out,
-        host,
-    )?;
+    found.write_report(&mut out)?;
     out.flush()?;
-    Ok(if found {
-        Outcome::Positive
-    } else {
-        Outcome::Negative
-    })
+    Ok(Outcome::Positive)
 }
 
 /// Which of `run_inspect`'s four execution shapes a flag combination
@@ -5121,8 +5117,10 @@ fn run_inspect(
         quiet,
     } = flags;
 
-    // `--distrust-metadata` only means something for the scanning report.
-    // `--nodes` alone decodes every node already. A header or file `--get`
+    // `--distrust-metadata` applies to the scanning report only. The node
+    // statistics go by the kind each blob claims, and the flag does not reach
+    // them, so it is refused beside `--nodes` alone, and beside `--nodes`
+    // with a report flag it changes the report but not the statistics. A header or file `--get`
     // key is refused on every route, not only the header-only one: beside
     // `--extended` or `--locations` it is answered by the full scan, but
     // from the header block, the file name or the file size, none of which
@@ -5147,6 +5145,12 @@ fn run_inspect(
         ));
     }
 
+    let node_options = pbfhogg::inspect::MeasureNodeCoordinatesOptions {
+        parallelism: jobs,
+        distrust_blob_indexes: false,
+        allow_unindexed: force,
+        direct_reads: direct_io,
+    };
     match mode {
         InspectMode::IndexedOnly => {
             // Reads frame headers up to the first data blob, checking the
@@ -5175,8 +5179,7 @@ fn run_inspect(
             });
         }
         InspectMode::NodesOnly => {
-            let report =
-                pbfhogg::inspect::node_stats::node_stats(path, direct_io, force, jobs, host)?;
+            let report = pbfhogg::inspect::measure_node_coordinates(path, &node_options, host)?;
             let mut out = output::buffered();
             report.write_report(&mut out)?;
             out.flush()?;
@@ -5278,8 +5281,10 @@ fn run_inspect(
     // node errors deferred behind the report's. For a combination no
     // workload or bench runs, that is not worth it.
     let node_report = if nodes {
-        Some(pbfhogg::inspect::node_stats::node_stats(
-            input, direct_io, force, jobs, host,
+        Some(pbfhogg::inspect::measure_node_coordinates(
+            input,
+            &node_options,
+            host,
         )?)
     } else {
         None

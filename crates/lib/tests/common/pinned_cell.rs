@@ -16,22 +16,33 @@
 //! run unaffected, and a path reopen before the last open refuses the next
 //! open with `InputReplaced`. Each matrix run holds the same direct-open
 //! count rule as the reference (a refused run, which may stop before its
-//! first direct open, only the half that forbids one). The command's
-//! Last, the caller-pin arm in both reopen strategies: the target replaced
-//! after the step's pin is taken and before the call (`Step::after` 0),
+//! first direct open, only the half that forbids one).
+//!
+//! Then the caller-pin arm in both reopen strategies: the target replaced
+//! after the step's pin is taken and before the call
+//! ([`Arm::ReplacedBeforeTheCall`]),
 //! where the stable-name pin must read the pinned file with the cell's
 //! exact transports and the path pin must refuse its first open. That arm
 //! is what catches a run that pins the path afresh on the step's own host.
-//! The command's
-//! callbacks prepare the fixtures, run the command and check its answer;
-//! none of them decides whether a later phase runs, because the driver
-//! calls each in turn.
+//!
+//! Last, on a direct cell whose spec holds a `D`, the refusal arm
+//! ([`Arm::DirectRefused`]): every `O_DIRECT` open of the target fails as on
+//! a file system without direct I/O. The run must end at its first one, with
+//! the platform's refusal naming the input, and open the target no more: a
+//! route that falls back to a buffered open fails here.
+//!
+//! The command's callbacks prepare the fixtures, run the command and check
+//! its answer; none of them decides whether a later phase runs, because the
+//! driver calls each in turn.
 //!
 //! This is what makes a backend cell unable to pass unexercised: the one
-//! early exit on Unix is the reference's typed `direct-io` setup refusal,
-//! accepted only on a cell whose spec owes a direct open and only through
+//! exit on Unix is a typed `direct-io` setup refusal of the reference or of
+//! the caller-pin arm's stable-name run, accepted only on a cell whose spec owes a direct open and only through
 //! `common::direct_io_unavailable` (which fails the run where the gate
-//! requires direct I/O), and it ends that cell alone, never the test. Off
+//! requires direct I/O), and it ends that cell or that arm alone, never the
+//! test. A refused reference ends the refusal arm with its cell: a command
+//! that opens another input first would meet the file system's own refusal
+//! there, before the injected one. Off
 //! Unix the matrix, which needs file identity verification, is skipped
 //! after the reference, announced once per cell. Every other path through
 //! a cell ends in a checked witness. A loop of
@@ -168,9 +179,24 @@ impl<'a> Cell<'a> {
     }
 }
 
-/// One run of the matrix, as the command's callbacks see it.
+/// What the driver arranged for one run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arm {
+    /// The target is replaced right after this open of it (1-based).
+    ReplacedAfter(u64),
+    /// The target is replaced between the step's pin and the call.
+    ReplacedBeforeTheCall,
+    /// Every `O_DIRECT` open of the target is refused.
+    #[cfg_attr(
+        not(feature = "linux-direct-io"),
+        expect(dead_code, reason = "only a direct cell has this arm")
+    )]
+    DirectRefused,
+}
+
+/// One run after the reference, as the command's callbacks see it.
 pub struct Step<'a> {
-    pub after: u64,
+    pub arm: Arm,
     pub scenario: Scenario,
     /// The pin the run must be handed.
     pub pin: &'a PinnedInput,
@@ -183,9 +209,9 @@ pub struct Step<'a> {
 pub enum Judged<O> {
     /// The run succeeded and opened the target as the reference did.
     Unaffected(O),
-    /// The run refused the replaced input. The driver checked the error's
-    /// kind and path and, for a cell with a scratch directory, that the
-    /// directory is as it was.
+    /// The run refused the replaced input, or was refused its direct open.
+    /// The driver checked the error's kind and path and, for a cell with a
+    /// scratch directory, that the directory lists what it did.
     Refused,
 }
 
@@ -204,14 +230,14 @@ pub enum Ran {
 /// through a pin it takes itself where the entry takes none); `expected`
 /// checks its answer and makes what the matrix compares against;
 /// `prepare` rewrites the fixtures (the target, the replacement, any
-/// existing destination) before each matrix run; `run` runs the command
+/// existing destination) before each such run, whatever its arm; `run` runs the command
 /// through the step's pin; `validate` checks a run's answer, or its
 /// publication when refused.
 pub fn check<T, E, P, O>(
     cell: &Cell<'_>,
     reference: impl FnOnce(&Host) -> pbfhogg::Result<T>,
     expected: impl FnOnce(T) -> E,
-    mut prepare: impl FnMut(u64, Scenario) -> P,
+    mut prepare: impl FnMut() -> P,
     mut run: impl FnMut(&P, &Step<'_>) -> pbfhogg::Result<O>,
     mut validate: impl FnMut(&E, &P, &Step<'_>, Judged<O>),
 ) -> Ran {
@@ -258,7 +284,7 @@ pub fn check<T, E, P, O>(
     };
     for after in 1..=last {
         for scenario in [Scenario::Pinned, Scenario::Path] {
-            let prepared = prepare(after, scenario);
+            let prepared = prepare();
             let host = (cell.host)();
             // The step's outcome, carried out of `Scenario::run` so that its
             // scratch link is removed before a failure unwinds on.
@@ -273,7 +299,7 @@ pub fn check<T, E, P, O>(
                         );
                         let before = cell.scratch.map(crate::common::snapshot_dir);
                         let step = Step {
-                            after,
+                            arm: Arm::ReplacedAfter(after),
                             scenario,
                             pin,
                             host: &host,
@@ -282,7 +308,7 @@ pub fn check<T, E, P, O>(
                             ),
                         };
                         let result = run(&prepared, &step);
-                        let verdict = judge(cell, &step, result, before.as_ref());
+                        let verdict = judge(cell, &step, after, result, before.as_ref());
                         validate(&expected, &prepared, &step, verdict);
                     },
                 )));
@@ -308,11 +334,105 @@ pub fn check<T, E, P, O>(
             &mut validate,
         );
     }
+    #[cfg(all(unix, feature = "linux-direct-io"))]
+    if cell.direct && cell.owes_direct() {
+        refusal_arm(cell, &expected, &mut prepare, &mut run, &mut validate);
+    }
     Ran::Witnessed
 }
 
+/// The refusal arm: each `O_DIRECT` open of the target fails with `EINVAL`,
+/// what a file system without direct I/O gives, through
+/// `FaultPlan::arm_direct_refusal`. The run must have opened the target as
+/// the cell's spec says up to its first `D` and no further, asked for one
+/// direct open, and returned the platform's refusal with the input's path in
+/// it, once. A file system refuses whichever open comes first, so the later
+/// `D`s of a spec have no arm of their own.
+#[cfg(all(unix, feature = "linux-direct-io"))]
+fn refusal_arm<E, P, O>(
+    cell: &Cell<'_>,
+    expected: &E,
+    prepare: &mut impl FnMut() -> P,
+    run: &mut impl FnMut(&P, &Step<'_>) -> pbfhogg::Result<O>,
+    validate: &mut impl FnMut(&E, &P, &Step<'_>, Judged<O>),
+) {
+    let scenario = Scenario::Pinned;
+    let prepared = prepare();
+    let host = (cell.host)();
+    let unused = cell
+        .target
+        .with_file_name("never-renamed-over-the-input.osm.pbf");
+    let buffered = cell.spec.find('D').expect("the cell owes a direct open");
+    let mut outcome = None;
+    scenario.run(cell.target, &host, |pin, scenario| {
+        outcome = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || {
+                let faults = host.invocation.faults();
+                faults.arm_input_replacement(cell.target, &unused, cell.opens + 1);
+                faults.arm_direct_refusal(cell.target, libc::EINVAL);
+                let before = cell.scratch.map(crate::common::snapshot_dir);
+                let step = Step {
+                    arm: Arm::DirectRefused,
+                    scenario,
+                    pin,
+                    host: &host,
+                    what: format!("{}, direct opens refused", cell.what),
+                };
+                let what = &step.what;
+                let result = run(&prepared, &step);
+                let refusal = faults.direct_refusal().expect("the refusal was armed");
+                assert_eq!(refusal.refused, 1, "{what}: {refusal:?}");
+                let err = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: the refused open must end the run"));
+                assert!(
+                    matches!(
+                        err.kind(),
+                        pbfhogg::ErrorKind::PlatformUnsupported {
+                            feature: "direct-io",
+                            ..
+                        }
+                    ),
+                    "{what}: {err:?}"
+                );
+                let shown = err.report();
+                assert_eq!(
+                    shown
+                        .matches(&format!("failed to open {}", cell.target.display()))
+                        .count(),
+                    1,
+                    "{what}: {shown}"
+                );
+                let report = report(&host, cell, &unused, cell.opens + 1);
+                assert!(!report.fired, "{what}: {report:?}");
+                assert_eq!(report.attempts_after_fired, 0, "{what}: {report:?}");
+                assert_eq!(report.attempts, buffered as u64 + 1, "{what}: {report:?}");
+                assert_eq!(report.verified, buffered as u64, "{what}: {report:?}");
+                assert_eq!(report.refused, 0, "{what}: {report:?}");
+                assert_eq!(
+                    letters(&report.transports),
+                    cell.spec[..buffered],
+                    "{what}: the opens before the refused one"
+                );
+                if let (Some(dir), Some(before)) = (cell.scratch, before.as_ref()) {
+                    crate::common::assert_scratch_unchanged(
+                        before,
+                        &crate::common::snapshot_dir(dir),
+                    );
+                }
+                validate(expected, &prepared, &step, Judged::Refused);
+            },
+        )));
+    });
+    match outcome {
+        Some(Ok(())) => {}
+        Some(Err(failure)) => std::panic::resume_unwind(failure),
+        None => panic!("{}: the refused run was not judged", cell.what),
+    }
+}
+
 /// The caller-pin arm: the target is replaced after the caller pinned it
-/// and before the call (`Step::after` 0). The stable-name pin must read the
+/// and before the call. The stable-name pin must read the
 /// file the caller pinned, every open through it, with the cell's exact
 /// transports; the path pin must refuse its first open. This is what catches
 /// a run that pins the path afresh on the step's own host, which the matrix
@@ -321,12 +441,12 @@ fn caller_pin_arm<E, P, O>(
     cell: &Cell<'_>,
     scenario: Scenario,
     expected: &E,
-    prepare: &mut impl FnMut(u64, Scenario) -> P,
+    prepare: &mut impl FnMut() -> P,
     run: &mut impl FnMut(&P, &Step<'_>) -> pbfhogg::Result<O>,
     validate: &mut impl FnMut(&E, &P, &Step<'_>, Judged<O>),
 ) {
     let what = &cell.what;
-    let prepared = prepare(0, scenario);
+    let prepared = prepare();
     let host = (cell.host)();
     let unused = cell
         .target
@@ -344,7 +464,7 @@ fn caller_pin_arm<E, P, O>(
                 );
                 let before = cell.scratch.map(crate::common::snapshot_dir);
                 let step = Step {
-                    after: 0,
+                    arm: Arm::ReplacedBeforeTheCall,
                     scenario,
                     pin,
                     host: &host,
@@ -486,17 +606,17 @@ fn letters(transports: &[Transport]) -> String {
 fn judge<O>(
     cell: &Cell<'_>,
     step: &Step<'_>,
+    after: u64,
     result: pbfhogg::Result<O>,
     before: Option<&BTreeSet<PathBuf>>,
 ) -> Judged<O> {
     let what = &step.what;
-    let report = report(step.host, cell, cell.replacement, step.after);
+    let report = report(step.host, cell, cell.replacement, after);
     assert!(
         report.fired,
         "{what}: the replacement must fire: {report:?}"
     );
     let opens = cell.opens;
-    let after = step.after;
     if step.scenario == Scenario::Pinned || after == opens {
         let out = result.unwrap_or_else(|e| {
             panic!(
@@ -561,7 +681,7 @@ fn judge<O>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Cell, Judged, Ran, Step, check};
+    use super::{Arm, Cell, Judged, Ran, Step, check};
     use crate::reopen_cell::Scenario;
     use std::path::Path;
 
@@ -606,7 +726,7 @@ mod tests {
                 toy(&pin, reference_opens)
             },
             |bytes| bytes,
-            |_, _| write(dir),
+            || write(dir),
             run,
             |expected, (), step, judged| {
                 if let Judged::Unaffected(bytes) = judged {
@@ -630,19 +750,19 @@ mod tests {
         let dir = crate::common::test_scratch();
         let mut arms = Vec::new();
         let ran = toy_cell(dir.path(), 2, 2, |(), step| {
-            arms.push((step.after, step.scenario));
+            arms.push((step.arm, step.scenario));
             toy(step.pin, 2)
         });
         assert!(matches!(ran, Ran::Witnessed));
         assert_eq!(
             arms,
             [
-                (1, Scenario::Pinned),
-                (1, Scenario::Path),
-                (2, Scenario::Pinned),
-                (2, Scenario::Path),
-                (0, Scenario::Pinned),
-                (0, Scenario::Path)
+                (Arm::ReplacedAfter(1), Scenario::Pinned),
+                (Arm::ReplacedAfter(1), Scenario::Path),
+                (Arm::ReplacedAfter(2), Scenario::Pinned),
+                (Arm::ReplacedAfter(2), Scenario::Path),
+                (Arm::ReplacedBeforeTheCall, Scenario::Pinned),
+                (Arm::ReplacedBeforeTheCall, Scenario::Path)
             ]
         );
     }
@@ -690,7 +810,7 @@ mod tests {
     fn a_run_that_returns_early_fails() {
         fails("the replacement must fire", |dir| {
             toy_cell(dir, 2, 2, |(), step| {
-                if step.after == 2 {
+                if step.arm == Arm::ReplacedAfter(2) {
                     return toy(step.pin, 1);
                 }
                 toy(step.pin, 2)
@@ -717,7 +837,7 @@ mod tests {
                     ))
                 },
                 |()| (),
-                |_, _| (),
+                || (),
                 |(), _| Ok(()),
                 |(), (), _, _: Judged<()>| {},
             );

@@ -1108,7 +1108,7 @@ fn summarize_refuses_a_coordinate_only_for_the_bounds() {
     assert_eq!(run(false).expect("no coordinate is read").nodes, 4);
     let err = run(true).expect_err("the coordinate does not fit");
     assert!(
-        matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. }),
+        matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")),
         "{err:?}"
     );
     assert_eq!(err.blob_index(), Some(2), "{err}");
@@ -1448,7 +1448,7 @@ fn node_stats_refuse_a_coordinate_that_does_not_fit() {
     )
     .expect_err("the coordinate does not fit");
     assert!(
-        matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. }),
+        matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")),
         "{err:?}"
     );
     assert_eq!(err.blob_index(), Some(2), "{err}");

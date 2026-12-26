@@ -234,7 +234,7 @@ fn check_route(route: Route) {
                     );
                     pinned_cell::take(&reference)
                 },
-                |_, _| {
+                || {
                     write_input(&input, route);
                     write_replacement(&replacement, route);
                     if existing {

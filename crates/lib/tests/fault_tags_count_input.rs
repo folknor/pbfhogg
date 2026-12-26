@@ -220,7 +220,7 @@ fn check_route(route: Route) {
                 assert_eq!(counts, expected(route), "{route:?}: the unreplaced counts");
                 counts
             },
-            |_, _| {
+            || {
                 write_input(&input, route);
                 write_replacement(&replacement);
             },

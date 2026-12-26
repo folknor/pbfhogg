@@ -101,6 +101,33 @@ doc puts an unsupported comparison domain under `Tool` (ERROR, exit 2). Either
 the return becomes `Error::tool` and the fixture case moves with it, or the
 two documents are reworded to say FAIL.
 
+## TOOL-118 - The error construction ban misses the crate-root spelling
+
+Reported by: the scout of the advice item (2026-12-26). A defect in a lint, read
+from source.
+
+`no-error-kind-construction` (`brokkr.d/lints.toml`) matches
+`new_error(ErrorKind::` with an optional `crate::error::` before `ErrorKind`.
+`new_error(crate::ErrorKind::...)` passes it. The one such call known was
+removed, but the next would pass too.
+
+## TOOL-119 - What the cancellation inventory rule does not see
+
+Reported by: the implementer of the cancellation and host method tests
+(2026-12-26). A missing check; none of these was found in the source then.
+
+The source-policy rule that wants a cancellation test for every public method
+taking a `&Host` does not see trait methods or methods a macro makes, and counts
+two methods of one name on different forms of a generic type as one. Nothing
+checks that none of the three appears.
+
+## TOOL-120 - The library harness reports SparseExportOverBudget as other
+
+Reported by: the implementer of the advice item (2026-12-26). An observation.
+
+`crates/harness/src/outcome.rs` names nearly every error kind and lets
+`SparseExportOverBudget` fall to `other`.
+
 # From the 2026-11-21 verifier performance hunt
 
 Defects the performance hunters found while reading the code at `e8377a78`.

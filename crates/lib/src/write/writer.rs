@@ -1764,7 +1764,12 @@ mod tests {
     fn malformed_primitive_block_is_not_written_without_an_index() {
         let mut writer = PbfWriter::new(Vec::new(), Compression::None);
         let err = writer.write_primitive_block(&[0x80]).unwrap_err();
-        assert!(matches!(err.kind(), ErrorKind::WireFormat { .. }));
+        assert!(matches!(
+            err.kind(),
+            ErrorKind::WireFormat {
+                msg: "truncated varint"
+            }
+        ));
         // An empty block is unsupported by the index, but is not malformed.
         writer.write_primitive_block(&[]).unwrap();
         writer.flush().unwrap();
@@ -1783,7 +1788,9 @@ mod tests {
         let result = queued.and(flushed);
         assert!(matches!(
             result.unwrap_err().kind(),
-            ErrorKind::WireFormat { .. }
+            ErrorKind::WireFormat {
+                msg: "truncated varint"
+            }
         ));
     }
 

@@ -1804,7 +1804,12 @@ mod tests {
         let body = &mut rejected[4 + header_len as usize..];
         body.fill(0xff);
         let error = decompress_blob_raw_into(body, &mut Vec::new()).unwrap_err();
-        assert!(matches!(error.kind(), crate::ErrorKind::WireFormat { .. }));
+        assert!(matches!(
+            error.kind(),
+            crate::ErrorKind::WireFormat {
+                msg: "varint overflows u64"
+            }
+        ));
         write_input(&input, &[data_frame(ElementKind::Way, 10), rejected]);
 
         run_cat(

@@ -2029,7 +2029,12 @@ mod tests {
         writer.write_primitive_block(&ways).unwrap();
         let err = PrimitiveBlock::from_vec(ways).unwrap_err();
         assert!(
-            matches!(err.kind(), crate::error::ErrorKind::WireFormat { .. }),
+            matches!(
+                err.kind(),
+                crate::error::ErrorKind::WireFormat {
+                    msg: "truncated varint"
+                }
+            ),
             "{err}"
         );
         builder.add_relation(

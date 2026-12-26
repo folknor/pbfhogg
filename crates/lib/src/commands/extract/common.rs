@@ -1315,7 +1315,9 @@ mod tests {
         block.extend_from_slice(&[0x12, 0x7f]); // a group claiming 127 bytes
         crate::test_support::assert_err_kind!(
             dense_only_payload(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "length-delimited field extends past end"
+            }
         );
     }
 }

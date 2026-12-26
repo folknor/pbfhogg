@@ -20,25 +20,6 @@ source; costs are derived from the code unless an entry says measured. "Reported
 by" records which scopes raised a finding and is a fact about the reports, not a
 verdict on the code. Entries are in no order of importance.
 
-## VER-165 - No pinned-input fault cell drives sorted simple extract's classify-then-write route
-
-Reported by: the spar accounting of the extract overlap-component item, from a
-scout lateral (2026-11-26); read from source.
-
-`crates/lib/tests/fault_extract_input.rs` pins literal open counts
-(`Strategy::opens`, simple sorted 6) and transports (`Route::transports`) on
-fixtures whose every kind the fused planner admits, and pins simple on wholly
-unindexed input, sorted or not. Its module doc says a kind the planner refuses
-"takes a classify and a write descriptor", but no cell drives that route on
-sorted indexed input: an overlap that skips a blob or a component over
-`EXTRACT_FUSED_COMPONENT_MAX`. That route has CLI and library parity tests
-(`classify_then_write` in `crates/cli/tests/cli_extract.rs`,
-`non_indexed_parity.rs`) but no pinned-input or cancellation cell, and real-data
-verify cannot tell which route ran (reference/verify.md). Add a declared route
-for it in the `pinned_cell::check` driver, single and multi.
-
-Kind: coverage gap.
-
 ## VER-176 - No pinned-input fault cell drives forced complete-ways or smart extract
 
 Reported by: the scouts of the forced unindexed complete-ways and smart
@@ -124,31 +105,6 @@ says. Whether it should build its own input instead was not considered.
 
 Kind: coverage gap.
 
-## VER-195 - No test looks for the unverified-counts note of add-locations-to-ways
-
-Reported by: the implementer of keeping claimed counts apart (2026-12-26);
-searched by name.
-
-The CLI tests check the pointer to `check --index` that follows a summary with
-claimed counts for `diff` and `apply-changes`. For `add-locations-to-ways`,
-`cli_add_locations_to_ways.rs` pins the summary line of the claims and no test
-was found that looks for the `cli.unverified_indexdata` note.
-
-Kind: coverage gap.
-
-## VER-196 - No test runs an operation where the file system refuses O_DIRECT
-
-Reported by: the implementer of refusing direct reads at the open (2026-12-26).
-Not verified.
-
-No test runs a whole operation on an input that refuses `O_DIRECT`, so that the
-front read is what fails it and the error is `PlatformUnsupported`. The order of
-the opens and the refusal of one open are each tested. The hosts the tests run
-on accept `O_DIRECT` where the tests write, so it would take a fault hook in
-`PinnedInput::hooked` that refuses an open.
-
-Kind: coverage gap.
-
 ## VER-197 - The independent decoder may repeat faults of the code
 
 Reported by: the implementer of the error-kind decisions (2026-12-26). A
@@ -165,21 +121,19 @@ Kind: not verified.
 ## VER-198 - A test of malformed input can pass for another fault than its own
 
 Reported by: the implementer of refusing elements without a required field
-(2026-12-26).
+(2026-12-26); narrowed by the implementer of the pinned input, claims note and
+direct refusal tests (2026-12-27).
 
-- The test helper `scan_block_tags` (`blob_meta/mod.rs`) returns an `Option`
-  and drops the error, so a test asserting "no tag index for a group of mixed
-  kinds" also passes for a block refused as malformed. The fixtures that did so
-  now have valid elements; a helper that fails on an error would hold them to
-  it. Others may do the same; not swept.
-- Since a required field is refused, malformed-input tests whose fixtures lacked
-  one met that fault first. They were found by making the refusal panic and
-  reading which tests of the fast tier failed. `tier2`, `tier3` and `serial`
-  were not looked through this way.
-- An idea, not worked out: no sweep looks for a test refused for another reason
-  than the one it names. Comparing only the discriminant of the error kind, as
-  `selected_fields_preserve_error_kinds_for_malformed_tags_and_metadata` does
-  (`read/block.rs`), cannot show it.
+Swept for `WireFormat`: every test that expects it names the message, which the
+source-policy rule `any_error` now asks for, and none was found refused for
+another fault than its own. What is left was not looked at:
+
+- `InvalidData`, `InvalidArgument` and `Internal` carry a message too, and some
+  seventy tests expect one of them by the kind alone. Their messages are built at
+  run time, so a test would compare a part of the text.
+- The rule sees patterns. A test that binds the message and never compares it,
+  or compares two errors by `std::mem::discriminant`, passes it. The three such
+  comparisons there were are gone.
 
 Kind: weak tests.
 
@@ -215,4 +169,92 @@ Reported by: the implementer of taking impossible indexdata for none
   would have to claim more than about 32.5 million elements in one blob.
 
 Kind: coverage gap.
+
+## VER-201 - What the verify checks leave unjudged
+
+Reported by: the implementer of the time-filter, inspect, digest and hidden
+change checks (2026-12-26); read from source. Coverage gaps.
+
+- An inline way coordinate is compared only as osmium decodes it, at 1e-7
+  degrees, and finer digits not at all: the `digest` check's edits are spelled
+  in OPL, which has no finer coordinate and no metadata field that is absent
+  rather than zero, and no edit changes an object's visibility, which `full`
+  covers. `cli_digest.rs` covers all three. Verifier-written PBF bytes (the
+  frame reader's own tests build some) would let the check judge them on a file
+  no pbfhogg code made.
+- The `inspect` check leaves out what osmium has no word for: blob counts and
+  sizes per kind, `--blocks`, `--anomalies`, the ordering runs, `--locations`,
+  `--get`, and the bit widths and packed bytes of `--nodes`. The first few could
+  be held to the verifier's own frame walk, which already reads the kind and
+  size of every blob, and `--get` to the JSON of the same file.
+- libosmium cuts a timestamp outside 1 to `u32::MAX - 1` seconds before the
+  verifier sees a record, so neither `time-filter` nor `inspect` can tell that
+  an input has one. `reference/verify.md` states it as a precondition. The
+  verifier's frame reader could read the timestamps and refuse such a file.
+
+## VER-202 - The time-filter check has never read a real history file
+
+Reported by: the implementer of the time-filter check (2026-12-26). An idea,
+not tried.
+
+The check's history is made by `osmium apply-changes --with-history` from a
+snapshot and one change file, so nearly every object has one version and none
+has more than a few. No dataset is a history extract. Registering one (Fiji's
+is small) would let the same check judge it as its input.
+
+## VER-203 - No test has a delete entry that says visible="true"
+
+Reported by: the scout and implementer of the hidden changes check
+(2026-12-26). Unverified, read from the vendored source.
+
+libosmium's XML reader (`xml_input_format.hpp`) applies the section of a change
+file before the attributes, so an explicit `visible="true"` inside `<delete>`
+may make the object visible again to osmium, while pbfhogg goes by the section.
+The other way for the two to disagree, a create or modify with
+`visible="false"`, is judged by `verify hidden-changes`. No check or test has
+the delete form.
+
+## VER-204 - What the cancellation and worker defect tests do not reach
+
+Reported by: the implementer of the cancellation and host method tests
+(2026-12-26).
+
+- A coverage gap, read from source: a worker's defect is driven through whole
+  runs of the operations in `fault_worker_defect.rs` alone. The hook
+  (`FaultPlan::worker_defect_at_blob`) sits where the engines of
+  `scan::classify` read a body and in renumber's node pass. Workers that read
+  bodies another way (apply-changes, the external join of
+  add-locations-to-ways, sort, the geocode builder, the pipelined readers) have
+  no such run.
+- An idea, not tried: the `cancel` sweeps trip the token at a sample of a
+  scenario's checkpoints, and only the simplification of changes has a test that
+  says in which stages. A test could run each scenario once, list the markers it
+  emits, and trip the token at every one, allowing for markers after the last
+  checkpoint and for those whose order depends on threads.
+- An idea: modes in the `sweeps!` registry of `crates/lib/tests/cancel.rs` that
+  emit nothing to tell them apart are held by words alone (one worker or two in
+  `diff`, `diff_stats` and `derive_changes`, and most scenarios of operations
+  with a single one). A counter of merge workers in the diff engines would hold
+  the first.
+
+## VER-205 - Test descriptions of which route a fixture takes are held by nothing
+
+Reported by: the implementer of the cancellation and host method tests
+(2026-12-26). A suspicion, not searched.
+
+A cancellation scenario that claimed to run the two-pass route of a simple
+multi-extract ran the fused one, because its fixture had too few blobs that
+share IDs. A marker holds that scenario now. Other test files describe the route
+their fixtures take in comments only.
+
+## VER-206 - Two test helpers drop blob header fields without saying so
+
+Reported by: the implementer of the advice and blob header item (2026-12-26). A
+weak test helper.
+
+`mutate_blob_header_indexdata` and `replace_blob_header_tagdata`
+(`crates/lib/tests/common/adversarial.rs`) rebuild a header from type,
+indexdata, datasize and tagdata, and drop every other field, field 5 included.
+Their docs do not say it, so a test that uses one on a file with way members
+tests another file than it seems to. `strip_blob_header_fields` keeps the rest.
 

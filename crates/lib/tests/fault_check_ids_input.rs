@@ -149,7 +149,7 @@ fn check_route(route: Route) {
                 assert_eq!(report, expected(route), "{route:?}: the unreplaced report");
                 report
             },
-            |_, _| {
+            || {
                 write_input(&input, route.unindexed);
                 write_replacement(&replacement);
             },
@@ -221,7 +221,7 @@ fn check_single_open(
             &cell,
             |host| run(&PinnedInput::pin(&input, host)?, direct, host),
             |count| assert_eq!(count, expected, "{name}: unreplaced count"),
-            |_, _| {
+            || {
                 write_input(&input, false);
                 write_replacement(&replacement);
             },

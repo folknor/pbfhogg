@@ -22,7 +22,7 @@
 //! are exact. The replacement differs from the input in its element counts,
 //! node coordinates and size, so a read of it shows in any report.
 
-use crate::pinned_cell::{self, Cell, Judged};
+use crate::pinned_cell::{self, Arm, Cell, Judged};
 
 use std::path::Path;
 
@@ -191,7 +191,7 @@ fn check_route(route: Route) {
                 assert_eq!(report, expected(route, &input), "{route:?}: the report");
                 report
             },
-            |_, _| {
+            || {
                 write_input(&input, route.indexed);
                 write_replacement(&replacement, route.indexed);
             },
@@ -265,7 +265,7 @@ fn a_key_that_falls_back_to_the_decode_reads_only_the_pinned_input() {
                 assert_eq!(value.as_deref(), Some("30"), "the unreplaced node count");
                 value
             },
-            |_, _| {
+            || {
                 write_input(&input, false);
                 write_replacement(&replacement, false);
             },
@@ -561,7 +561,7 @@ fn check_node_stats(distrust: bool, opens: u64, transports: &'static str) {
                 assert_eq!(stats.nodes, 30, "the unreplaced node count");
                 stats
             },
-            |_, _| {
+            || {
                 write_input(&input, true);
                 write_replacement(&replacement, true);
             },
@@ -625,7 +625,7 @@ fn find_element_reads_only_the_pinned_input() {
                 assert!(found, "node 30 is in the unreplaced input");
                 found
             },
-            |_, _| {
+            || {
                 write_input(&input, true);
                 write_replacement(&replacement, true);
             },
@@ -634,7 +634,11 @@ fn find_element_reads_only_the_pinned_input() {
                 // Only the caller-pin arm (replaced before the call) can
                 // refuse: after the one open nothing opens again.
                 let Judged::Unaffected(found) = judged else {
-                    assert_eq!(step.after, 0, "{}: the one open is the last", step.what);
+                    assert!(
+                        !matches!(step.arm, Arm::ReplacedAfter(_)),
+                        "{}: the one open is the last",
+                        step.what
+                    );
                     return;
                 };
                 assert_eq!(found, *expected, "{}", step.what);
@@ -692,7 +696,7 @@ fn inspect_header_takes_the_size_from_its_one_open() {
                 assert_eq!(file_size, size, "the unreplaced size");
                 file_size
             },
-            |_, _| {
+            || {
                 write_input(&input, true);
                 write_replacement(&replacement, true);
             },
@@ -701,7 +705,11 @@ fn inspect_header_takes_the_size_from_its_one_open() {
                 // Only the caller-pin arm (replaced before the call) can
                 // refuse: after the one open nothing opens again.
                 let Judged::Unaffected(file_size) = judged else {
-                    assert_eq!(step.after, 0, "{}: the one open is the last", step.what);
+                    assert!(
+                        !matches!(step.arm, Arm::ReplacedAfter(_)),
+                        "{}: the one open is the last",
+                        step.what
+                    );
                     return;
                 };
                 assert_eq!(file_size, *expected, "{}", step.what);

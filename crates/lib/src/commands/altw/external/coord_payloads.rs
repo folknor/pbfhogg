@@ -1409,7 +1409,9 @@ mod tests {
         assert_eq!(empty.num_blobs(), 0);
         assert_err_kind!(
             load_per_way_refcount_sidecar_indexed(&path, 1),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "truncated varint"
+            }
         );
     }
 

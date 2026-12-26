@@ -1150,7 +1150,7 @@ mod tests {
         let err = super::decompress_blob_raw_into(&blob, &mut out)
             .expect_err("decompress_blob_raw_into must reject a two-payload blob");
         assert!(
-            matches!(err.kind(), ErrorKind::WireFormat { .. }),
+            matches!(err.kind(), ErrorKind::WireFormat { msg } if msg.contains("more than one of the mutually exclusive payload fields")),
             "a multi-payload Blob must be a wire-format error"
         );
         assert!(
@@ -1160,7 +1160,7 @@ mod tests {
 
         crate::test_support::assert_err_kind!(
             WireBlob::parse_slice(&blob),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat { msg } if msg.contains("more than one of the mutually exclusive payload fields"),
             "WireBlob::parse must reject a two-payload blob too"
         );
 
@@ -1170,12 +1170,12 @@ mod tests {
         let mut out = Vec::new();
         crate::test_support::assert_err_kind!(
             super::decompress_blob_raw_into(&reversed, &mut out),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat { msg } if msg.contains("more than one of the mutually exclusive payload fields"),
             "decompress_blob_raw_into must reject either field order"
         );
         crate::test_support::assert_err_kind!(
             WireBlob::parse_slice(&reversed),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat { msg } if msg.contains("more than one of the mutually exclusive payload fields"),
             "WireBlob::parse must reject either field order"
         );
 
@@ -1220,7 +1220,9 @@ mod tests {
         assert!(every_route(&reserved).is_none());
         crate::test_support::assert_err_kind!(
             super::raw_blob_payload(&reserved),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "unknown wire type"
+            }
         );
 
         // Field 1 as a varint is not a payload: the envelope is empty.
@@ -1252,19 +1254,24 @@ mod tests {
 
     #[test]
     fn every_payload_alternative_of_the_oneof_counts_as_a_payload() {
-        for field in [4_u32, 5, 6] {
+        for (field, codec) in [
+            (4_u32, "lzma_data"),
+            (5, "OBSOLETE_bzip2_data"),
+            (6, "lz4_data"),
+        ] {
             // A lone unsupported codec is refused as a wire error, not Empty.
+            let unsupported = format!("Blob payload is {codec}, an unsupported compression");
             let lone = encode_blob(&[(field, b"x")]);
             let mut out = Vec::new();
             let err = super::decompress_blob_raw_into(&lone, &mut out).expect_err("unsupported");
             assert!(
-                matches!(err.kind(), ErrorKind::WireFormat { .. }),
+                matches!(err.kind(), ErrorKind::WireFormat { msg } if msg.starts_with(&unsupported)),
                 "{err:?}"
             );
             assert!(every_route(&lone).is_none());
             crate::test_support::assert_err_kind!(
                 super::raw_blob_payload(&lone),
-                crate::ErrorKind::WireFormat { .. }
+                crate::ErrorKind::WireFormat { msg } if msg.starts_with(&unsupported)
             );
 
             // Beside raw, in either order and even when empty, it is a
@@ -1375,7 +1382,7 @@ mod tests {
         // comparison, which promises no validation ...
         crate::test_support::assert_err_kind!(
             super::decompress_blob_raw_into(&lying_blob, &mut Vec::new()),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("raw_size disagrees")
         );
         assert_eq!(key(&lying_blob), key(&lying_blob));
         // ... yet it never compares equal to the honest blob, so a pair
@@ -1408,19 +1415,19 @@ mod tests {
                         decompress_wire_blob_into(&blob, &mut out)
                             .as_ref()
                             .map_err(crate::error::Error::kind),
-                        Err(ErrorKind::WireFormat { .. })
+                        Err(ErrorKind::WireFormat { msg }) if msg.contains("raw_size disagrees")
                     ),
                     "{kind:?}: raw_size {lie} against {honest} bytes must be rejected"
                 );
                 let mut out = Vec::new();
                 crate::test_support::assert_err_kind!(
                     decompress_parsed_blob_into(&blob, &mut out),
-                    crate::ErrorKind::WireFormat { .. },
+                    crate::ErrorKind::WireFormat { msg } if msg.contains("raw_size disagrees"),
                     "{kind:?}: the pipelined helper must agree with the sequential one"
                 );
                 crate::test_support::assert_err_kind!(
                     decompress_blob(&blob, None),
-                    crate::ErrorKind::WireFormat { .. },
+                    crate::ErrorKind::WireFormat { msg } if msg.contains("raw_size disagrees"),
                     "{kind:?}: the Bytes helper must agree too"
                 );
             }
@@ -1565,7 +1572,7 @@ mod tests {
         let err = decompress_wire_blob_into(&blob, &mut out)
             .expect_err("a raw_size of i32::MAX over a 4-byte payload is a lie");
         assert!(
-            matches!(err.kind(), ErrorKind::WireFormat { .. }),
+            matches!(err.kind(), ErrorKind::WireFormat { msg } if msg.contains("raw_size disagrees")),
             "a raw_size mismatch must be a wire-format error"
         );
         assert_eq!(out, b"tiny");

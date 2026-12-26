@@ -1504,7 +1504,7 @@ pub(crate) mod tests {
         );
         crate::test_support::assert_err_kind!(
             super::dense_node_raw_metadata(&dn),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("overflows i64 milliseconds")
         );
         let cleaned = super::dense_node_metadata_for_cat(&dn, false, true)
             .expect("cat --clean timestamp does not judge the timestamp it drops")

@@ -371,8 +371,8 @@ fn extract_simple_repeated_ids_match_the_non_indexed_run() {
 
 /// Multi-extract's counterpart. At block sizes 3 and 100 every repeat sits
 /// inside one blob and takes the fused pass's blob-local union; at block
-/// size 2 the repeats straddle blobs, the ranges overlap, and the kind
-/// classifies then writes. Each region writes every occurrence of an ID any
+/// size 2 the repeats straddle neighbouring blobs, whose ranges overlap, and
+/// the fused pass reads those together. Each region writes every occurrence of an ID any
 /// occurrence matched in that region, from the blobs that region's single
 /// extract reads. At block sizes 3 and 100 every blob spans both regions,
 /// so that is every blob, as in the non-indexed run. At block size 2 the

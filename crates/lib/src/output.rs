@@ -4424,7 +4424,9 @@ mod tests {
         .with_completion(completion);
         crate::test_support::assert_err_kind!(
             writer.write_primitive_block(b"\xff\xff\xff"),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "truncated varint"
+            }
         );
         writer.flush().unwrap();
         let err = out.publish().unwrap_err();

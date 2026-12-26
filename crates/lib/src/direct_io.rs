@@ -238,11 +238,20 @@ mod imp {
         identify_refused: impl FnOnce(&Path) -> Result<()>,
         invocation: Option<&crate::host::Recorder>,
     ) -> Result<(File, usize)> {
-        #[allow(clippy::disallowed_methods)]
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECT | extra_flags)
-            .open(open_path);
+        let open = || {
+            #[allow(clippy::disallowed_methods)]
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT | extra_flags)
+                .open(open_path)
+        };
+        #[cfg(pbfhogg_test_hooks)]
+        let opened = match invocation.and_then(|i| i.faults().refuse_direct_open(display)) {
+            Some(refused) => Err(refused),
+            None => open(),
+        };
+        #[cfg(not(pbfhogg_test_hooks))]
+        let opened = open();
         let file = match opened {
             Ok(file) => file,
             Err(e) => {
@@ -492,6 +501,95 @@ mod tests {
             1,
             "unbound opens record nothing"
         );
+    }
+
+    /// Judge a refused open of `open_path`, known as `display`: it is
+    /// identified once, by the name it was opened under, and is then the
+    /// platform's refusal, naming the input as the user knows it.
+    #[cfg(feature = "linux-direct-io")]
+    #[allow(clippy::unwrap_used)]
+    fn assert_refused_open(
+        open_path: &std::path::Path,
+        display: &std::path::Path,
+        invocation: Option<&crate::host::Recorder>,
+        errno: i32,
+    ) {
+        let mut identified = Vec::new();
+        let err = super::imp::open_for_read_verified(
+            open_path,
+            display,
+            libc::O_NONBLOCK,
+            |_| panic!("there is no file to verify"),
+            |there| {
+                identified.push(there.to_path_buf());
+                Ok(())
+            },
+            invocation,
+        )
+        .map(drop)
+        .unwrap_err();
+        assert_eq!(identified, [open_path], "errno {errno}");
+        assert!(
+            matches!(
+                err.kind(),
+                crate::ErrorKind::PlatformUnsupported {
+                    feature: "direct-io",
+                    ..
+                }
+            ),
+            "errno {errno}: {err:?}"
+        );
+        let report = err.report();
+        assert_eq!(
+            report
+                .matches(&format!("failed to open {}", display.display()))
+                .count(),
+            1,
+            "{report}"
+        );
+        let os = std::io::Error::from_raw_os_error(errno).to_string();
+        assert!(report.contains(&os), "{report}");
+        assert!(
+            !report.contains(&open_path.display().to_string()),
+            "{report}"
+        );
+    }
+
+    /// The kernel itself refuses `O_DIRECT` on a FIFO, so what a refused open
+    /// becomes is shown on a real refusal.
+    #[cfg(all(target_os = "linux", feature = "linux-direct-io"))]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_open_the_kernel_refuses_is_identified_and_is_the_platforms() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = crate::path_guard::tests::scratch();
+        let fifo = dir.path().join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert_refused_open(&fifo, &dir.path().join("shown"), None, libc::EINVAL);
+    }
+
+    /// The injected refusal, with either error a file system gives, is judged
+    /// as the kernel's own; it is counted, and is only for the input it is
+    /// armed for.
+    #[cfg(all(pbfhogg_test_hooks, feature = "linux-direct-io"))]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_injected_refusal_is_judged_as_the_kernels() {
+        let dir = crate::path_guard::tests::scratch();
+        let file = dir.path().join("reopened");
+        std::fs::write(&file, b"bytes").unwrap();
+        let shown = dir.path().join("shown");
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP] {
+            let host = crate::host::Host::for_tests();
+            let call = host.invocation.call().unwrap();
+            let faults = host.invocation.faults();
+            faults.arm_direct_refusal(&shown, errno);
+            assert!(faults.refuse_direct_open(&file).is_none());
+            assert_refused_open(&file, &shown, Some(&call), errno);
+            assert_eq!(faults.direct_refusal().unwrap().refused, 1);
+        }
     }
 
     #[test]

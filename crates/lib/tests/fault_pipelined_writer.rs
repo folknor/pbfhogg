@@ -168,7 +168,12 @@ fn end_writer<W: Write>(
             // Every later operation returns the recovered framing error.
             let recovered = |later: pbfhogg::Error, what: &str| {
                 assert!(
-                    matches!(later.kind(), pbfhogg::ErrorKind::WireFormat { .. }),
+                    matches!(
+                        later.kind(),
+                        pbfhogg::ErrorKind::WireFormat {
+                            msg: "truncated varint"
+                        }
+                    ),
                     "{what}: expected the recovered framing error, got: {later}"
                 );
             };
@@ -240,7 +245,12 @@ fn run(backend: Backend, end: End) {
     match (end, &err) {
         (End::Drop, _) => {}
         (_, Some(err)) => assert!(
-            matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. }),
+            matches!(
+                err.kind(),
+                pbfhogg::ErrorKind::WireFormat {
+                    msg: "truncated varint"
+                }
+            ),
             "{backend:?}/{end:?}: the writer thread's own framing error must surface, got: {err}"
         ),
         (_, None) => panic!("{backend:?}/{end:?}: the writer thread's error was not reported"),

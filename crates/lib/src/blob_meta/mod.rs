@@ -63,33 +63,28 @@ fn le_at<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
     data.get(at..)?.first_chunk::<N>().copied()
 }
 
-/// Scan a decompressed PrimitiveBlock for its [`BlobIndex`], or `None`.
-///
-/// `None` covers both "this blob cannot be described by one index" and "the
-/// block bytes are malformed" - see [`try_scan_block_ids_checked`], which keeps
-/// the two apart. Never a partial index: a parse failure anywhere in the block
-/// yields `None`, not an index built from the part that parsed.
+/// The [`BlobIndex`] of a test's well-formed block, `None` if no one index
+/// can describe the block. Fails the test on bytes the walk refuses, so a
+/// fixture meant to be unindexable cannot pass for being refused; what the
+/// walk leaves unchecked (`scan.rs`) passes here too. A test of a refusal asks
+/// [`try_scan_block_ids_checked`].
 #[cfg(test)]
 pub(crate) fn scan_block_ids(raw: &[u8]) -> Option<BlobIndex> {
     scan_block_ids_checked(raw).map(|(index, _sorted)| index)
 }
 
-/// A decompressed PrimitiveBlock's [`BlobIndex`] and the [`IdOrder`] of its
-/// elements, or `None`. `None` collapses
-/// malformed bytes into "no index", which no production caller wants: they
-/// use [`try_scan_block_ids_checked`] and treat its `Err` as an error.
+/// [`scan_block_ids`] with the [`IdOrder`] of the block's elements.
 #[cfg(test)]
 pub(crate) fn scan_block_ids_checked(raw: &[u8]) -> Option<(BlobIndex, IdOrder)> {
-    try_scan_block_ids_checked(raw).ok().flatten() // ok-deliberate: advisory, see doc
+    try_scan_block_ids_checked(raw).unwrap_or_else(|e| panic!("malformed fixture: {}", e.report()))
 }
 
-/// Scan a decompressed PrimitiveBlock for its tag key set, or `None`.
-///
-/// Same collapse as [`scan_block_ids_checked`]; [`try_scan_block_tags`] keeps
-/// malformed bytes as an `Err`. Never a truncated key set.
+/// The tag key set of a test's well-formed block, `None` if no tag index can
+/// describe the block. Fails the test on bytes the walk refuses, as
+/// [`scan_block_ids`] does; a test of a refusal asks [`try_scan_block_tags`].
 #[cfg(test)]
 pub(crate) fn scan_block_tags(raw: &[u8]) -> Option<TagIndex> {
-    try_scan_block_tags(raw).ok().flatten() // ok-deliberate: advisory, see doc
+    try_scan_block_tags(raw).unwrap_or_else(|e| panic!("malformed fixture: {}", e.report()))
 }
 
 /// Scan IDs and tags in one walk, preserving malformed-block errors for
@@ -903,7 +898,12 @@ mod tests {
         };
 
         assert!(
-            matches!(error.kind(), crate::error::ErrorKind::WireFormat { .. }),
+            matches!(
+                error.kind(),
+                crate::error::ErrorKind::WireFormat {
+                    msg: "truncated varint"
+                }
+            ),
             "a malformed block must surface the wire-format failure, got {:?}",
             error.kind()
         );

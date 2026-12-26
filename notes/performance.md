@@ -827,3 +827,14 @@ gate: at most about 1.6 s, and it would weaken an exact check.
 Revisit sharing when repeated scans are material on a large change listing.
 Keep per-expression decisions, action order and delete bodies.
 [Daily replay bound](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
+
+## PERF-105 - The synchronous direct writer is unmeasured and uncounted
+
+Reported by: the implementer of the host method tests (2026-12-26). Not
+measured.
+
+`PbfWriter::to_path_direct_sync` has no measurement and no operation uses it.
+Its writes are in none of the counters `writer_direct_write_calls` and
+`writer_direct_write_bytes`, which count another writer. It matters to somebody
+who would choose it for speed or read the counters.
+

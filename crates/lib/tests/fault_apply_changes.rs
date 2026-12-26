@@ -2200,7 +2200,7 @@ mod apply_changes {
                 &cell,
                 |host| run(base.as_path().into(), host),
                 |_| pinned_cell::take(&output),
-                |_, _| {
+                || {
                     write_base();
                     // A larger ID range and different blob layout expose
                     // reads of the replacement.

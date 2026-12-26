@@ -1428,7 +1428,12 @@ mod tests {
                 Err(err) => err,
             };
             assert!(
-                matches!(err.kind(), crate::ErrorKind::WireFormat { .. }),
+                matches!(
+                    err.kind(),
+                    crate::ErrorKind::WireFormat {
+                        msg: "varint overflows u64"
+                    }
+                ),
                 "direct {direct}: expected the Blob decode failure, got {err:?}"
             );
             assert_eq!(err.source_path(), Some(b.as_path()));

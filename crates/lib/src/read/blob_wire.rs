@@ -997,13 +997,13 @@ mod tests {
                     (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
                 crate::test_support::assert_err_kind!(
                     WireBlobHeader::parse(&bytes, tagdata, indexdata, waymembers),
-                    crate::ErrorKind::WireFormat { .. },
+                    crate::ErrorKind::WireFormat { msg } if msg.contains("type is length-delimited and datasize is a varint"),
                     "{bad:02x?} with flags {flags:03b} must be refused"
                 );
             }
             crate::test_support::assert_err_kind!(
                 parse_blob_header_with_index(&bytes, &crate::host::Diagnostics::discard()),
-                crate::ErrorKind::WireFormat { .. },
+                crate::ErrorKind::WireFormat { msg } if msg.contains("type is length-delimited and datasize is a varint"),
                 "{bad:02x?} must be refused by the header walk's parser"
             );
         }
@@ -1094,7 +1094,12 @@ mod tests {
         let err = parse_blob_header_with_index(&no_type, &crate::host::Diagnostics::discard())
             .unwrap_err();
         assert!(
-            matches!(err.kind(), ErrorKind::WireFormat { .. }),
+            matches!(
+                err.kind(),
+                ErrorKind::WireFormat {
+                    msg: "BlobHeader has no type field"
+                }
+            ),
             "a typeless BlobHeader must be a wire-format error"
         );
 
@@ -1102,7 +1107,9 @@ mod tests {
         let empty_type = vec![0x0A, 0x00, 0x18, 100];
         crate::test_support::assert_err_kind!(
             parse_blob_header_with_index(&empty_type, &crate::host::Diagnostics::discard()),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat {
+                msg: "BlobHeader has no type field"
+            },
             "an empty type string must be rejected too"
         );
 

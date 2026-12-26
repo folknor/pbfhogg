@@ -189,7 +189,7 @@ fn check_admitted_route(
         &cell,
         |host| run(route, &input, &output, host, dir.path(), direct),
         |()| pinned_cell::take(&output),
-        |_, _| {
+        || {
             write_input(&input, route);
             write_replacement(&replacement);
         },

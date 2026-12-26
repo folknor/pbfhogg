@@ -1385,15 +1385,21 @@ mod tests {
         let block = block_with_strings(&[b""], &[&g]);
         assert_err_kind!(
             try_scan_block_ids_checked(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "PrimitiveGroup.dense appears twice"
+            }
         );
         assert_err_kind!(
             try_scan_block_tags(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "PrimitiveGroup.dense appears twice"
+            }
         );
         assert_err_kind!(
             crate::PrimitiveBlock::from_vec(block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "PrimitiveGroup.dense appears twice"
+            }
         );
     }
 
@@ -1426,11 +1432,15 @@ mod tests {
         block.extend_from_slice(&[0x12, 0x05, 0x1A]); // group claims 5 bytes, has 1
         assert_err_kind!(
             try_scan_block_ids_checked(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "length-delimited field extends past end"
+            }
         );
         assert_err_kind!(
             try_scan_block_tags(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "length-delimited field extends past end"
+            }
         );
     }
 
@@ -1448,11 +1458,9 @@ mod tests {
         let block = block_from_groups(&[&good, &bad]);
         assert_err_kind!(
             try_scan_block_ids_checked(&block),
-            crate::ErrorKind::WireFormat { .. }
-        );
-        assert!(
-            scan_block_ids(&block).is_none(),
-            "the wrapper must not index a prefix"
+            crate::ErrorKind::WireFormat {
+                msg: "truncated varint"
+            }
         );
 
         // Passing counterpart: the good group alone indexes.
@@ -1477,12 +1485,15 @@ mod tests {
         let block = block_with_strings(&[b"", b"highway", b"primary", b"amenity"], &[&g]);
         assert_err_kind!(
             try_scan_block_tags(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "truncated varint"
+            }
         );
-        assert!(scan_block_tags(&block).is_none());
         assert_err_kind!(
             try_scan_block_ids_checked(&block),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat {
+                msg: "truncated varint"
+            },
             "both scanners agree"
         );
     }
@@ -1495,7 +1506,9 @@ mod tests {
         let block = block_with_strings(&[b"", b"highway"], &[&g]);
         assert_err_kind!(
             try_scan_block_tags(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "dense keys_vals ends with a key that has no value"
+            }
         );
 
         // Two nodes but only one tag run.
@@ -1508,7 +1521,9 @@ mod tests {
         let block = block_with_strings(&[b"", b"highway"], &[&g]);
         assert_err_kind!(
             try_scan_block_tags(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "dense keys_vals describes a different number of nodes than the id array"
+            }
         );
 
         // Passing counterparts: one run per node, with and without the final
@@ -1533,7 +1548,9 @@ mod tests {
         let block = block_from_groups(&[&g]);
         assert_err_kind!(
             try_scan_block_ids_checked(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "dense group has mismatched id/lat/lon array lengths"
+            }
         );
     }
 

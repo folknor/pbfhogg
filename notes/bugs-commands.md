@@ -363,6 +363,17 @@ points (2026-12-25); read from source.
   tests and of byte mutation helpers that are still to come. The file has more
   tests and uses `mutate_blob_header_indexdata` and `mutate_blob_payload`.
   ADR-0004 sends pending coverage to this comment.
+- A test comment in `commands/altw/reframe.rs`, on
+  `packed_and_unpacked_spellings_produce_identical_output_bytes`, says twice
+  that `add-locations-to-ways` output is compared byte-wise with osmium in
+  `brokkr run verify`. That check compares decoded elements, as the comment on
+  the production code above now says.
+- `CHANGELOG.md` does not say that `cat` now refuses a blob whose header has no
+  room for indexdata beside a field pbfhogg does not know, where plain `cat`
+  dropped the field before. It takes a blob header close to 64 KiB;
+  `docs/cli/commands.md` says it. Not checked: whether the changelog also covers
+  what `cat` now does with a file without indexdata that declares way members
+  and has a blob of several kinds with ways.
 
 ## CMD-146 - Which missing references check describes can differ between runs
 
@@ -761,3 +772,104 @@ Reported by: the implementer of taking impossible indexdata for none
   to 256 MiB, while a blob in a file may decompress to 32 MiB, and the bound on
   a claimed count goes by the second. It is right for every blob that can be in
   a file, but somebody who reads only `from_vec` could think it too low.
+
+## CMD-198 - cat can write a way without locations under a LocationsOnWays header
+
+Reported by: the spar partner of the advice and blob header item (2026-12-26).
+A defect, read from source, not run.
+
+Plain `cat` and `cat --repair` encode a blob anew where no indexdata can
+describe it, and keep the inline locations its ways have
+(`reencode_unclassifiable` in `commands/cat/mod.rs`). A way there with
+references and no locations is written without any, while the output goes on
+declaring `LocationsOnWays`. `sort` and the filters refuse such a way when they
+encode it. It takes a file that declares locations falsely for that way, in a
+blob without indexdata of several kinds. A refusal in `cat` would leave the user
+without a repair, since `sort` refuses too.
+
+## CMD-199 - Ideas for cat and the commands that copy way blobs
+
+Reported by: the implementer of the advice and blob header item and its spar
+partner (2026-12-26). Ideas, none tried.
+
+- `cat --type` for one or two kinds encodes every wanted element of a blob
+  without indexdata anew, which loses way locations and the prepass features,
+  and refuses such a blob with ways behind an indexed first blob. It could scan
+  the blob as plain `cat` does, copy or skip it by the kind found, and encode
+  only what no index describes. The first-blob probe for its header and the
+  refusal would go, and it would be faster. Put off: it changes what `--force`
+  and the library's `allow_unindexed` are documented to cost. Plain `cat` first
+  is the way out of the refusal. Related: pbfhogg#164 items 1 and 4.
+- No command that copies way blobs checks the prepass fields its output
+  declares; only `digest --form full` looks at their form. If that is wanted it
+  is one decision for `cat`, `cat --reindex`, `sort`, `cat --dedupe`,
+  `getid --invert` and `degrade`. Turned down for plain `cat` alone.
+- A file with a blob of several kinds, ways with pins or declared way members,
+  and repeated metadata that needs `--repair` is taken only by
+  `cat --repair --clean <ATTR>`, which costs an attribute and all way locations.
+  An option of `--repair` that accepts the loss of the two features would do.
+  Takes a hand-made file.
+
+## CMD-200 - Commands printed as advice may not work as pasted
+
+Reported by: the scout of the advice item (2026-12-26). Unverified, read from
+source.
+
+- `shell_word` (`crates/cli/src/exit_code.rs`) leaves a file name that starts
+  with `-` as it is, which the command line would take for a flag. `./` before
+  the name would settle it.
+- The same function shows a name that is not UTF-8 changed.
+- `repair_advice` names `sort --distrust-metadata` without saying that `sort`
+  reads its input more than once, so that input from a pipe has to be saved
+  first. The advice for a blob no indexdata can describe says it.
+
+## CMD-201 - What apply-changes and the external join do with indexdata and blob headers
+
+Reported by: the implementer of the advice item (2026-12-26); read from source,
+not run.
+
+- Unverified wording: `add-locations-to-ways` with the external index says of a
+  blob out of order that it is "holding id N"
+  (`commands/altw/external/blob_meta.rs`), where N can come from the indexdata
+  of a blob that was not decoded. `diff` and `apply-changes` no longer word it
+  so.
+- Known limit, accepted by ADR-0013: a false range that does not make the output
+  go backwards is not seen by `apply-changes` for a blob it copies undecoded. A
+  change to a node that the blob holds outside its claimed range is written
+  beside the old node. `check --index` finds the false range.
+- Observation: `apply-changes --force` gives a blob without indexdata a new
+  header and drops every other field of the old one (`reframe_raw_with_index`
+  in `write/framing.rs`), where `cat`, `cat --reindex`, `cat --dedupe` and
+  `sort` keep unknown fields. It declares neither prepass feature, so nothing
+  the output says is wrong.
+
+## CMD-202 - Two cases where a user is refused twice or for more than needed
+
+Reported by: the implementers of the verify checks and of the advice item
+(2026-12-26). Limits and ideas, not defects.
+
+- `add-locations-to-ways` with the external index, on input without indexdata
+  that is also unsorted, names the missing indexdata and not the order. Which of
+  two faults is named is not promised. A user who adds indexdata is then refused
+  a second time.
+- The way around an export too large for the memory, `add-locations-to-ways`
+  first, looks up the nodes of all ways. It can fail for a way the export would
+  leave out: one with a missing node, or one whose node has several locations in
+  a file with history. The advice and the docs say so. An option that locates
+  only the ways that expressions choose would help.
+
+## CMD-203 - Two limits around cancellation that only a careless or huge caller meets
+
+Reported by: the implementer of the cancellation and host method tests
+(2026-12-26). Ideas, not defects as read; neither is measured.
+
+- `PbfWriter::flush` succeeds after a write was refused because the invocation
+  was cancelled, so a pipelined writer from `PbfWriter::to_path_with` ends a
+  valid PBF that lacks the refused blocks. Only the refused write said so, and
+  an output of a session is still refused at publication. It takes a caller that
+  ignores the error of a write and trusts `flush`. Kept as it is by ruling:
+  `flush` does not repeat a refusal already reported. The idea is to remember
+  that a write failed and refuse the flush.
+- The dedupe of `simplify_changes`, which sorts all changes in memory, has no
+  checkpoint (ADR-0019), so a cancellation during it waits for the sort. Only a
+  very large set of changes makes that felt.

@@ -256,7 +256,12 @@ mod tests {
                 .require_indexdata(true, "test reason", &host)
                 .unwrap()
         );
-        crate::test_support::assert_err_kind!(forced.header(), crate::ErrorKind::WireFormat { .. });
+        crate::test_support::assert_err_kind!(
+            forced.header(),
+            crate::ErrorKind::WireFormat {
+                msg: "truncated varint"
+            }
+        );
     }
 
     /// A first data frame whose payload is cut short is the located

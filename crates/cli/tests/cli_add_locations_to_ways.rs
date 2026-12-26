@@ -230,11 +230,13 @@ fn out_of_domain_node_coordinates_are_refused_by_both_backends() {
     }
 }
 
-/// A node blob holding only untagged non-member nodes is dropped whole by
-/// the external join without a decode. The summary has its nodes on the line for
-/// claims, where sparse counts them one by one.
+/// The summary keeps what is taken from indexdata on a line of its own, and a
+/// note that names the check follows it. Each kind of claim alone calls for the
+/// note: node blobs that the external join drops or copies without a decode,
+/// and relation blobs that a run without a member scan copies. Sparse, which
+/// counts the same nodes one by one, prints neither the line nor the note.
 #[test]
-fn wholly_dropped_node_blob_is_in_the_summary_of_both_backends() {
+fn a_summary_with_claims_is_followed_by_the_note_on_checking_them() {
     let nodes: Vec<TestNode> = (1..=3)
         .map(|id| TestNode {
             id,
@@ -250,34 +252,76 @@ fn wholly_dropped_node_blob_is_in_the_summary_of_both_backends() {
         tags: vec![("highway", "residential")],
         meta: None,
     }];
-    for (backend, summary) in [
+    let relations = [TestRelation {
+        id: 20,
+        members: vec![TestMember {
+            id: MemberId::Way(10),
+            role: "",
+        }],
+        tags: vec![("type", "route")],
+        meta: None,
+    }];
+    for (backend, keep, relations, summary) in [
         (
             IndexBackend::Sparse,
+            false,
+            &[][..],
             "counted 3 nodes (0 written, 3 dropped), 1 ways, 0 relations, 0 missing locations\n",
         ),
         (
             IndexBackend::External,
+            false,
+            &[][..],
             "counted 0 nodes (0 written, 0 dropped), 1 ways, 0 relations, 0 missing locations\n  \
              plus, per blob indexdata (unverified): 3 nodes dropped\n",
+        ),
+        (
+            IndexBackend::External,
+            true,
+            &[][..],
+            "counted 0 nodes (0 written, 0 dropped), 1 ways, 0 relations, 0 missing locations\n  \
+             plus, per blob indexdata (unverified): 3 nodes written\n",
+        ),
+        (
+            IndexBackend::Sparse,
+            true,
+            &relations[..],
+            "counted 3 nodes (3 written, 0 dropped), 1 ways, 0 relations, 0 missing locations\n  \
+             plus, per blob indexdata (unverified): 1 relations\n",
         ),
     ] {
         let dir = crate::common::test_scratch();
         let input = dir.path().join("input.osm.pbf");
         let output = dir.path().join("output.osm.pbf");
-        write_indexed_pbf(&input, &nodes, &ways, &[]);
+        write_indexed_pbf(&input, &nodes, &ways, relations);
 
-        let out = run_altw(&input, &output, false, backend, false);
+        let out = run_altw(&input, &output, keep, backend, false);
         assert!(
             out.status.success(),
             "{backend:?}: run failed; stderr:\n{}",
             out.stderr_str(),
         );
-        assert!(
-            out.stderr_str().contains(summary),
-            "{backend:?}: stats counters mismatch; stderr:\n{}",
-            out.stderr_str(),
+        let stderr = out.stderr_str();
+        let after = stderr.split_once(summary).map(|(_, after)| after);
+        let after = after.unwrap_or_else(|| {
+            panic!("{backend:?}, keep {keep}: no such summary; stderr:\n{stderr}")
+        });
+        let note = "Note: counts marked unverified come from blob indexdata; \
+                    `pbfhogg check --index` checks it\n";
+        let notes = usize::from(summary.contains("unverified"));
+        assert_eq!(
+            (
+                after.matches(note).count(),
+                stderr.matches("check --index").count(),
+                stderr.matches("per blob indexdata").count()
+            ),
+            (notes, notes, notes),
+            "{backend:?}, keep {keep}; stderr:\n{stderr}"
         );
-        assert!(read_node_ids(&output).is_empty());
+        assert_eq!(
+            read_node_ids(&output),
+            if keep { vec![1, 2, 3] } else { vec![] }
+        );
         assert_eq!(read_way_locations(&output).len(), 1);
     }
 }

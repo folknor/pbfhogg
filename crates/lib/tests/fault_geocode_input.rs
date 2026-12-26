@@ -276,7 +276,7 @@ fn check_route(route: Route) {
                 std::fs::remove_dir_all(&reference_dir).expect("remove reference index");
                 files
             },
-            |_, _| {
+            || {
                 seed_old_index(route, dir.path(), &index_dir);
                 let old = index_files(&index_dir);
                 write_fixture(&input, &INPUT, route.indexdata);

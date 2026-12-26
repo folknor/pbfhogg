@@ -313,8 +313,12 @@ fn equal_pair_answers(
 fn refused_at(result: &Result<(), pbfhogg::Error>, index: u64) -> bool {
     match result {
         Err(e) => {
-            matches!(e.kind(), pbfhogg::ErrorKind::WireFormat { .. })
-                && e.blob_index() == Some(index)
+            matches!(
+                e.kind(),
+                pbfhogg::ErrorKind::WireFormat {
+                    msg: "varint overflows u64"
+                }
+            ) && e.blob_index() == Some(index)
         }
         Ok(()) => false,
     }

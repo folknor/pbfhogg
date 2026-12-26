@@ -22,7 +22,7 @@
 //! when the run succeeds: a refused run leaves an absent destination absent
 //! and an existing one (replace mode) as it was.
 
-use crate::pinned_cell::{self, Cell, Judged};
+use crate::pinned_cell::{self, Arm, Cell, Judged};
 use crate::reopen_cell;
 
 use std::io::Read as _;
@@ -289,7 +289,7 @@ fn check_target(route: Route, target: Side, existing: bool) {
             }
             expected
         },
-        |_, _| {
+        || {
             write_input(input, route, target, false);
             write_input(&replacement, route, target, true);
             if existing {
@@ -426,7 +426,8 @@ fn a_repeated_input_is_one_pin() {
                 &replacement,
                 opens,
                 "DDDD",
-            );
+            )
+            .scratch(inputs.dir.path());
             pinned_cell::check(
                 &cell,
                 |host| same(InputSource::Path(input), host),
@@ -437,15 +438,16 @@ fn a_repeated_input_is_one_pin() {
                     );
                     expected
                 },
-                |_, _| {
+                || {
                     write_input(input, route, Side::Old, false);
                     write_input(&replacement, route, Side::Old, true);
+                    std::fs::write(&output, SENTINEL).expect("earlier output");
                 },
                 |(), step| {
                     // The caller-pin arm replaced the path before the call.
                     // Both arguments have the same path, but the path argument
                     // must open the replacement, through its own pin.
-                    if step.after == 0 {
+                    if step.arm == Arm::ReplacedBeforeTheCall {
                         return run(
                             route,
                             InputSource::Pinned(step.pin),
@@ -468,9 +470,9 @@ fn a_repeated_input_is_one_pin() {
                     };
                     same(source, step.host)
                 },
-                |expected, (), step, judged| {
-                    if let Judged::Unaffected(out) = judged {
-                        if step.after == 0 {
+                |expected, (), step, judged| match judged {
+                    Judged::Unaffected(out) => {
+                        if step.arm == Arm::ReplacedBeforeTheCall {
                             assert!(
                                 !out.contains("creates: 0, modifies: 0, deletes: 0"),
                                 "{}: the path must read the replacement: {out}",
@@ -484,6 +486,12 @@ fn a_repeated_input_is_one_pin() {
                             );
                         }
                     }
+                    Judged::Refused => assert_eq!(
+                        std::fs::read(&output).expect("earlier output"),
+                        SENTINEL,
+                        "{}: a refused run replaced the earlier output",
+                        step.what
+                    ),
                 },
             );
         }

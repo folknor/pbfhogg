@@ -796,6 +796,8 @@ pub struct FaultPlan {
     /// refuse a replaced file. Read once, when the pin is taken.
     pub force_pin_path_reopen: AtomicBool,
     input_replacement: Mutex<Option<InputReplacement>>,
+    /// See [`arm_direct_refusal`](Self::arm_direct_refusal).
+    direct_refusal: Mutex<Option<DirectRefusal>>,
 
     // --- output publication (`output::publish_all`) ---
     /// Faults every publication under this token injects, read once as each
@@ -867,6 +869,18 @@ pub struct InputReplacement {
     pub fired: bool,
     /// Attempts made after the rename.
     pub attempts_after_fired: u64,
+}
+
+/// An armed refusal of direct opens and how often it answered one; see
+/// [`FaultPlan::arm_direct_refusal`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectRefusal {
+    /// The input's path, as the command was given it.
+    pub target: PathBuf,
+    /// The OS error each direct open of it fails with.
+    pub errno: i32,
+    /// Direct opens of `target` refused so far.
+    pub refused: u64,
 }
 
 /// How a pinned input was opened; see [`InputReplacement::transports`].
@@ -1134,6 +1148,7 @@ impl FaultPlan {
             geocode_misfile_address_coarse: AtomicBool::new(false),
             force_pin_path_reopen: AtomicBool::new(false),
             input_replacement: Mutex::new(None),
+            direct_refusal: Mutex::new(None),
             publish_faults: Mutex::new(Vec::new()),
             publish_observer: OnceLock::new(),
             seal_observer: OnceLock::new(),
@@ -1269,6 +1284,43 @@ impl FaultPlan {
     /// The armed replacement and its counts, if one was armed.
     pub fn input_replacement(&self) -> Option<InputReplacement> {
         self.replacement().clone()
+    }
+
+    /// Make every `O_DIRECT` read open of the input `target` (matched by the
+    /// path the user gave, not by the name a pin reopens it under) fail with
+    /// `errno`, as a file system without direct I/O fails it, and count
+    /// them. The error stands in for the result of the open call alone: what
+    /// `crate::direct_io` makes of a refused open runs as it is. Buffered
+    /// opens are left alone. It has a lock of its own, since the open it
+    /// answers may run under that of
+    /// [`arm_input_replacement`](Self::arm_input_replacement).
+    pub fn arm_direct_refusal(&self, target: &Path, errno: i32) {
+        *self.refusal() = Some(DirectRefusal {
+            target: target.to_path_buf(),
+            errno,
+            refused: 0,
+        });
+    }
+
+    /// The armed refusal and its count, if one was armed.
+    pub fn direct_refusal(&self) -> Option<DirectRefusal> {
+        self.refusal().clone()
+    }
+
+    fn refusal(&self) -> MutexGuard<'_, Option<DirectRefusal>> {
+        self.direct_refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called before a direct read open of the input known as `target`: the
+    /// error the open fails with, if one is armed for it.
+    #[cfg(feature = "linux-direct-io")]
+    pub(crate) fn refuse_direct_open(&self, target: &Path) -> Option<std::io::Error> {
+        let mut guard = self.refusal();
+        let armed = guard.as_mut().filter(|armed| armed.target == target)?;
+        armed.refused += 1;
+        Some(std::io::Error::from_raw_os_error(armed.errno))
     }
 
     /// Whether pins taken under this token must reopen through the path.

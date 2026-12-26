@@ -591,7 +591,12 @@ fn decode_error_surfaces_after_prior_blocks() {
         });
     let err = result.expect_err("decode error must surface");
     assert!(
-        matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. }),
+        matches!(
+            err.kind(),
+            pbfhogg::ErrorKind::WireFormat {
+                msg: "truncated varint"
+            }
+        ),
         "expected the corrupt blob's wire-format failure, got: {err}"
     );
     assert!(

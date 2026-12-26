@@ -707,8 +707,12 @@ fn an_identical_corrupt_pair_is_skipped_wherever_equal_blobs_may_be() {
             panic!("-j {jobs}: printing every common element decodes the corrupt pair")
         });
         assert!(
-            matches!(refusal.kind(), pbfhogg::ErrorKind::WireFormat { .. })
-                && refusal.blob_index() == Some(4),
+            matches!(
+                refusal.kind(),
+                pbfhogg::ErrorKind::WireFormat {
+                    msg: "varint overflows u64"
+                }
+            ) && refusal.blob_index() == Some(4),
             "-j {jobs}: the corrupt blob 4 must be refused as bad wire format, got {refusal}"
         );
 
@@ -995,6 +999,7 @@ const NODES_ONLY: pbfhogg::TypeFilter = pbfhogg::TypeFilter {
 /// A later refusal belongs to its own side and frame. Diff must still
 /// deliver the earlier lines, and derive must leave its output unpublished.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn unindexed_diff_and_derive_report_later_faults_at_the_cursor() {
     use crate::common::adversarial::{locate_blobs, mutate_blob_payload};
     use crate::common::groups::{Field, block};
@@ -1082,8 +1087,12 @@ fn unindexed_diff_and_derive_report_later_faults_at_the_cursor() {
                     assert!(
                         matches!(
                             (*fault, error.kind()),
-                            ("wire", ErrorKind::WireFormat { .. })
-                                | ("partial", ErrorKind::MissingIndexdata { partial: true, .. })
+                            (
+                                "wire",
+                                ErrorKind::WireFormat {
+                                    msg: "tag has field number 0"
+                                }
+                            ) | ("partial", ErrorKind::MissingIndexdata { partial: true, .. })
                                 | ("kind", ErrorKind::Unsorted { .. })
                         ),
                         "{command} {fault}, direct={direct}: {error}"

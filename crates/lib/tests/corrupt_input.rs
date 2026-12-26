@@ -476,7 +476,9 @@ fn garbage_header() {
     let mut reader = BlobReader::new(Cursor::new(data));
     let err = reader.next().unwrap().unwrap_err();
     match err.kind() {
-        ErrorKind::WireFormat { .. } => {}
+        ErrorKind::WireFormat {
+            msg: "varint overflows u64",
+        } => {}
         other => panic!("expected WireFormat error for garbage header, got {other:?}"),
     }
 }
@@ -723,7 +725,12 @@ fn subset_operations_locate_an_unreadable_leading_header() {
     let assert_located = |what: &str, result: pbfhogg::Result<()>| {
         let err = result.expect_err(what);
         assert!(
-            matches!(err.kind(), ErrorKind::WireFormat { .. }),
+            matches!(
+                err.kind(),
+                ErrorKind::WireFormat {
+                    msg: "truncated varint"
+                }
+            ),
             "{what}: {err:?}"
         );
         assert_eq!(err.source_path(), Some(input.as_path()), "{what}: {err}");

@@ -180,7 +180,7 @@ fn check_route(route: Route) {
             &cell,
             |host| run(route, direct, &input, &output, host),
             |()| pinned_cell::take(&output),
-            |_, _| {
+            || {
                 write_input(route, &input);
                 write_replacement(&replacement);
             },

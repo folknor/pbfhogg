@@ -181,9 +181,10 @@ const HISTORY_CUTOFF: i64 = 250;
 /// 300) over those nodes. Blobs hold 77 records, so objects straddle most
 /// seams and the history path holds blob endings across them. No more than
 /// three blobs in a row share IDs, which multi-extract's simple route reads
-/// together. With `chained`, an object straddles every seam of its blobs, and
-/// each kind has more of them than it reads together: it classifies and
-/// writes each kind in two passes.
+/// together. With `chained`, relations 1 to 40 follow, in two versions each
+/// over those ways, an object straddles every seam of its blobs, and
+/// each kind has more of them than extract's simple route reads together: it
+/// classifies and writes each kind in two passes.
 fn write_history_pbf(path: &Path, chained: bool) {
     use pbfhogg::Compression;
     use pbfhogg::write::{BlockBuilder, HeaderBuilder, Metadata, PbfWriter};
@@ -242,6 +243,24 @@ fn write_history_pbf(path: &Path, chained: bool) {
             );
             in_blob += 1;
             if in_blob >= ways_per_blob && !(chained && version == 2) {
+                flush(&mut bb, &mut in_blob, &mut writer);
+            }
+        }
+    }
+    flush(&mut bb, &mut in_blob, &mut writer);
+    for id in (1..=40_i64).filter(|_| chained) {
+        for (version, timestamp) in [(1, 100), (2, 300)] {
+            bb.add_relation(
+                id,
+                [("type", "site")],
+                &[pbfhogg::write::MemberData {
+                    id: pbfhogg::MemberId::Way(id),
+                    role: "",
+                }],
+                Some(&meta(version, timestamp, true)),
+            );
+            in_blob += 1;
+            if in_blob >= ways_per_blob && version == 1 {
                 flush(&mut bb, &mut in_blob, &mut writer);
             }
         }
@@ -932,12 +951,13 @@ fn locate_and_export_ways(
 
 fn extract(
     i: &Inputs,
+    input: &str,
     out: &Path,
     host: &pbfhogg::host::Host,
     strategy: pbfhogg::subset::ExtractStrategy,
 ) -> pbfhogg::Result<()> {
     pbfhogg::subset::extract(
-        &i.path("base.osm.pbf"),
+        &i.path(input),
         crate::common::out(out.join("out.osm.pbf")),
         &bbox_region("-180,-90,180,90"),
         &pbfhogg::subset::ExtractOptions {
@@ -956,7 +976,28 @@ fn extract_simple(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract(i, out, host, pbfhogg::subset::ExtractStrategy::Simple)
+    extract(
+        i,
+        "base.osm.pbf",
+        out,
+        host,
+        pbfhogg::subset::ExtractStrategy::Simple,
+    )
+}
+
+fn extract_simple_two_phase(
+    i: &Inputs,
+    out: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    extract(
+        i,
+        "chained.osh.pbf",
+        out,
+        host,
+        pbfhogg::subset::ExtractStrategy::Simple,
+    )
 }
 
 fn extract_smart(
@@ -965,7 +1006,13 @@ fn extract_smart(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract(i, out, host, pbfhogg::subset::ExtractStrategy::Smart)
+    extract(
+        i,
+        "base.osm.pbf",
+        out,
+        host,
+        pbfhogg::subset::ExtractStrategy::Smart,
+    )
 }
 
 fn bbox_region(text: &str) -> pbfhogg::subset::Region {
@@ -1636,6 +1683,13 @@ sweeps! {
         extract: "Cleaning and input without indexdata." => [
             light "bbox, simple strategy" => extract_simple
                 shows ["SIMPLE_NODE_FUSED_START"],
+            light "bbox, simple strategy, classify and write passes, IDs shared from blob to blob" => extract_simple_two_phase
+                shows [
+                    "SIMPLE_NODE_CLASSIFY_START", "SIMPLE_NODE_WRITE_START",
+                    "SIMPLE_WAY_CLASSIFY_START", "SIMPLE_WAY_WRITE_START",
+                    "SIMPLE_REL_CLASSIFY_START", "SIMPLE_REL_WRITE_START",
+                    "!SIMPLE_NODE_FUSED_START", "!SIMPLE_WAY_FUSED_START", "!SIMPLE_REL_FUSED_START",
+                ],
             light "bbox, smart strategy" => extract_smart
                 shows ["SMART_PASS2_START"],
             light "polygon with a hole, complete ways" => extract_polygon
@@ -1649,7 +1703,12 @@ sweeps! {
             light "simple, fused, blobs that share IDs read together" => multi_simple_overlapping
                 shows ["MULTI_NODE_FUSED_START", "MULTI_WAY_FUSED_START", "extract_passthrough_demoted_blobs=6"],
             light "simple, classify and write passes, IDs shared from blob to blob" => multi_simple_two_phase
-                shows ["MULTI_NODE_CLASSIFY_START", "MULTI_WAY_CLASSIFY_START"],
+                shows [
+                    "MULTI_NODE_CLASSIFY_START", "MULTI_NODE_WRITE_START",
+                    "MULTI_WAY_CLASSIFY_START", "MULTI_WAY_WRITE_START",
+                    "MULTI_REL_CLASSIFY_START", "MULTI_REL_WRITE_START",
+                    "!MULTI_NODE_FUSED_START", "!MULTI_WAY_FUSED_START", "!MULTI_REL_FUSED_START",
+                ],
             light "complete ways" => multi_complete
                 shows ["MULTI_DEP_EXTRACT_START", "!MULTI_DEP_EXTRA_WAY_SWEEP_START"],
             light "smart" => multi_smart

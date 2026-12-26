@@ -320,6 +320,8 @@ mod tests {
 
     #[test]
     fn unread_columns_leave_classification_and_output_unchanged() {
+        use crate::test_support::BlockFault;
+
         let with_node_tags = |tags: &[u64], info: Option<&[u8]>| {
             let mut d = dense(&[(1, 0, 0), (2, 10, -10)], tags);
             if let Some(info) = info {
@@ -370,23 +372,32 @@ mod tests {
             pass2(well_formed, &selected, &[], true).unwrap()
         );
 
-        for bytes in [malformed, incomplete_runs] {
+        for (bytes, fault) in [
+            (malformed, BlockFault::StringIndex(3)),
+            (
+                incomplete_runs,
+                BlockFault::Wire(
+                    "dense keys_vals describes a different number of nodes than the id array",
+                ),
+            ),
+        ] {
             let full = PrimitiveBlock::from_vec(bytes.clone()).unwrap_err();
             let classify = classify(&bytes, "n/k=v", false).map(drop).unwrap_err();
             let output = pass2(bytes, &selected, &refs, false).unwrap_err();
-            for err in [classify, output] {
-                assert_eq!(
-                    std::mem::discriminant(err.kind()),
-                    std::mem::discriminant(full.kind())
-                );
+            for err in [full, classify, output] {
+                assert_eq!(BlockFault::of(&err), fault, "{err}");
             }
         }
         let full = PrimitiveBlock::from_vec(broken_info.clone()).unwrap_err();
-        let err = pass2(broken_info, &nodes, &[], false).unwrap_err();
-        assert_eq!(
-            std::mem::discriminant(err.kind()),
-            std::mem::discriminant(full.kind())
-        );
+        let output = pass2(broken_info, &nodes, &[], false).unwrap_err();
+        for err in [full, output] {
+            crate::test_support::assert_err_kind!(
+                Err::<(), _>(err),
+                crate::ErrorKind::WireFormat {
+                    msg: "length-delimited field extends past end"
+                }
+            );
+        }
     }
 
     #[test]
@@ -426,10 +437,14 @@ mod tests {
         );
         let full = PrimitiveBlock::from_vec(bad.clone()).unwrap_err();
         let output = pass2(bad, &checked, &[], false).unwrap_err();
-        assert_eq!(
-            std::mem::discriminant(output.kind()),
-            std::mem::discriminant(full.kind())
-        );
+        for err in [full, output] {
+            crate::test_support::assert_err_kind!(
+                Err::<(), _>(err),
+                crate::ErrorKind::WireFormat {
+                    msg: "truncated varint"
+                }
+            );
+        }
     }
 
     #[test]
@@ -470,7 +485,9 @@ mod tests {
         field_bytes(&mut broken_tags, 10, &[0x80]);
         crate::test_support::assert_err_kind!(
             pass2(input(broken_tags), &Classified::default(), &[1], true),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat {
+                msg: "packed varint array ends mid-varint"
+            },
             "stripped tag columns still require complete varint framing"
         );
     }

@@ -608,7 +608,9 @@ mod tests {
         let block = block_of(&field(3, &way));
         crate::test_support::assert_err_kind!(
             merge_repeated_metadata(&block),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "length-delimited field extends past end"
+            }
         );
     }
 
@@ -639,7 +641,9 @@ mod tests {
         let dense = [field(1, &[0x02, 0x02]), field(5, &a), field(5, &b)].concat();
         crate::test_support::assert_err_kind!(
             merge_repeated_metadata(&block_of(&field(2, &dense))),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "packed varint array ends mid-varint"
+            }
         );
     }
 

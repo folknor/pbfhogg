@@ -20,7 +20,7 @@
 //! `diff` writes to a caller's `Write`, so a run refused at a later open
 //! may already have written text; what it owes is the typed refusal.
 
-use crate::pinned_cell::{self, Cell, Judged};
+use crate::pinned_cell::{self, Arm, Cell, Judged};
 use crate::reopen_cell;
 
 use std::path::{Path, PathBuf};
@@ -250,7 +250,7 @@ fn check_target(route: Route, target: Side) {
             std::fs::remove_file(&swapped).expect("remove swapped input");
             expected
         },
-        |_, _| {
+        || {
             write_input(input, route, target, false);
             write_input(&replacement, route, target, true);
         },
@@ -409,7 +409,7 @@ fn a_repeated_input_is_one_pin() {
                     );
                     expected
                 },
-                |_, _| {
+                || {
                     write_input(input, route, Side::Old, false);
                     write_input(&replacement, route, Side::Old, true);
                 },
@@ -417,7 +417,7 @@ fn a_repeated_input_is_one_pin() {
                     // The caller-pin arm replaced the path before the call.
                     // Both arguments have the same path, but the path argument
                     // must open the replacement, through its own pin.
-                    if step.after == 0 {
+                    if step.arm == Arm::ReplacedBeforeTheCall {
                         return run(
                             route,
                             InputSource::Pinned(step.pin),
@@ -439,7 +439,7 @@ fn a_repeated_input_is_one_pin() {
                 },
                 |expected, (), step, judged| {
                     if let Judged::Unaffected(out) = judged {
-                        if step.after == 0 {
+                        if step.arm == Arm::ReplacedBeforeTheCall {
                             assert!(
                                 !out.contains("created: 0, modified: 0, deleted: 0"),
                                 "{}: the path must read the replacement: {out}",

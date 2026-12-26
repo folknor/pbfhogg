@@ -965,7 +965,7 @@ mod tests {
                 &p,
                 &mut Vec::new()
             ),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("node-location array that is truncated")
         );
         let short = packed(&[5]);
         crate::test_support::assert_err_kind!(
@@ -977,7 +977,7 @@ mod tests {
                 &p,
                 &mut Vec::new()
             ),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("node-location array that is truncated")
         );
         let long = packed(&[5, 6, 7]);
         crate::test_support::assert_err_kind!(
@@ -989,7 +989,7 @@ mod tests {
                 &p,
                 &mut Vec::new()
             ),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("node-location array that is truncated")
         );
     }
 
@@ -1004,15 +1004,15 @@ mod tests {
         let d = CoordFraming::DEFAULT;
         crate::test_support::assert_err_kind!(
             evaluate_way(&refs, &lats, &[], d, &p, &mut Vec::new()),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("node-location array that is truncated")
         );
         crate::test_support::assert_err_kind!(
             evaluate_way(&refs, &lats, &short, d, &p, &mut Vec::new()),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("node-location array that is truncated")
         );
         crate::test_support::assert_err_kind!(
             evaluate_way(&refs, &lats, &[0x80], d, &p, &mut Vec::new()),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("node-location array that is truncated")
         );
         assert!(evaluate_way(&refs, &lats, &lats, d, &p, &mut Vec::new()).is_ok());
 
@@ -1020,7 +1020,7 @@ mod tests {
         let wild = packed(&[5, i64::from(i32::MAX) * 1000]);
         crate::test_support::assert_err_kind!(
             evaluate_way(&refs, &wild, &lats, d, &p, &mut Vec::new()),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")
         );
     }
 
@@ -1036,7 +1036,9 @@ mod tests {
                 &p,
                 &mut Vec::new()
             ),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "way refs array holds a truncated or overlong varint"
+            }
         );
     }
 }

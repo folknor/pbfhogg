@@ -1022,10 +1022,13 @@ fn blobs_the_reader_refuses_are_refused() {
     let honest_way = block_with(&[b""], &way_group(false));
     // (what, node block, way block, honest twin of the malformed block)
     type Case = (&'static str, Vec<u8>, Vec<u8>, Vec<u8>);
-    let wire = |kind: &pbfhogg::ErrorKind| matches!(kind, pbfhogg::ErrorKind::WireFormat { .. });
-    let utf8 =
-        |kind: &pbfhogg::ErrorKind| matches!(kind, pbfhogg::ErrorKind::StringtableUtf8 { .. });
-    let expected: [&dyn Fn(&pbfhogg::ErrorKind) -> bool; 4] = [&wire, &wire, &wire, &utf8];
+    // The message of each wire-format refusal; the last is another kind.
+    let expected = [
+        Some("way has mismatched keys/vals tag array lengths"),
+        Some("truncated varint"),
+        Some("dense denseinfo array length does not match the id array"),
+        None,
+    ];
     let cases: [Case; 4] = [
         (
             "way keys without vals",
@@ -1075,7 +1078,14 @@ fn blobs_the_reader_refuses_are_refused() {
             write(&path, &[nodes.clone(), ways.clone()]);
             let err = check_way_locations(&path, &opts(false, None), &crate::common::test_host())
                 .expect_err(what);
-            assert!(expected(err.kind()), "{what}, {how}: {err}");
+            assert!(
+                match (err.kind(), expected) {
+                    (pbfhogg::ErrorKind::WireFormat { msg }, Some(expected)) => *msg == expected,
+                    (pbfhogg::ErrorKind::StringtableUtf8 { .. }, None) => true,
+                    _ => false,
+                },
+                "{what}, {how}: {err}"
+            );
         }
     }
 }
@@ -1129,11 +1139,10 @@ fn a_way_claim_over_two_foreign_kinds_names_the_same_witness_in_any_order() {
 
 /// A blob claiming ways is validated by the first pass that reads it, before
 /// its kind claim is judged and before any raw scan of it, with or without
-/// agreement. The fixture holds a node beside a way with an unpaired tag key
-/// and two refs but one coordinate: a raw scan would refuse the coordinates,
-/// and judging the claim first would stop the check. Both modes give the
-/// reader's own verdict, the tag error it meets first. The agreement pass
-/// once judged the claim on its raw scan.
+/// agreement. The fixture holds a node beside a way with an unpaired tag key:
+/// a raw scan of refs and coordinates would not see the key, and judging the
+/// claim first would stop the check. Both modes give the reader's own verdict.
+/// The agreement pass once judged the claim on its raw scan.
 #[test]
 fn a_lying_way_blob_the_reader_refuses_is_refused_in_both_modes() {
     let dir = crate::common::test_scratch();
@@ -1153,7 +1162,7 @@ fn a_lying_way_blob_the_reader_refuses_is_refused_in_both_modes() {
     let mut way = Vec::new();
     pb_int(1, 5, &mut way);
     pb_len(2, &[1], &mut way);
-    pb_packed_deltas(8, &[1, 2], &mut way);
+    pb_packed_deltas(8, &[1], &mut way);
     pb_packed_deltas(9, &[0], &mut way);
     pb_packed_deltas(10, &[0], &mut way);
     let mut way_group = Vec::new();
@@ -1168,8 +1177,12 @@ fn a_lying_way_blob_the_reader_refuses_is_refused_in_both_modes() {
         let err = check_way_locations(&path, &opts(agreement, None), &crate::common::test_host())
             .expect_err("the reader's refusal comes before the claim");
         assert!(
-            matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. })
-                && err.to_string().contains("keys/vals"),
+            matches!(
+                err.kind(),
+                pbfhogg::ErrorKind::WireFormat {
+                    msg: "way has mismatched keys/vals tag array lengths"
+                }
+            ),
             "agreement {agreement}: {err}"
         );
         assert_eq!(err.blob_index(), Some(2), "agreement {agreement}");

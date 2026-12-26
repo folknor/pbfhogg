@@ -4594,10 +4594,13 @@ mod selected_tag_tests {
                 ..Group::default()
             }],
         );
+        // Each record has two faults, and either may be the one reported.
         crate::test_support::assert_err_kind!(
             check(bytes.clone(), Node, None, true),
             crate::ErrorKind::WireFormat {
-                msg: "truncated varint",
+                msg: "truncated varint"
+                    | "tag string index exceeds uint32"
+                    | "dense tag string index exceeds int32",
             },
         );
 
@@ -4787,7 +4790,7 @@ mod strict_validation_tests {
         let max = crate::read::wire::MAX_BLOCK_BYTES;
         let err = PrimitiveBlock::from_vec(padded_block(max + 1)).unwrap_err();
         assert!(
-            matches!(err.kind(), crate::ErrorKind::WireFormat { .. }),
+            matches!(err.kind(), crate::ErrorKind::WireFormat { msg } if msg.contains("exceeds the decoder's 256 MiB representation limit")),
             "{err}"
         );
         let block = PrimitiveBlock::from_vec(padded_block(max)).unwrap();
@@ -4947,7 +4950,9 @@ mod strict_validation_tests {
 
         crate::test_support::assert_err_kind!(
             PrimitiveBlock::from_vec(block_with_groups(&[dense_group(4, 4, 3)])),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat {
+                msg: "dense group has mismatched id/lat/lon array lengths"
+            },
             "a short lon array must be rejected"
         );
     }
@@ -5165,7 +5170,9 @@ mod strict_validation_tests {
             group.extend_from_slice(&len_field(field, &truncated));
             crate::test_support::assert_err_kind!(
                 PrimitiveBlock::from_vec(block_with_groups(&[group])),
-                crate::ErrorKind::WireFormat { .. },
+                crate::ErrorKind::WireFormat {
+                    msg: "length-delimited field extends past end"
+                },
                 "field {field}: a malformed element sub-message must be rejected"
             );
         }
@@ -5370,7 +5377,12 @@ mod strict_validation_tests {
             .find_map(std::result::Result::err)
             .expect("a truncated Info must be refused");
         assert!(
-            matches!(err.kind(), crate::ErrorKind::WireFormat { .. }),
+            matches!(
+                err.kind(),
+                crate::ErrorKind::WireFormat {
+                    msg: "truncated varint"
+                }
+            ),
             "got: {err}"
         );
     }
@@ -5480,50 +5492,80 @@ mod strict_validation_tests {
         }
     }
 
+    /// Each fixture has one fault, and both the full construction and a
+    /// selection that keeps the element name that one. Comparing the two alone
+    /// would also pass where both met some other fault of the fixture first.
     #[test]
-    fn selected_fields_preserve_error_kinds_for_malformed_tags_and_metadata() {
+    fn selected_fields_name_the_fault_of_malformed_tags_and_metadata() {
+        use crate::test_support::BlockFault::{self, StringIndex, Wire};
+
         let out_of_bounds = 63;
-        let mut oversized = Vec::new();
+        let not_in_table = StringIndex(63);
+        // An empty run, then one whose key is too wide.
+        let mut oversized = vec![0];
         varint(1 << 31, &mut oversized);
+        oversized.extend_from_slice(&[1, 0]);
+        let runs = Wire("dense keys_vals describes a different number of nodes than the id array");
+        let no_value = Wire("dense keys_vals ends with a key that has no value");
         let dense_tags = [
-            vec![1, 1, 0],    // Too few runs.
-            vec![0, 0, 0],    // Too many runs.
-            vec![0, 1],       // Key without a value.
-            vec![0, 0x80],    // Incomplete key.
-            vec![0, 1, 0x80], // Incomplete value.
-            vec![0, out_of_bounds, 0],
-            vec![0, 1, out_of_bounds],
-            oversized,
+            (vec![1, 1, 0], runs), // Too few.
+            (vec![0, 0, 0], runs), // Too many.
+            (vec![0, 1], no_value),
+            (vec![0, 0x80], Wire("truncated varint")), // Incomplete key.
+            (vec![0, 1, 0x80], Wire("truncated varint")), // Incomplete value.
+            (vec![0, out_of_bounds, 1, 0], not_in_table),
+            (vec![0, 1, out_of_bounds, 0], not_in_table),
+            (oversized, Wire("dense tag string index exceeds int32")),
         ];
         let mut malformed = dense_tags
             .iter()
-            .map(|tags| dense_group_with(2, tags, None))
+            .map(|(tags, fault)| (dense_group_with(2, tags, None), *fault))
             .collect::<Vec<_>>();
-        malformed.push(dense_group_with(2, &[], Some(&[0x0a, 0x05, 0x02])));
+        malformed.push((
+            dense_group_with(2, &[], Some(&[0x0a, 0x05, 0x02])),
+            Wire("length-delimited field extends past end"),
+        ));
         for field in 1..=6 {
-            malformed.push(dense_group_with(2, &[], Some(&packed(field, 1))));
-            malformed.push(dense_group_with(2, &[], Some(&len_field(field, &[0x80]))));
+            malformed.push((
+                dense_group_with(2, &[], Some(&packed(field, 1))),
+                Wire(if field == 6 {
+                    "dense denseinfo visible array length does not match the id array"
+                } else {
+                    "dense denseinfo array length does not match the id array"
+                }),
+            ));
+            malformed.push((
+                dense_group_with(2, &[], Some(&len_field(field, &[0x80]))),
+                Wire("packed varint array ends mid-varint"),
+            ));
         }
         for field in [1, 3, 4] {
             let mut oversized = Vec::new();
             varint(1 << 32, &mut oversized);
-            for rest in [
-                len_field(4, &[0x08]),
-                [len_field(2, &[out_of_bounds]), packed(3, 1)].concat(),
-                [packed(2, 1), len_field(3, &oversized)].concat(),
+            for (rest, fault) in [
+                (len_field(4, &[0x08]), Wire("truncated varint")),
+                (
+                    [len_field(2, &[out_of_bounds]), packed(3, 1)].concat(),
+                    not_in_table,
+                ),
+                (
+                    [packed(2, 1), len_field(3, &oversized)].concat(),
+                    Wire("tag string index exceeds uint32"),
+                ),
             ] {
-                malformed.push(len_field(field, &[required_fields(field), rest].concat()));
+                malformed.push((
+                    len_field(field, &[required_fields(field), rest].concat()),
+                    fault,
+                ));
             }
         }
-        for group in malformed {
+        for (group, fault) in malformed {
             let input = block_with_groups(&[group]);
             let full = PrimitiveBlock::from_vec(input.clone()).unwrap_err();
             let selected = selected_validation(input).unwrap_err();
-            assert_eq!(
-                std::mem::discriminant(full.kind()),
-                std::mem::discriminant(selected.kind()),
-                "{full} vs {selected}"
-            );
+            for err in [full, selected] {
+                assert_eq!(BlockFault::of(&err), fault, "{err}");
+            }
         }
     }
 
@@ -5639,13 +5681,13 @@ mod strict_validation_tests {
             .unwrap_or_default()
     }
 
-    /// Construction refuses `buffer` with the wire-format error, the
+    /// Construction refuses `buffer` with the wire-format error `cause`, the
     /// public contract the consumer panics below stand behind.
-    fn refused_at_construction(buffer: &[u8]) {
+    fn refused_at_construction(buffer: &[u8], cause: &str) {
         crate::test_support::assert_err_kind!(
             PrimitiveBlock::from_vec(buffer.to_vec()),
-            crate::ErrorKind::WireFormat { .. },
-            "construction must refuse the fixture"
+            crate::ErrorKind::WireFormat { msg } if *msg == cause,
+            "construction must refuse the fixture for its fault: {cause}"
         );
     }
 
@@ -5663,6 +5705,7 @@ mod strict_validation_tests {
     /// field inside `DenseNodes`) and `WireDenseInfo::parse` (a truncated
     /// field inside `denseinfo`).
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn consumers_panic_on_bytes_construction_would_refuse() {
         // A length-delimited field 1 declaring 5 bytes and supplying 1.
         let truncated_field = [0x0au8, 0x05, 0x02];
@@ -5672,14 +5715,19 @@ mod strict_validation_tests {
         let bad_dense_nodes = len_field(2, &truncated_field);
         let bad_dense_info = dense_group_with(1, &[], Some(&truncated_field));
 
+        let truncated = "length-delimited field extends past end";
         let dense_cases = [
-            (repeated_dense, "PrimitiveGroup.dense"),
-            (bad_dense_nodes, "DenseNodes"),
-            (bad_dense_info.clone(), "DenseInfo"),
+            (
+                repeated_dense,
+                "PrimitiveGroup.dense",
+                crate::read::wire::DUP_GROUP_DENSE,
+            ),
+            (bad_dense_nodes, "DenseNodes", truncated),
+            (bad_dense_info.clone(), "DenseInfo", truncated),
         ];
-        for (group, what) in dense_cases {
+        for (group, what, cause) in dense_cases {
             let buffer = block_with_groups(&[group]);
-            refused_at_construction(&buffer);
+            refused_at_construction(&buffer, cause);
             let expected = format!("{what} failed to parse after PrimitiveBlock construction");
 
             let block = unvalidated_block(buffer.clone());
@@ -5732,14 +5780,24 @@ mod strict_validation_tests {
         // cut short, a value varint cut short, and a final key with no value.
         // `DenseNodeIter` walks the same varints per node; it used to end the
         // node's tags early.
-        let keys_vals_cases: [(&[u8], usize, &str); 3] = [
-            (&[0x81], 1, "DenseNodes keys_vals key"),
-            (&[0x01, 0x81], 1, "DenseNodes keys_vals value"),
-            (&[0x01, 0x01, 0x00, 0x02], 2, "DenseNodes keys_vals value"),
+        let keys_vals_cases: [(&[u8], usize, &str, &str); 3] = [
+            (&[0x81], 1, "DenseNodes keys_vals key", "truncated varint"),
+            (
+                &[0x01, 0x81],
+                1,
+                "DenseNodes keys_vals value",
+                "truncated varint",
+            ),
+            (
+                &[0x01, 0x01, 0x00, 0x02],
+                2,
+                "DenseNodes keys_vals value",
+                "dense keys_vals ends with a key that has no value",
+            ),
         ];
-        for (keys_vals, nodes, what) in keys_vals_cases {
+        for (keys_vals, nodes, what, cause) in keys_vals_cases {
             let buffer = block_with_groups(&[dense_group_with(nodes, keys_vals, None)]);
-            refused_at_construction(&buffer);
+            refused_at_construction(&buffer, cause);
             let expected = format!("{what} failed to parse after PrimitiveBlock construction");
             for skip_metadata in [false, true] {
                 let block = unvalidated_block(buffer.clone());
@@ -5764,7 +5822,7 @@ mod strict_validation_tests {
             let mut group = len_field(field, &required_fields(field));
             group.extend_from_slice(&len_field(field, &truncated_element));
             let buffer = block_with_groups(&[group]);
-            refused_at_construction(&buffer);
+            refused_at_construction(&buffer, truncated);
             let expected = format!("{what} failed to parse after PrimitiveBlock construction");
 
             let block = unvalidated_block(buffer.clone());
@@ -5895,7 +5953,9 @@ mod strict_validation_tests {
         way.extend_from_slice(&len_field(8, &[0x02, 0x02, 0x82]));
         crate::test_support::assert_err_kind!(
             PrimitiveBlock::from_vec(block_with_groups(&[len_field(3, &way)])),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat {
+                msg: "packed varint array ends mid-varint"
+            },
             "a refs array ending mid-varint must be rejected"
         );
 
@@ -5946,7 +6006,9 @@ mod strict_validation_tests {
 
         crate::test_support::assert_err_kind!(
             PrimitiveBlock::from_vec(build(3, 2, 2)),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat {
+                msg: "way has a node-location count that disagrees with its node-reference count"
+            },
             "coordinates that do not cover every node ref must be rejected"
         );
     }
@@ -5978,7 +6040,9 @@ mod strict_validation_tests {
 
         crate::test_support::assert_err_kind!(
             PrimitiveBlock::from_vec(build(3, 2, 3)),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat {
+                msg: "relation has mismatched roles_sid/memids/types member array lengths"
+            },
             "a short memids array must be rejected"
         );
     }
@@ -5994,7 +6058,9 @@ mod strict_validation_tests {
         node.extend_from_slice(&bad_info);
         crate::test_support::assert_err_kind!(
             PrimitiveBlock::from_vec(block_with_groups(&[len_field(1, &node)])),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat {
+                msg: "truncated varint"
+            },
             "a truncated Info sub-message must be rejected"
         );
 
@@ -6006,14 +6072,23 @@ mod strict_validation_tests {
 
         // A malformed Info followed by a valid one: the element parser used to
         // keep only the last, so validation saw the valid one and the
-        // malformed one went unchecked. Two data-bearing Infos are refused.
+        // malformed one went unchecked. Two data-bearing Infos are refused, so
+        // this node has two faults, and either may be the one that is named.
         let mut shadowed = required_fields(1);
         shadowed.extend_from_slice(&bad_info);
         shadowed.extend_from_slice(&len_field(4, &[0x08, 0x01]));
         crate::test_support::assert_err_kind!(
             PrimitiveBlock::from_vec(block_with_groups(&[len_field(1, &shadowed)])),
-            crate::ErrorKind::WireFormat { .. },
+            crate::ErrorKind::WireFormat { msg }
+                if *msg == "truncated varint" || msg.contains("Node.info appears twice"),
             "a malformed Info shadowed by a later valid one must be rejected"
+        );
+        let mut twice = good;
+        twice.extend_from_slice(&len_field(4, &[0x08, 0x01]));
+        crate::test_support::assert_err_kind!(
+            PrimitiveBlock::from_vec(block_with_groups(&[len_field(1, &twice)])),
+            crate::ErrorKind::WireFormat { msg } if msg.contains("Node.info appears twice"),
+            "two valid Infos must be rejected"
         );
     }
 
@@ -6323,35 +6398,41 @@ mod strict_validation_tests {
             block.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
             let block = PrimitiveBlock::from_vec(block)
                 .expect("coordinate values are not validated at construction");
-            // The refusal is the wire-format one, not any error.
-            fn wire_refused<T>(result: &crate::Result<T>) -> bool {
-                matches!(result, Err(e) if matches!(e.kind(), crate::ErrorKind::WireFormat { .. }))
+            // The refusal is that the value does not fit `unit`, not any error.
+            fn refused<T>(result: &crate::Result<T>, unit: &str) -> bool {
+                matches!(result, Err(e) if matches!(
+                    e.kind(),
+                    crate::ErrorKind::WireFormat { msg }
+                        if msg.contains(&format!("does not fit in an {unit}"))
+                ))
             }
+            let nano = "i64 nanodegree";
+            let e7 = "i32 decimicrodegree";
             let mut seen = 0;
             let exact = i128::from(i64::MAX) + 100;
             for element in block.elements() {
-                let (checked, e7, exact_lat) = match element {
+                let (past_nano, past_e7, exact_lat) = match element {
                     super::Element::Node(node) => (
-                        wire_refused(&node.nano_lat()),
-                        wire_refused(&node.decimicro_lat()),
+                        refused(&node.nano_lat(), nano),
+                        refused(&node.decimicro_lat(), e7),
                         node.nano_lat_exact(),
                     ),
                     super::Element::DenseNode(node) => (
-                        wire_refused(&node.nano_lat()),
-                        wire_refused(&node.decimicro_lat()),
+                        refused(&node.nano_lat(), nano),
+                        refused(&node.decimicro_lat(), e7),
                         node.nano_lat_exact(),
                     ),
                     super::Element::Way(way) => {
                         let loc = way.node_locations().next().expect("one way location");
                         (
-                            wire_refused(&loc.nano_lat()),
-                            wire_refused(&loc.decimicro_lat()),
+                            refused(&loc.nano_lat(), nano),
+                            refused(&loc.decimicro_lat(), e7),
                             loc.nano_lat_exact(),
                         )
                     }
                     super::Element::Relation(_) => continue,
                 };
-                assert!(checked && e7, "the checked accessors refuse");
+                assert!(past_nano && past_e7, "the checked accessors refuse");
                 assert_eq!(exact_lat, exact);
                 seen += 1;
             }
@@ -6567,7 +6648,9 @@ mod header_wire_type_tests {
         // Field 32 with invalid wire type 7 (87 02 00) is refused, not 0.
         crate::test_support::assert_err_kind!(
             WireHeaderBlock::parse(&[0x87, 0x02, 0x00]),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat {
+                msg: "unknown wire type"
+            }
         );
 
         // A varint on a string field (writingprogram, 16) and on the bbox

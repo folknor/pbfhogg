@@ -144,14 +144,25 @@ Tests go where they couple least.
   file with the cell's exact list and the path pin must refuse its
   first open. That arm catches a run that pins the path afresh on the
   step's own host, which the matrix cannot see on a one-open route.
+  Last, a direct cell whose list owes a direct open runs a refusal
+  arm: the fault plan (`FaultPlan::arm_direct_refusal`) answers every
+  direct open of the target with `EINVAL`, as a file system without
+  direct I/O does, in place of the open call alone, so
+  `crate::direct_io` judges the refusal as it judges a real one. The
+  run must have opened the target as its list says up to the first
+  direct open and no further, ask for one direct open, publish nothing
+  and return the `direct-io` platform refusal with the input's path in
+  it. That holds the refusal to end every such operation, without a
+  buffered retry. The unit tests in `direct_io.rs` put a refusal of the
+  kernel's own (`O_DIRECT` on a FIFO) through the same judgement.
   Hand-rolled caller-pin cells remain only for what the arm cannot
   express: `diff` and `derive` with a caller pin against the same path
-  (pinned afresh, so a different file), the `check` index and refs
-  entries and the public `select_parents` entry, which no driver cell
-  runs; these run buffered only. On Unix the driver's one skip is a typed `direct-io`
-  setup refusal of the reference on a cell whose list owes a direct
-  open, through `common::direct_io_unavailable`; it ends that cell, not
-  the test. Off Unix it skips the matrix after the reference, which
+  (pinned afresh, so a different file); these run buffered only. On
+  Unix the driver skips only on a typed `direct-io` setup refusal of the
+  reference, or of the caller-pin arm, on a cell whose list owes a direct
+  open, through `common::direct_io_unavailable`; it ends that cell or
+  that arm, not the test. The refusal arm itself never skips, but a host
+  that refuses the reference never reaches it. Off Unix it skips the matrix after the reference, which
   needs file identity verification. Its own cells, over a toy command,
   show a reference that opens less than declared, a matrix run through
   a fresh pin on another host, a one-open run that pins the path
@@ -586,7 +597,12 @@ assert an exact status wherever they expect a failure. A library or unit
 test that asserts only `is_err()` would still pass on a panic, so the
 source-policy rule `any_error` (`crates/source-policy/src/rules/any_error.rs`)
 forbids that shape and its kin in test code unless a
-`// any-error-deliberate: <reason>` marker binds to the site; crates whose
+`// any-error-deliberate: <reason>` marker binds to the site, and with them a
+`WireFormat` pattern that does not name the message: every malformed message is
+refused with that kind, so a fixture refused for another fault than its own
+passes a test of the kind alone. Name the message the test is about; where a
+fixture has several faults, accept each of theirs, since which one is reported
+is not promised; crates whose
 errors name their cause only in text assert it with
 `pbfhogg_test_scratch::refused` and, for a caught unwind, `unwound`); the `no-debug-only-invariants` textlint
 enforces ADR-0021, so a production debug-only check exists only on a line

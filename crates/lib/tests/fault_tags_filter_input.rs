@@ -225,7 +225,7 @@ fn check_route(route: Route, expected_opens: u64) {
                 }
                 pinned_cell::take(&output)
             },
-            |_, _| {
+            || {
                 write_input(&input, route);
                 write_replacement(&replacement);
             },

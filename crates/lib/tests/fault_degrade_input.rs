@@ -26,7 +26,7 @@
 //! changes the output header) and other elements (a walk of it changes the
 //! output).
 
-use crate::pinned_cell::{self, Cell, Judged};
+use crate::pinned_cell::{self, Arm, Cell, Judged};
 
 use std::path::Path;
 
@@ -393,7 +393,7 @@ fn check_decode_route(route: Route) {
                 &cell,
                 |host| run(route, &input, out(&reference), host),
                 |()| reference_bytes(route, &reference),
-                |_, _| {
+                || {
                     write_input(&input, route);
                     write_replacement(&replacement);
                     if existing {
@@ -474,7 +474,7 @@ fn check_passthrough_route(route: Route) {
                 );
                 bytes
             },
-            |_, _| {
+            || {
                 write_input(&input, route);
                 write_replacement(&replacement);
             },
@@ -483,7 +483,11 @@ fn check_passthrough_route(route: Route) {
                 // Only the caller-pin arm (replaced before the call) can
                 // refuse: after the one open nothing opens again.
                 if matches!(judged, Judged::Refused) {
-                    assert_eq!(step.after, 0, "{}: the one open is the last", step.what);
+                    assert!(
+                        !matches!(step.arm, Arm::ReplacedAfter(_)),
+                        "{}: the one open is the last",
+                        step.what
+                    );
                     assert!(
                         !output.exists(),
                         "{}: a refused run must publish nothing",

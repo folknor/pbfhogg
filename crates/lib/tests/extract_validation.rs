@@ -195,7 +195,12 @@ fn extract_refuses_malformed_retained_fields() {
             })
             .expect_err("full decode or retained field resolution must refuse the fixture");
         match (block, full.kind()) {
-            (1, ErrorKind::WireFormat { .. }) => {}
+            (
+                1,
+                ErrorKind::WireFormat {
+                    msg: "truncated varint",
+                },
+            ) => {}
             (0 | 2, ErrorKind::StringtableIndexOutOfBounds { index: 127 }) => {}
             _ => panic!(
                 "unexpected full-decoder error for block {block}: {}",

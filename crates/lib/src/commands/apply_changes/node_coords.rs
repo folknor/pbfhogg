@@ -196,7 +196,12 @@ mod tests {
         #[allow(clippy::cast_sign_loss)]
         let minus_100 = (-100_i64) as u64;
         assert_eq!(at(minus_100).unwrap(), vec![(1, -3, -4)]);
-        crate::test_support::assert_err_kind!(at(1 << 31), crate::ErrorKind::WireFormat { .. });
+        crate::test_support::assert_err_kind!(
+            at(1 << 31),
+            crate::ErrorKind::WireFormat {
+                msg: "PrimitiveBlock.granularity exceeds int32"
+            }
+        );
     }
 
     #[test]
@@ -205,7 +210,7 @@ mod tests {
         len_delimited(1, &plain(1, i64::from(i32::MAX) + 1, 0), &mut group);
         crate::test_support::assert_err_kind!(
             extract(&block(&[group], None)),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")
         );
     }
 
@@ -231,7 +236,7 @@ mod tests {
         len_delimited(2, &body, &mut group);
         crate::test_support::assert_err_kind!(
             extract(&block(&[group], None)),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")
         );
     }
 }

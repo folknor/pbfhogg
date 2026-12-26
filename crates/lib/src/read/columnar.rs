@@ -269,7 +269,7 @@ mod tests {
         let mut columns = DenseNodeColumns::new();
         crate::test_support::assert_err_kind!(
             columns.decode_append(&dense, 100, 0, 0),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")
         );
     }
 
@@ -356,7 +356,7 @@ mod tests {
                     None => {
                         crate::test_support::assert_err_kind!(
                             got,
-                            crate::ErrorKind::WireFormat { .. },
+                            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree"),
                             "{axis} {granularity} {offset} {values:?}"
                         );
                     }
@@ -381,7 +381,7 @@ mod tests {
         let mut columns = DenseNodeColumns::new();
         crate::test_support::assert_err_kind!(
             columns.decode_append(&dense, 100, 100, 100),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")
         );
         let mut columns = DenseNodeColumns::new();
         columns

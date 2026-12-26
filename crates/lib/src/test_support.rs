@@ -141,6 +141,28 @@ macro_rules! assert_err_kind {
 }
 pub(crate) use assert_err_kind;
 
+/// The fault a block was refused for, as a value: a table of malformed blocks
+/// holds one a row, and the paths that refuse the block are each compared
+/// with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockFault {
+    /// `ErrorKind::WireFormat` with this message.
+    Wire(&'static str),
+    /// `ErrorKind::StringtableIndexOutOfBounds` with this index.
+    StringIndex(usize),
+}
+
+impl BlockFault {
+    /// The fault `err` reports; any other kind fails the test.
+    pub(crate) fn of(err: &crate::Error) -> Self {
+        match err.kind() {
+            crate::ErrorKind::WireFormat { msg } => Self::Wire(msg),
+            crate::ErrorKind::StringtableIndexOutOfBounds { index } => Self::StringIndex(*index),
+            other => panic!("not a fault of a block: {other:?}: {err}"),
+        }
+    }
+}
+
 /// The text of a caught panic's payload, `None` for a payload that is not a
 /// string. A test that catches an unwind compares it with the panic it
 /// injected, so a different panic (a fixture's `expect`, a broken

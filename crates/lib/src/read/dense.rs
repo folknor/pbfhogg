@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(dense_milli_claim(Some(7), 0, 1).unwrap().unwrap(), 7);
         crate::test_support::assert_err_kind!(
             dense_milli_claim(Some(i64::MAX), 0, 1000).unwrap(),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("overflows i64 milliseconds")
         );
     }
 

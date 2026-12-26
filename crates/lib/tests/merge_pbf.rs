@@ -910,7 +910,12 @@ fn a_blob_corrupted_between_passes_is_located() {
         std::fs::write(&target, bytes).expect("corrupt B");
     });
     assert!(
-        matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. }),
+        matches!(
+            err.kind(),
+            pbfhogg::ErrorKind::WireFormat {
+                msg: "varint overflows u64"
+            }
+        ),
         "expected the Blob decode failure, got {}",
         err.report()
     );
@@ -1083,7 +1088,12 @@ fn a_failed_overlap_run_ends_the_pipeline_with_its_own_error() {
     .err()
     .unwrap_or_else(|| panic!("a corrupt overlap blob must fail the merge"));
     assert!(
-        matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. }),
+        matches!(
+            err.kind(),
+            pbfhogg::ErrorKind::WireFormat {
+                msg: "varint overflows u64"
+            }
+        ),
         "expected the Blob decode failure, got {}",
         err.report()
     );

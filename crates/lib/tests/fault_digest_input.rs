@@ -13,7 +13,7 @@
 //!
 //! The replacement carries other IDs, so a digest of it differs.
 
-use crate::pinned_cell::{self, Cell, Judged};
+use crate::pinned_cell::{self, Arm, Cell, Judged};
 
 use std::path::Path;
 
@@ -82,7 +82,7 @@ fn digest_opens_its_input_once() {
                 assert_eq!(digest, expected, "{}", cell.what());
                 digest
             },
-            |_, _| {
+            || {
                 write_input(&input);
                 write_replacement(&replacement);
             },
@@ -91,7 +91,11 @@ fn digest_opens_its_input_once() {
                 // Only the caller-pin arm (replaced before the call) can
                 // refuse: after its one open nothing opens again.
                 let Judged::Unaffected(digest) = judged else {
-                    assert_eq!(step.after, 0, "{}: the one open is the last", step.what);
+                    assert!(
+                        !matches!(step.arm, Arm::ReplacedAfter(_)),
+                        "{}: the one open is the last",
+                        step.what
+                    );
                     return;
                 };
                 assert_eq!(

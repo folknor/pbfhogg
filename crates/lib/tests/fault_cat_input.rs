@@ -21,7 +21,7 @@
 //! Also here: a path given twice shares one pin, the descriptors a run asks
 //! its host for, and a FIFO refused before any input is read.
 
-use crate::pinned_cell::{self, Cell, Judged};
+use crate::pinned_cell::{self, Arm, Cell, Judged};
 use crate::reopen_cell;
 
 use std::path::{Path, PathBuf};
@@ -300,7 +300,7 @@ fn check_target(route: Route, target: usize) {
             std::fs::remove_file(&swapped).expect("remove swapped input");
             bytes
         },
-        |_, _| {
+        || {
             write_fixture(input, input_fixture(route, target));
             write_fixture(&replacement, replacement_fixture(route, target));
         },
@@ -457,12 +457,14 @@ fn a_repeated_input_is_one_pin() {
                 &cell,
                 |host| run(route, &files, &output, host),
                 |()| pinned_cell::take(&output),
-                |_, _| {
+                || {
                     write_fixture(input, input_fixture(route, 0));
                     write_fixture(&replacement, replacement_fixture(route, 0));
                 },
                 |(), step| {
-                    if step.scenario == reopen_cell::Scenario::Path && step.after > 0 {
+                    if step.scenario == reopen_cell::Scenario::Path
+                        && step.arm != Arm::ReplacedBeforeTheCall
+                    {
                         step.host
                             .invocation
                             .faults()

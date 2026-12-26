@@ -167,8 +167,8 @@ enum Kind {
     HeaderTooBig(u64),
     DataSizeTooBig(u64),
     InvalidDataSize(i32),
-    /// `ErrorKind::WireFormat`, any message.
-    Wire,
+    /// `ErrorKind::WireFormat` with this message.
+    Wire(&'static str),
 }
 
 /// What one source did with one file.
@@ -198,7 +198,7 @@ fn kind_of(err: &Error) -> Kind {
         ErrorKind::Blob(BlobError::HeaderTooBig { size }) => Kind::HeaderTooBig(*size),
         ErrorKind::Blob(BlobError::DataSizeTooBig { size }) => Kind::DataSizeTooBig(*size),
         ErrorKind::Blob(BlobError::InvalidDataSize { size }) => Kind::InvalidDataSize(*size),
-        ErrorKind::WireFormat { .. } => Kind::Wire,
+        ErrorKind::WireFormat { msg } => Kind::Wire(msg),
         other => panic!("unclassified frame error {other:?}: {err}"),
     }
 }
@@ -854,7 +854,7 @@ fn guard_cases(fx: &Fixture) -> Vec<Case> {
         case(
             "datasize absent",
             fx.with_last_frame(&blob_header("OSMData", None), &[]),
-            fx.refusal(Kind::Wire),
+            fx.refusal(Kind::Wire("BlobHeader has no datasize field")),
         ),
         case(
             "extension blob, datasize 0",
@@ -864,7 +864,7 @@ fn guard_cases(fx: &Fixture) -> Vec<Case> {
         case(
             "extension blob, datasize absent",
             fx.with_last_frame(&blob_header("x-extension", None), &[]),
-            fx.refusal(Kind::Wire),
+            fx.refusal(Kind::Wire("BlobHeader has no datasize field")),
         ),
         // The size is part of the header parse, so it is refused before the
         // position rule.
@@ -876,23 +876,24 @@ fn guard_cases(fx: &Fixture) -> Vec<Case> {
         case(
             "datasize past int32",
             data((1_u64 << 32) + 100),
-            fx.refusal(Kind::Wire),
+            fx.refusal(Kind::Wire("BlobHeader.datasize exceeds int32")),
         ),
         case(
             "BlobHeader bytes unparseable",
             fx.with_last_frame(&vec![0u8; h], fx.payload()),
-            fx.refusal(Kind::Wire),
+            fx.refusal(Kind::Wire("tag has field number 0")),
         ),
         case(
             "BlobHeader without a type",
             fx.with_last_frame(&blob_header("", Some(u(d))), fx.payload()),
-            fx.refusal(Kind::Wire),
+            fx.refusal(Kind::Wire("BlobHeader has no type field")),
         ),
-        // The position rule fires before the missing payload is noticed.
         case(
-            "second OSMHeader, payload absent",
-            fx.with_last_frame(&blob_header("OSMHeader", Some(u(d))), &[]),
-            fx.refusal(Kind::Wire),
+            "second OSMHeader",
+            fx.with_last_frame(&blob_header("OSMHeader", Some(u(d))), fx.payload()),
+            fx.refusal(Kind::Wire(
+                "a second OSMHeader blob follows the first frame; OSMHeader is allowed only as the first blob",
+            )),
         ),
     ]
 }
@@ -1067,14 +1068,15 @@ fn only_the_blob_reader_parses_the_envelope() {
     garbage[fx.p..].fill(0);
     let path = fx.dir.path().join("garbage-payload.osm.pbf");
     std::fs::write(&path, &garbage).unwrap();
+    let refusal = fx.refusal(Kind::Wire("tag has field number 0"));
     for source in sources(fx.dir.path()) {
         let expect = match source {
-            Source::Read | Source::PositionalRead | Source::SeekableRead => fx.refusal(Kind::Wire),
+            Source::Read | Source::PositionalRead | Source::SeekableRead => &refusal,
             #[cfg(feature = "linux-direct-io")]
-            Source::DirectRead | Source::DirectPositionalRead => fx.refusal(Kind::Wire),
-            _ => Seen::End { frames: 3 },
+            Source::DirectRead | Source::DirectPositionalRead => &refusal,
+            _ => &Seen::End { frames: 3 },
         };
-        assert_eq!(run(source, &path).0, expect, "{source:?}");
+        assert_eq!(&run(source, &path).0, expect, "{source:?}");
     }
 }
 

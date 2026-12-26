@@ -237,7 +237,7 @@ fn check_route(route: Route, expected_opens: u64) {
                 assert!(written > 0, "{route:?}: the reference run wrote nothing");
                 pinned_cell::take(&output)
             },
-            |_, _| {
+            || {
                 write_input(&input, route);
                 write_replacement(&replacement);
             },

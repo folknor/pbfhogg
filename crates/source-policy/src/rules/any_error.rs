@@ -15,6 +15,17 @@
 //! test-local `Err(_) => panic!(..)` makes an unexpected outcome fail and is
 //! legal.
 //!
+//! `ErrorKind::WireFormat` is the refusal of every malformed message, so a
+//! pattern of it that says nothing of its `msg` (`WireFormat { .. }`,
+//! `msg: _`, `msg: _name`) is flagged as well, wherever it stands: in
+//! `matches!`, in `assert_err_kind!`, in a `let`, and in an arm that does not
+//! fail. A fixture refused for another fault than the one its test is about
+//! passes such a pattern. A guard beside it exempts nothing, since a blob
+//! number or a path does not tell the faults of a message apart. A pattern
+//! that must not match is legal: one whose arm or `if let` body fails, and the
+//! `matches!` of an `assert!(!matches!(..))`. The other kinds that carry a
+//! message are not checked.
+//!
 //! The bar instead: an expected kind or a closed set of kinds, plus detail
 //! where the kind is broad. Where a contract is genuinely cause-agnostic (a
 //! filesystem probe, a join guard, a deliberate helper panic caught by
@@ -36,7 +47,8 @@
 //! comma-separated expressions (the assertion macros); input of another
 //! shape (`macro_rules!` bodies, `vec![x; n]`) stays opaque. A review
 //! backstop, not proof: it has no types, so a `Result` checked through a
-//! helper or a method of another name passes it.
+//! helper or a method of another name passes it, and so do a `msg` that is
+//! bound and never compared and a comparison of two errors' discriminants.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
@@ -67,6 +79,7 @@ const CANDIDATE_NAMES: &[&str] = &[
     "Err",
     "unwrap_err",
     "expect_err",
+    "WireFormat",
 ];
 
 const PANIC_MACROS: &[&str] = &["panic", "unreachable", "todo", "unimplemented"];
@@ -184,6 +197,7 @@ fn audit_file(source: &Source, scope: &Scope) -> Result<Vec<String>, String> {
     let mut scan = Scan {
         source,
         stack: Vec::new(),
+        failing: None,
         hits: Vec::new(),
     };
     scan.visit_file(&file);
@@ -201,7 +215,7 @@ fn audit_file(source: &Source, scope: &Scope) -> Result<Vec<String>, String> {
             .collect();
         if binding.is_empty() {
             out.push(format!(
-                "{}: {} accepts any error; assert the promised kind or mark \
+                "{}: {} accepts any error; assert the promised cause or mark \
                  `// {MARKER} <reason>` (rules/any_error.rs)",
                 source.line_of(hit.offset),
                 hit.form
@@ -336,6 +350,9 @@ struct Scan<'a> {
     source: &'a Source,
     /// Enclosing nodes, innermost last; `true` marks a statement or arm.
     stack: Vec<(Range<usize>, bool)>,
+    /// The pattern of an arm or an `if let` that fails the test, or an
+    /// assertion that a pattern does not match: it may name any cause.
+    failing: Option<Range<usize>>,
     hits: Vec<Hit>,
 }
 
@@ -385,6 +402,7 @@ fn discards(p: &Pat) -> bool {
         Pat::Ident(i) => i.subpat.is_none() && i.ident.to_string().starts_with('_'),
         Pat::Type(t) => discards(&t.pat),
         Pat::Paren(p) => discards(&p.pat),
+        Pat::Or(o) => o.cases.iter().any(discards),
         _ => false,
     }
 }
@@ -401,6 +419,21 @@ fn err_wild(p: &Pat) -> bool {
         Pat::Paren(p) => err_wild(&p.pat),
         _ => false,
     }
+}
+
+/// `WireFormat { .. }` and its kin, under any path: the message is left out or
+/// discarded.
+fn wire_format_without_cause(p: &Pat) -> bool {
+    let Pat::Struct(s) = p else {
+        return false;
+    };
+    s.path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "WireFormat")
+        && s.fields
+            .iter()
+            .all(|f| !matches!(&f.member, syn::Member::Named(n) if n == "msg") || discards(&f.pat))
 }
 
 fn macro_name(mac: &syn::Macro) -> String {
@@ -437,8 +470,26 @@ fn block_fails(b: &syn::Block) -> bool {
     })
 }
 
+/// The pattern of `e` where it is `!matches!(..)`.
+fn negated_pattern(e: &Expr) -> Option<Pat> {
+    let Expr::Unary(u) = strip(e) else {
+        return None;
+    };
+    match (&u.op, strip(&u.expr)) {
+        (syn::UnOp::Not(_), Expr::Macro(m)) if macro_name(&m.mac) == "matches" => {
+            syn::parse::Parser::parse2(parse_matches, m.mac.tokens.clone())
+                .ok()
+                .map(|(_, pat, _)| pat)
+        }
+        _ => None,
+    }
+}
+
 /// `matches!` input: the scrutinee, the pattern and an optional guard.
-fn parse_matches(input: syn::parse::ParseStream) -> syn::Result<(Expr, Pat, Option<Expr>)> {
+type Matched = (Expr, Pat, Option<Expr>);
+
+/// Parse [`Matched`], with an optional comma after it.
+fn parse_matches(input: syn::parse::ParseStream) -> syn::Result<Matched> {
     let scrutinee: Expr = input.parse()?;
     input.parse::<syn::Token![,]>()?;
     let pat = Pat::parse_multi_with_leading_vert(input)?;
@@ -452,6 +503,14 @@ fn parse_matches(input: syn::parse::ParseStream) -> syn::Result<(Expr, Pat, Opti
         input.parse::<syn::Token![,]>()?;
     }
     Ok((scrutinee, pat, guard))
+}
+
+/// `assert_err_kind!` input: that of `matches!`, then a format string with its
+/// arguments.
+fn parse_assert_err_kind(
+    input: syn::parse::ParseStream,
+) -> syn::Result<(Matched, Punctuated<Expr, syn::Token![,]>)> {
+    Ok((parse_matches(input)?, Punctuated::parse_terminated(input)?))
 }
 
 impl<'ast> Visit<'ast> for Scan<'_> {
@@ -481,12 +540,27 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             if err_wild(&arm.pat) && !fails(&arm.body) {
                 s.hit(&arm.pat, "an `Err(_)` arm that does not fail");
             }
+            let outer = s.failing.clone();
+            if fails(&arm.body) {
+                s.failing = Some(super::range(s.source, &arm.pat));
+            }
             visit::visit_arm(s, arm);
+            s.failing = outer;
         });
+    }
+
+    fn visit_pat(&mut self, pat: &'ast Pat) {
+        let at = super::range(self.source, pat).start;
+        let failing = self.failing.as_ref().is_some_and(|r| r.contains(&at));
+        if wire_format_without_cause(pat) && !failing {
+            self.hit(pat, "`WireFormat` without its message");
+        }
+        visit::visit_pat(self, pat);
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         self.within(expr, false, |s| {
+            let outer = s.failing.clone();
             match expr {
                 Expr::MethodCall(m) if m.method == "is_err" && m.args.is_empty() => {
                     s.hit(expr, "`.is_err()`");
@@ -515,16 +589,18 @@ impl<'ast> Visit<'ast> for Scan<'_> {
                     s.hit(expr, "a discarded `unwrap_err`/`expect_err`");
                 }
                 Expr::If(i) => {
-                    if let Expr::Let(l) = strip(&i.cond)
-                        && err_wild(&l.pat)
-                        && !block_fails(&i.then_branch)
-                    {
-                        s.hit(&l.pat, "an `if let Err(_)` body that does not fail");
+                    if let Expr::Let(l) = strip(&i.cond) {
+                        if block_fails(&i.then_branch) {
+                            s.failing = Some(super::range(s.source, &l.pat));
+                        } else if err_wild(&l.pat) {
+                            s.hit(&l.pat, "an `if let Err(_)` body that does not fail");
+                        }
                     }
                 }
                 _ => {}
             }
             visit::visit_expr(s, expr);
+            s.failing = outer;
         });
     }
 
@@ -541,9 +617,21 @@ impl<'ast> Visit<'ast> for Scan<'_> {
                     self.hit(mac, "`matches!(_, Err(_))`");
                 }
                 self.visit_expr(&scrutinee);
+                self.visit_pat(&pat);
                 if let Some(guard) = &guard {
                     self.visit_expr(guard);
                 }
+            }
+            return;
+        }
+        if name == "assert_err_kind"
+            && let Ok(((result, pat, guard), context)) =
+                syn::parse::Parser::parse2(parse_assert_err_kind, mac.tokens.clone())
+        {
+            self.visit_expr(&result);
+            self.visit_pat(&pat);
+            for expr in guard.iter().chain(&context) {
+                self.visit_expr(expr);
             }
             return;
         }
@@ -551,6 +639,11 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             Punctuated::<Expr, syn::Token![,]>::parse_terminated,
             mac.tokens.clone(),
         ) {
+            if name == "assert"
+                && let Some(pat) = args.first().and_then(negated_pattern)
+            {
+                self.failing = Some(super::range(self.source, &pat));
+            }
             for arg in &args {
                 self.visit_expr(arg);
             }
@@ -620,6 +713,54 @@ mod tests {
             "#[test] fn t() { assert!(matches!(f(), Err(Error::Gone))); }",
             "#[test] fn t() { assert!(f().is_ok()); }",
             "#[test] fn t() { let s = \".is_err()\"; }",
+        ] {
+            let got = found(src);
+            assert!(got.is_empty(), "{src}: {got:?}");
+        }
+    }
+
+    /// Each source holds one broad `WireFormat` pattern and nothing else that
+    /// the rule or its candidate names know.
+    #[test]
+    fn a_wire_format_pattern_without_its_message_is_found() {
+        for src in [
+            "#[test] fn t() { assert!(matches!(e.kind(), ErrorKind::WireFormat { .. })); }",
+            "#[test] fn t() { assert!(matches!(e.kind(), WireFormat { msg: _ })); }",
+            "#[test] fn t() { assert!(matches!(e.kind(), WireFormat { msg: _msg, .. })); }",
+            "#[test] fn t() { assert!(matches!(e.kind(), WireFormat { .. } if at(3)), \"{e}\"); }",
+            "#[test] fn t() { assert!(matches!(e, Io(_) | WireFormat { .. })); }",
+            "#[test] fn t() { assert!(matches!((1, e.kind()), (1, Some(WireFormat { .. })))); }",
+            "#[test] fn t() { matches!(r, Er(e) if matches!(e.kind(), WireFormat { .. })); }",
+            "#[test] fn t() { assert_err_kind!(f(), crate::ErrorKind::WireFormat { .. }); }",
+            "#[test] fn t() { assert_err_kind!(f(), WireFormat { .. }, \"{} {x}\", 1); }",
+            "#[test] fn t() { crate::a::assert_err_kind!(f(), Io(_) | WireFormat { .. } if g(),); }",
+            "#[test] fn t() { match (1, k) { (1, WireFormat { .. }) => {} _ => panic!() } }",
+            "#[test] fn t() { let WireFormat { .. } = k else { panic!() }; }",
+            "#[test] fn t() { if let WireFormat { .. } = k { seen(); } }",
+            "#[test] fn t() { assert!(matches!(k, WireFormat { msg: (\"cut\" | _) })); }",
+            "#[test] fn t() { if !matches!(k, WireFormat { .. }) { panic!() } }",
+            "#[test] fn t() { assert!(!matches!(matches!(k, WireFormat { .. }), false)); }",
+        ] {
+            let got = found(src);
+            assert_eq!(got.len(), 1, "{src}: {got:?}");
+            assert!(got[0].contains("WireFormat"), "{src}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_wire_format_pattern_with_its_message_or_a_reason_is_legal() {
+        for src in [
+            "#[test] fn t() { assert!(matches!(k, WireFormat { msg: \"cut\" })); }",
+            "#[test] fn t() { assert!(matches!(k, WireFormat { msg } if msg.contains(\"cut\"))); }",
+            "#[test] fn t() { assert_err_kind!(f(), WireFormat { msg: \"a\" | \"b\" }, \"x\"); }",
+            "#[test] fn t() { let WireFormat { msg } = k else { panic!() }; }",
+            "#[test] fn t() { match k { WireFormat { .. } => panic!(), _ => {} } }",
+            "#[test] fn t() { if let WireFormat { .. } = k { panic!(\"refused\") } }",
+            "#[test] fn t() { assert!(!matches!(k, WireFormat { .. }), \"{k}\"); }",
+            "#[test] fn t() { match k { Some(WireFormat { .. }) if f(|| match j { A => panic!(), _ => 1 }) => panic!(), _ => {} } }",
+            "#[test] fn t() { match k {\n// any-error-deliberate: the kind alone\nWireFormat { .. } => 1, _ => 2 }; }",
+            "fn live() -> String { let e = WireFormat { msg: \"built\" }; e.to_string() }",
+            "#[test] fn t() { assert!(matches!(k, Other { .. })); }",
         ] {
             let got = found(src);
             assert!(got.is_empty(), "{src}: {got:?}");

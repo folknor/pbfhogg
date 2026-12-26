@@ -1230,7 +1230,12 @@ mod tests {
         write_claimed_node(&new, plain);
         assert!(run(true).unwrap().is_empty());
         let err = run(false).unwrap_err();
-        assert!(matches!(err.kind(), crate::ErrorKind::WireFormat { .. }));
+        assert!(matches!(
+            err.kind(),
+            crate::ErrorKind::WireFormat {
+                msg: "packed varint array ends mid-varint"
+            }
+        ));
         assert_eq!(err.source_path(), Some(old.as_path()));
         assert_eq!(err.blob_index(), Some(1));
         assert!(err.byte_offset().is_some());

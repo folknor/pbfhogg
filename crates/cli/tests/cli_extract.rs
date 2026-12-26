@@ -3417,8 +3417,9 @@ fn multi_extract_unsorted_interleaved_input_matches_its_single_extracts() {
 /// coordinate, holding node 1 at `BBOX_STR`'s) is skipped unread by the
 /// single `BBOX_STR` extract, so the multi run must not classify node 1
 /// for `BBOX_STR` either - nor match way 10 or relation 20 through it. On
-/// disjoint ID ranges (simple runs fused) and, with node 3 repeated, on
-/// overlapping ones (simple classifies then writes).
+/// disjoint ID ranges (simple reads each blob alone) and, with node 3
+/// repeated in neighbouring blobs, on overlapping ones (simple reads those
+/// together).
 #[test]
 fn multi_extract_believes_an_understated_node_bbox_per_region() {
     let dir = crate::common::test_scratch();

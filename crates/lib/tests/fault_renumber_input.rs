@@ -198,7 +198,7 @@ fn every_open_reads_only_the_pinned_input() {
                 assert_renumbered_input(&output, &stats, &format!("{route:?}, unreplaced"));
                 pinned_cell::take(&output)
             },
-            |_, _| {
+            || {
                 write_input(&input);
                 write_replacement(&replacement);
             },

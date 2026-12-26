@@ -1120,11 +1120,11 @@ mod tests {
         .unwrap();
         crate::test_support::assert_err_kind!(
             past_i64.nano_lat(),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i64 nanodegree")
         );
         crate::test_support::assert_err_kind!(
             past_i64.decimicro_lat(),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")
         );
         assert_eq!(past_i64.nano_lat_exact(), i128::from(i64::MAX) + 1);
         assert!(past_i64.lat() > 9.2e9);
@@ -1145,7 +1145,7 @@ mod tests {
         assert_eq!(past_i32.nano_lat().unwrap(), 429_496_729_600);
         crate::test_support::assert_err_kind!(
             past_i32.decimicro_lat(),
-            crate::ErrorKind::WireFormat { .. }
+            crate::ErrorKind::WireFormat { msg } if msg.contains("does not fit in an i32 decimicrodegree")
         );
         assert_eq!(past_i32.decimicro_lon().unwrap(), 0);
     }

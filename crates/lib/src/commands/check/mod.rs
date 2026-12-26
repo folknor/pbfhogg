@@ -131,7 +131,7 @@ impl std::fmt::Display for StoppedCheck {
             ),
             StopReason::PartiallyIndexed => write!(
                 f,
-                " has no indexdata, but other data blobs carry it; the file is partially \
+                " has no readable indexdata, but other data blobs do; the file is partially \
                  indexed, which this check does not accept"
             ),
         }

@@ -114,7 +114,8 @@ pub(crate) struct WireBlobHeader {
     /// while `check --index` must still see the malformed claim. Only
     /// `parse_tagdata` parses can set this.
     pub tagdata_present: bool,
-    /// Per-blob way-member bitmap (BlobHeader field 5). Variable-length.
+    /// Per-blob way-member payload (BlobHeader field 5), as it is on the
+    /// wire: its last occurrence, which can be empty or malformed.
     pub waymembers: Option<Box<[u8]>>,
 }
 
@@ -272,11 +273,15 @@ impl WireBlobHeader {
                     }
                 }
                 blob_header::WAYMEMBERS if parse_waymembers => {
-                    // waymembers: WayMembers-v1 bitmap incl. preamble (len-delimited)
-                    let bytes = cursor.read_len_delimited()?;
-                    if !bytes.is_empty() {
-                        waymembers = Some(bytes.into());
-                    }
+                    // waymembers: WayMembers-v1 bitmap incl. preamble
+                    // (len-delimited). Protobuf's singular `bytes`: the last
+                    // occurrence is the payload, an empty one included
+                    // (ADR-0007), as for Way field 20. Not the rule of the
+                    // two indexes above, which a reader can do without: under
+                    // the declaration "no payload" is no neutral answer. An
+                    // empty one is malformed, which `Blob::way_members_checked`
+                    // refuses and the public accessors read as no bitmap.
+                    waymembers = Some(cursor.read_len_delimited()?.into());
                 }
                 _ => cursor.skip_field(wire_type)?,
             }
@@ -1150,6 +1155,33 @@ mod tests {
 
     fn parse(h: &[u8]) -> WireBlobHeader {
         WireBlobHeader::parse(h, true, true, false).unwrap()
+    }
+
+    /// Field 5 is protobuf's singular `bytes`: the last length-delimited
+    /// occurrence is the payload, an empty one included, and an occurrence of
+    /// another wire type is another field.
+    #[test]
+    fn the_last_waymembers_occurrence_is_the_payload() {
+        const VALID: &[u8] = &[0x2A, 3, 0x01, 1, 0x01];
+        const OTHER: &[u8] = &[0x2A, 3, 0x01, 1, 0x00];
+        const EMPTY: &[u8] = &[0x2A, 0];
+        const VARINT: &[u8] = &[0x28, 1];
+        for (fields, want) in [
+            (&[][..], None),
+            (&[VALID], Some(&VALID[2..])),
+            (&[EMPTY], Some(&[][..])),
+            (&[VALID, EMPTY], Some(&[])),
+            (&[EMPTY, VALID], Some(&VALID[2..])),
+            (&[OTHER, VALID], Some(&VALID[2..])),
+            (&[VALID, VARINT], Some(&VALID[2..])),
+        ] {
+            let mut bytes = header_with_datasize(10);
+            for field in fields {
+                bytes.extend_from_slice(field);
+            }
+            let parsed = WireBlobHeader::parse(&bytes, false, false, true).unwrap();
+            assert_eq!(parsed.waymembers.as_deref(), want, "{fields:02x?}");
+        }
     }
 
     /// A 26-byte field whose version byte says v3 used to be padded

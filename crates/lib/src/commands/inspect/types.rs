@@ -563,8 +563,9 @@ impl ScanState {
 /// reference/performance/inspect.md).
 pub(super) struct UserNames {
     len: usize,
-    /// Indices whose string is empty. Index 0 is held separately because the
-    /// format reserves it as the empty string and every table has it.
+    /// Indices whose string is empty. Index 0 is held separately because it
+    /// is the empty string in nearly every table (the format reserves it), so
+    /// that the list is almost always empty.
     zero_empty: bool,
     other_empty: Vec<usize>,
 }
@@ -633,7 +634,7 @@ pub(super) fn census_element(
         census.with_version += u64::from(info.version() >= 1);
         census.with_changeset += u64::from(info.changeset() > 0);
         census.with_uid += u64::from(info.uid() > 0);
-        census.with_user += u64::from(users.names(info.raw_user_sid()));
+        census.with_user += u64::from(info.columns().user() && users.names(info.raw_user_sid()));
         return Ok(());
     }
     let info = match *element {

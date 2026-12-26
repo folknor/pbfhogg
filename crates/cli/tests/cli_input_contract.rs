@@ -1305,7 +1305,7 @@ const POLICY: &[PolicyRow] = &[
         label: "digest",
         build: digest,
         exit: &[0],
-        policy: Policy::Verifies("xxh128 v3"),
+        policy: Policy::Verifies("xxh128 v5"),
     },
     PolicyRow {
         label: "check --index",
@@ -2686,7 +2686,7 @@ fn check_reports_the_index_beside_a_check_a_partial_file_stops() {
             assert_eq!(human.status.code(), Some(1), "{cell}:\n{text}");
             assert!(
                 text.contains(&format!(
-                    "{name} stopped: blob {blob} at byte offset {offset} has no indexdata"
+                    "{name} stopped: blob {blob} at byte offset {offset} has no readable indexdata"
                 )),
                 "{cell}:\n{text}"
             );
@@ -2758,4 +2758,41 @@ fn an_unindexable_blob_among_indexed_ones_stops_ids_and_fails_index() {
     assert_eq!(value["index"]["passed"], serde_json::Value::Bool(false));
     assert_eq!(value["ids"]["passed"], serde_json::Value::Bool(false));
     assert!(value["ids"]["partially_indexed"].is_object(), "{value}");
+}
+
+/// Indexdata that is there and cannot be read counts as none for `--ids`,
+/// which stops at that blob; `--index` beside it says that it is malformed.
+#[test]
+fn unreadable_indexdata_stops_ids_and_is_malformed_to_index() {
+    let dir = crate::common::test_scratch();
+    let honest = dir.path().join("honest.osm.pbf");
+    crate::common::write_multi_block_test_pbf(
+        &honest,
+        &crate::common::generate_nodes(10, 1),
+        &[],
+        &[],
+        5,
+    );
+    let bytes = std::fs::read(&honest).unwrap();
+    let bytes =
+        crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 2, |raw| raw.truncate(3));
+    let offset = crate::common::adversarial::locate_blobs(&bytes)[2].frame_start;
+    let path = dir.path().join("unreadable.osm.pbf");
+    std::fs::write(&path, bytes).unwrap();
+
+    let out = run(&Invocation::new(&["check"])
+        .arg(&path)
+        .words(&["--ids", "--index"]));
+    let text = format!("{}{}", out.stdout_str(), out.stderr_str());
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!(
+            "ID check stopped: blob 2 at byte offset {offset} has no readable indexdata"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("indexdata is present but is not a readable blob index"),
+        "{text}"
+    );
 }

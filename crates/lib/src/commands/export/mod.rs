@@ -789,11 +789,15 @@ fn export_capped<'a, W: Write>(
     if let Some(bbox) = request.bbox {
         bbox.validate()?;
     }
+    let input = input.into();
+    let path = input.path();
     let reader = ElementReader::open_in(input, false, host)?;
-    if request.kinds.ways() && !reader.header().has_locations_on_ways() {
-        return Err(crate::error::new_missing_feature(
-            crate::HeaderBlock::LOCATIONS_ON_WAYS,
-        ));
+    if request.kinds.ways() {
+        crate::commands::input_front::require_locations_on_ways(
+            reader.header(),
+            path,
+            "cannot export ways",
+        )?;
     }
 
     // A decoded block holding a kind its indexdata does not claim is

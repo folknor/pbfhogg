@@ -205,6 +205,21 @@ pub fn replace_blob_header_tagdata(pbf: &[u8], blob_idx: usize, tagdata: &[u8]) 
     )
 }
 
+/// A copy of `pbf` whose frame `blob_idx` has `fields`, encoded protobuf
+/// fields, appended to its BlobHeader; everything else is unchanged.
+pub fn append_to_blob_header(pbf: &[u8], blob_idx: usize, fields: &[u8]) -> Vec<u8> {
+    let blobs = locate_blobs(pbf);
+    let target = *blobs.get(blob_idx).expect("blob_idx out of range");
+    let mut header = pbf[target.header_start..target.header_end].to_vec();
+    header.extend_from_slice(fields);
+    splice_frame(
+        pbf,
+        target,
+        &header,
+        &pbf[target.blob_start..target.blob_end],
+    )
+}
+
 /// The BlobHeader field 4 (tagdata) bytes of frame `blob_idx`; `None` when
 /// the frame does not exist or carries no tagdata.
 pub fn blob_header_tagdata(pbf: &[u8], blob_idx: usize) -> Option<Vec<u8>> {

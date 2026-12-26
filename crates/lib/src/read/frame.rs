@@ -319,8 +319,8 @@ pub(crate) struct FrameCompletion {
 /// indexes every blob).
 pub(crate) fn partial_index_error() -> Error {
     crate::error::new_partial_indexdata(
-        "the file is partially indexed: indexdata on some data blobs and not \
-         others, and this is the first data blob without indexdata",
+        "the file is partially indexed: some data blobs have readable indexdata and \
+         others do not, and this is the first data blob without it",
     )
 }
 

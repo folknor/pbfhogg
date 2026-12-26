@@ -223,7 +223,19 @@ fn a_time_filter_snapshot_of_a_history_file_is_an_apply_changes_base() {
         "{}",
         refused.stderr_str()
     );
+    assert!(
+        refused.stderr_str().contains("pbfhogg time-filter"),
+        "the advice is the snapshot; {}",
+        refused.stderr_str()
+    );
     assert!(!output.exists(), "a refused apply-changes published output");
+    CliInvoker::new(&invocation_scratch)
+        .args(["tags-filter", "-o"])
+        .arg(&output)
+        .arg(&history)
+        .arg("a=b")
+        .assert_refused("HistoricalInformation")
+        .assert_stderr_contains("pass --omit-referenced (-R)");
 
     run_time_filter(&history, &snapshot, 250);
     assert!(!read_header(&snapshot).has_historical_information());

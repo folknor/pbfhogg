@@ -573,6 +573,10 @@ fn measure_node_coordinates_inner(
         accum.end_blob();
         Ok(())
     };
+    // Which error a file with several faults gets is not promised. In one blob
+    // a contradicted kind comes before a coordinate that does not fit, since the
+    // projection refuses the first as it accepts the block. Of several blobs
+    // that fail to decode, the one that a worker reaches first can be reported.
     // The workers start before the first node blob is asked for, and the
     // header walk runs with helpers from that demand on. An indexed walk
     // delivers the node-claimed blobs, one without usable claims

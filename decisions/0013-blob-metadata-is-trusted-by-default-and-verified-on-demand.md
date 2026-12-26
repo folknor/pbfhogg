@@ -85,7 +85,8 @@ Four consequences follow, and are binding on new code (the fourth added on
    (`apply-changes`, `add-locations-to-ways` and the `sort` /
    `cat --dedupe` sweep): the element loop the run already makes
    tallies the IDs, and a claim that is not exact for them is the same
-   refusal without a `KindContradiction`
+   refusal without a `KindContradiction`. `digest`, which uses no claim but
+   refuses false ones on `diff`'s behalf, gives the same two errors
    ([indexdata-trust.md](../reference/indexdata-trust.md), "Range, count and
    order claims refused at decode"). Neither is a substitute for
    `check --index`: a blob no phase decodes is still believed.

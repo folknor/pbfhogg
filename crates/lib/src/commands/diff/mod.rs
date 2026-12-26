@@ -265,9 +265,11 @@ impl DiffStats {
 ///
 /// - [`Unsorted`](crate::ErrorKind::Unsorted): a file does not declare the
 ///   order, or was found not to hold it.
+/// - [`MissingFeature`](crate::ErrorKind::MissingFeature):
+///   [`locations`](CompareOptions::locations) is set and a file does not
+///   declare `LocationsOnWays`.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): a file is not a
-///   regular file, [`locations`](CompareOptions::locations) is set and a
-///   file does not declare `LocationsOnWays`, or the options fail
+///   regular file, or the options fail
 ///   [`validate`](CompareOptions::validate).
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): files with indexdata
 ///   repeat one ID over so many blobs, a gigabyte of them, that the
@@ -429,22 +431,19 @@ fn compare<W: Write>(
 
     // Sorted headers, the LocationsOnWays claim and indexdata from one front
     // read of each input.
-    let (old_sorted, old_locations, old_indexed) = front_facts(old, direct_io, host)?;
-    let (new_sorted, new_locations, new_indexed) = front_facts(new, direct_io, host)?;
-    if options.compare.locations {
-        for (declared, path, label) in [
-            (old_locations, old_path, "Old PBF"),
-            (new_locations, new_path, "New PBF"),
-        ] {
-            if !declared {
-                return Err(crate::Error::invalid_argument(format!(
-                    "{label} {} does not declare LocationsOnWays; a diff comparing inline way \
-                     coordinates needs both inputs to declare them",
-                    path.display()
-                )));
-            }
-        }
-    }
+    let needs = |old_or_new| options.compare.locations.then_some(old_or_new);
+    let (old_sorted, old_indexed) = front_facts(
+        old,
+        needs("cannot compare way locations, old PBF"),
+        direct_io,
+        host,
+    )?;
+    let (new_sorted, new_indexed) = front_facts(
+        new,
+        needs("cannot compare way locations, new PBF"),
+        direct_io,
+        host,
+    )?;
     crate::commands::input_front::require_sorted(
         old_sorted,
         old_path,
@@ -485,18 +484,22 @@ fn compare<W: Write>(
 }
 
 /// One front read of an input: whether its header claims
-/// `Sort.Type_then_ID`, whether it declares `LocationsOnWays`, and the
-/// indexdata hint.
+/// `Sort.Type_then_ID`, and the indexdata hint. With `locations_for`, what
+/// the run needs the ways' locations for, an input that does not declare
+/// them is refused here.
 fn front_facts(
     input: &PinnedInput,
+    locations_for: Option<&'static str>,
     direct_io: bool,
     host: &crate::host::Entered<'_>,
-) -> Result<(bool, bool, bool)> {
+) -> Result<(bool, bool)> {
     let mut front = super::input_front::InputFront::open(input, direct_io, host)?;
     let sorted = front.is_sorted()?;
-    let locations = front.header()?.has_locations_on_ways();
+    if let Some(needed_for) = locations_for {
+        super::input_front::require_locations_on_ways(front.header()?, input.path(), needed_for)?;
+    }
     let indexed = front.indexed()?;
-    Ok((sorted, locations, indexed))
+    Ok((sorted, indexed))
 }
 
 /// Close the scan: the end marker and the result counters, on every path.

@@ -163,6 +163,14 @@ mod fixture_helpers;
 mod getid;
 #[cfg(feature = "subset")]
 mod getparents;
+#[cfg(all(
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect",
+    feature = "geojson"
+))]
+mod header_requirements;
 #[cfg(feature = "transform")]
 mod merge_pbf;
 #[cfg(all(

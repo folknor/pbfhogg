@@ -287,18 +287,18 @@ impl RawMetadata {
         self.zero_timestamp_claim && self.version < 1
     }
 
-    /// [`DenseMetadata::plain_claim_metadata`] for raw metadata: a user index
-    /// other than 0 is a claimed name (the conversion that sets
-    /// `zero_timestamp_claim` on a versionless slot writes an index naming
-    /// the empty string as 0).
-    fn plain_claim_metadata(&self) -> RawPartialMetadata {
+    /// [`DenseMetadata::plain_claim_metadata`] for raw metadata: the
+    /// user column is a claimed name, whatever its index (the conversion that
+    /// sets `zero_timestamp_claim` on a versionless slot drops the column of
+    /// a slot claiming none).
+    pub(crate) fn plain_claim_metadata(&self) -> RawPartialMetadata {
         let c = self.columns;
         RawPartialMetadata {
             version: None,
             timestamp: c.timestamp().then_some(self.timestamp),
             changeset: (c.changeset() && self.changeset > 0).then_some(self.changeset),
             uid: (c.uid() && self.uid > 0).then_some(self.uid),
-            user_sid: (c.user() && self.user_sid != 0).then_some(self.user_sid),
+            user_sid: c.user().then_some(self.user_sid),
             visible: (c.visible() && !self.visible).then_some(false),
         }
     }

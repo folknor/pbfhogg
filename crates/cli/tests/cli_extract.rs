@@ -2392,7 +2392,7 @@ fn simple_extract_refuses_an_inexact_id_range_it_relies_on() {
             .arg(BBOX_STR)
             .arg("--simple")
             .assert_failed();
-        out.assert_stderr_contains("this run places and counts the blob by its claim");
+        out.assert_stderr_contains("but the decoded blob");
         assert!(!output.exists(), "{name}: nothing is published");
     }
 }
@@ -2418,7 +2418,7 @@ fn multi_extract_refuses_an_inexact_id_range_it_relies_on() {
             .arg(&config)
             .arg("--simple")
             .assert_failed();
-        out.assert_stderr_contains("this run places and counts the blob by its claim");
+        out.assert_stderr_contains("but the decoded blob");
         assert!(
             !dir.path().join("m.osm.pbf").exists(),
             "{name}: nothing is published"
@@ -2478,7 +2478,7 @@ fn a_lying_indexdata_bbox_does_not_smuggle_nodes_through() {
         .arg(&output)
         .args(["--bbox", BBOX_STR, "--simple"])
         .assert_failed()
-        .assert_stderr_contains("this run places and counts the blob by its claim");
+        .assert_stderr_contains("but the decoded blob");
 }
 
 /// One variant of [`a_lying_indexdata_bbox_does_not_smuggle_nodes_through`].

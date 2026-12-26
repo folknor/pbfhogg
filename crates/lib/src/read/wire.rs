@@ -806,6 +806,8 @@ impl<'a> WireWay<'a> {
                 (10, WIRE_LEN | WIRE_VARINT) => {
                     take_packed(&mut cursor, wire_type, &mut lon_data, DUP_WAY_LON)?;
                 }
+                // The last occurrence is the bitmap, an empty one included,
+                // as for BlobHeader field 5 (ADR-0007).
                 (20, WIRE_LEN) => pins_data = Some(cursor.read_len_delimited()?),
                 _ => cursor.skip_field(wire_type)?,
             }
@@ -1321,6 +1323,22 @@ mod tests {
         let without_pins = [0x08, 0x01, 0x42, 0x01, 0x00];
         let way = WireWay::parse(&without_pins).unwrap();
         assert_eq!(way.pins_data, None);
+
+        // The last length-delimited occurrence is the bitmap, an empty one
+        // included; another wire type is another field.
+        const REFS: &[u8] = &[0x08, 0x01, 0x42, 0x01, 0x00];
+        const VALID: &[u8] = &[0xA2, 0x01, 0x01, 0x01];
+        const EMPTY: &[u8] = &[0xA2, 0x01, 0x00];
+        const VARINT: &[u8] = &[0xA0, 0x01, 0x07];
+        for (fields, want) in [
+            (&[VALID, EMPTY], &[][..]),
+            (&[EMPTY, VALID], &[0x01]),
+            (&[VALID, VARINT], &[0x01]),
+        ] {
+            let bytes = [REFS, fields[0], fields[1]].concat();
+            let way = WireWay::parse(&bytes).unwrap();
+            assert_eq!(way.pins_data, Some(want), "{fields:02x?}");
+        }
     }
 
     // -----------------------------------------------------------------------

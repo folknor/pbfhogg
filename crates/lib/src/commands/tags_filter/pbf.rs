@@ -287,8 +287,11 @@ impl FilterByTagsOptions {
 ///   [requires it](FilterByTagsOptions::requires_indexdata) and
 ///   [`allow_unindexed`](FilterByTagsOptions::allow_unindexed) is off, or only
 ///   some of the blobs have it, whatever the options.
+/// - [`HistoryNotAccepted`](crate::ErrorKind::HistoryNotAccepted): references
+///   are to be included, and the input declares history. Leave them out, or
+///   filter a snapshot, which [`snapshot_at`](crate::subset::snapshot_at) makes.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): references are to be
-///   included, and the input has history, or records of one ID of which some
+///   included, and the input has records of one ID of which some
 ///   match and others do not; or the input declares `LocationsOnWays`, but a
 ///   way to be written lacks locations.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
@@ -819,12 +822,12 @@ fn tags_filter_two_pass(
         // and is exact on history; osmium documents the same restriction
         // but does not enforce it.
         if header.has_historical_information() {
-            return Err(crate::Error::invalid_data(
-                "tags-filter without omit-referenced selects objects by ID, and the input \
+            return Err(crate::error::new_history_not_accepted(
+                "objects are selected by ID to include what they refer to, and the input \
                  PBF declares HistoricalInformation: the versions of one object can disagree \
-                 about the expressions. Filter the history with omit-referenced, or make a \
-                 snapshot first (time-filter) and filter that.",
-            ));
+                 about the expressions",
+            )
+            .locate(crate::error::Location::in_file(input.path())));
         }
 
         // Pass 1 on the header walk's stream: the walk keeps every data
@@ -1230,10 +1233,11 @@ fn tags_filter_two_pass(
     ];
     if direct != matched_records {
         return Err(crate::Error::invalid_data(format!(
-            "tags-filter without omit-referenced selects objects by ID, and the input repeats \
+            "objects are selected by ID to include what they refer to, and the input repeats \
              an ID whose records disagree about the expressions: {} node, {} way and {} \
-             relation records match, but {}, {} and {} records carry a matched ID. Filter \
-             with omit-referenced, which decides per record, or remove the repeats first.",
+             relation records match, but {}, {} and {} records carry a matched ID. Leave out \
+             what they refer to, so that each record is judged alone, or remove the repeats \
+             first.",
             matched_records[0],
             matched_records[1],
             matched_records[2],
@@ -2237,7 +2241,15 @@ mod tests {
             [cafe, cafe],
             [(primary, &[1]), (primary, &[1])],
         );
-        assert!(refusal("n/amenity=cafe", "two-pass").contains("PBF declares"));
+        let err = run_filter(&path, "n/amenity=cafe", "two-pass", false)
+            .expect_err("a declared history ran");
+        assert!(
+            matches!(
+                err.kind(),
+                crate::error::ErrorKind::HistoryNotAccepted { .. }
+            ),
+            "{err:?}"
+        );
         let (_, elements, _) =
             run_filter(&path, "n/amenity=cafe", "omit-referenced", false).unwrap();
         assert_eq!(elements, [('n', 1), ('n', 1)]);

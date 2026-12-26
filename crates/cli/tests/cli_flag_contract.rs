@@ -541,7 +541,10 @@ const REFUSALS: &[(&[&str], &str)] = &[
     (&["getid", "IN", "-o", "OUT", "x12"], "x12"),
     (&["export", "IN", "=primary"], "empty"),
     (&["inspect", "tags", "IN", "=primary"], "empty"),
-    (&["inspect", "IN", "--get", "data.nonsense"], "unknown key"),
+    (
+        &["inspect", "IN", "--get", "data.nonsense"],
+        "invalid value 'data.nonsense' for '--get <KEY>': unknown key",
+    ),
     (
         &["inspect", "IN", "--get", "header.bbox", "--blocks"],
         "cannot be used with",
@@ -588,10 +591,6 @@ const REFUSALS: &[(&[&str], &str)] = &[
     ),
     (
         &["inspect", "IN", "--indexed", "--distrust-metadata"],
-        "cannot be used with",
-    ),
-    (
-        &["inspect", "IN", "--show", "n1", "--distrust-metadata"],
         "cannot be used with",
     ),
     // No blob metadata can change a header or file value, on either route.

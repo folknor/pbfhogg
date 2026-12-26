@@ -633,6 +633,46 @@ fn runtime_failures_stay_2() {
 // inspect flag combinations that used to be silently discarded
 // ---------------------------------------------------------------------------
 
+/// `inspect --show` refuses a blob that holds another kind than it claims,
+/// and says how to look in spite of the claims; `--distrust-metadata` does.
+#[test]
+fn inspect_show_looks_in_every_blob_when_told_to_distrust_the_metadata() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let honest = dir.path().join("honest.osm.pbf");
+    write_two_nodes(&honest, 110_000_000);
+    let bytes = std::fs::read(&honest).expect("read fixture");
+    let input = dir.path().join("in.osm.pbf");
+    let claiming_ways =
+        crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 1, |index| index[1] = 1);
+    std::fs::write(&input, claiming_ways).expect("write fixture");
+    let show = |id: &str, extra: &[&str]| {
+        CliInvoker::new(&invocation_scratch)
+            .arg("inspect")
+            .arg(input.as_os_str())
+            .arg("--show")
+            .arg(id)
+            .args(extra)
+            .run()
+    };
+    assert_eq!(code(&show("n1", &[])), EXIT_ANSWER_NEGATIVE);
+    let found = show("n1", &["--distrust-metadata"]);
+    assert_eq!(code(&found), EXIT_SUCCESS, "{}", found.stderr_str());
+    assert!(found.stdout_str().starts_with("node/1\n"));
+
+    let refused = show("w1", &[]);
+    assert_eq!(code(&refused), EXIT_FAILED, "{}", refused.stderr_str());
+    assert!(
+        refused.stderr_str().contains("--distrust-metadata"),
+        "{}",
+        refused.stderr_str()
+    );
+    assert_eq!(
+        code(&show("w1", &["--distrust-metadata"])),
+        EXIT_ANSWER_NEGATIVE
+    );
+}
+
 /// `--show` returned early before any other flag was examined, so
 /// `inspect --show n1 --json --blocks --extended` looked the element up and
 /// threw the rest away without a word. Each of these must now be
@@ -655,7 +695,6 @@ fn inspect_show_rejects_every_other_mode_flag() {
         vec!["--indexed"],
         vec!["--nodes"],
         vec!["--get", "header.bbox"],
-        vec!["--distrust-metadata"],
         vec!["-j", "2"],
         vec!["--force"],
     ] {

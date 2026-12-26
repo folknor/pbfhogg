@@ -528,6 +528,12 @@ impl DenseColumns {
         Self(self.0 & !Self::TIMESTAMP)
     }
 
+    /// Without the user name column.
+    #[must_use]
+    pub(crate) fn without_user(self) -> Self {
+        Self(self.0 & !Self::USER)
+    }
+
     /// All five of version, timestamp, changeset, uid and user.
     #[must_use]
     pub fn has_core(self) -> bool {
@@ -733,10 +739,8 @@ impl<'a> DenseNodeInfo<'a> {
     ///   zeros there). So each other field is claimed only by a value no
     ///   padding holds: timestamp non-zero, changeset and uid positive, a
     ///   user name other than the empty string, `visible` only when false.
-    ///   The user name is judged by what it resolves to, not by its index:
-    ///   index 0 (the empty string the format reserves) is unclaimed without
-    ///   a lookup, and any other index is resolved and claimed only when the
-    ///   name is non-empty, so the claim does not depend on where a writer
+    ///   The user name is judged by what it resolves to, not by its index
+    ///   (`versionless_user`), so the claim does not depend on where a writer
     ///   put the empty string in its table.
     ///   The timestamp, changeset, uid and user tests are the value tests of
     ///   libosmium's `detect_available_metadata` (`visible` is not among
@@ -775,20 +779,25 @@ impl<'a> DenseNodeInfo<'a> {
                 visible: Some(self.visible),
             };
         }
-        let user = match self.user_sid {
-            0 => None,
-            _ => match self.user() {
-                Ok("") => None,
-                resolved => Some(resolved),
-            },
-        };
         MetaClaims {
             version: None,
             milli_timestamp: self.claimed_milli_timestamp(),
             changeset: (self.changeset > 0).then_some(self.changeset),
             uid: (self.uid > 0).then_some(self.uid),
-            user,
+            user: self.versionless_user(),
             visible: (!self.visible).then_some(false),
+        }
+    }
+
+    /// The user name a slot without a version claims: the name its index
+    /// resolves to, unless that is empty, which is padding, or the group has
+    /// no user column. Every index is looked up, 0 included: the format
+    /// reserves string 0 as the delimiter of `keys_vals`, which decides
+    /// nothing about a table whose writer put a name there.
+    pub(crate) fn versionless_user(&self) -> Option<Result<&'a str>> {
+        match self.user() {
+            Ok("") => None,
+            resolved => Some(resolved),
         }
     }
 }
@@ -1453,6 +1462,55 @@ mod tests {
         let converted = crate::owned::dense_node_metadata(&node).unwrap().unwrap();
         assert_eq!(converted.meta, meta(0, 5, 0, 9, "bob"));
         assert_eq!(converted.columns, DenseColumns::ALL);
+    }
+
+    /// A versionless slot claims the name its index resolves to. "Alice" at
+    /// string 0 is a claim where the group has a user column, and none where
+    /// it has not, though the slot then reads index 0; an index resolving to
+    /// nothing is an `Err` claim, 0 over an empty table included.
+    #[test]
+    fn a_versionless_slot_claims_the_name_its_index_resolves_to() {
+        let source = |strings: &[&str], user_column: &[u8]| {
+            let mut table = Vec::new();
+            for s in strings {
+                table.extend_from_slice(&[0x0a, u8::try_from(s.len()).unwrap()]);
+                table.extend_from_slice(s.as_bytes());
+            }
+            // One node, ID 1 at 0, 0; `DenseInfo` with changeset 21.
+            let mut info = vec![0x1a, 1, 42];
+            info.extend_from_slice(user_column);
+            let mut dense = vec![0x0a, 1, 2, 0x2a, u8::try_from(info.len()).unwrap()];
+            dense.extend_from_slice(&info);
+            dense.extend_from_slice(&[0x42, 1, 0, 0x4a, 1, 0]);
+            let mut group = vec![0x12, u8::try_from(dense.len()).unwrap()];
+            group.extend_from_slice(&dense);
+            let mut block = vec![0x0a, u8::try_from(table.len()).unwrap()];
+            block.extend_from_slice(&table);
+            block.extend_from_slice(&[0x12, u8::try_from(group.len()).unwrap()]);
+            block.extend_from_slice(&group);
+            PrimitiveBlock::from_vec(block).unwrap()
+        };
+        // The user column is one zigzag delta: 0, 1 as 2, -1 as 1.
+        for (strings, column, want) in [
+            (&["Alice"][..], &[][..], Some(None)),
+            (&["Alice"], &[0x2a, 1, 0], Some(Some("Alice"))),
+            (&["Alice", ""], &[0x2a, 1, 2], Some(None)),
+            (&["", "Alice"], &[0x2a, 1, 0], Some(None)),
+            (&["", "Alice"], &[0x2a, 1, 2], Some(Some("Alice"))),
+            (&[], &[], Some(None)),
+            (&[], &[0x2a, 1, 0], None),
+            (&["Alice"], &[0x2a, 1, 1], None),
+        ] {
+            let block = source(strings, column);
+            let infos = dense_infos(&block);
+            let claims = infos[0].1.as_ref().unwrap().claims();
+            assert_eq!(claims.changeset, Some(21));
+            assert_eq!(
+                claims.user.transpose().ok(), // ok-deliberate: the table's None is an error
+                want,
+                "{strings:?}, column {column:?}"
+            );
+        }
     }
 
     /// A versioned slot's -1 changeset claims 0, which is what re-encoding

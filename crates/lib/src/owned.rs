@@ -774,9 +774,9 @@ pub(crate) fn element_raw_partial_metadata(
 /// Extract [`RawMetadata`] from a [`DenseNode`](crate::DenseNode), preserving
 /// the raw string table index for the user name, under
 /// [`dense_node_metadata`]'s rules, the plain escape included. For that
-/// escape the user index is judged by the name it resolves to, as
-/// `DenseNodeInfo::claims` judges it: an index naming the empty string is
-/// written as 0, so the plain node does not claim an empty user.
+/// escape the user is the one the slot claims
+/// (`DenseNodeInfo::versionless_user`): a slot claiming none loses its user
+/// column here, so [`RawMetadata`]'s plain form writes no user.
 pub(crate) fn dense_node_raw_metadata(dn: &crate::DenseNode<'_>) -> Result<Option<RawMetadata>> {
     let Some(info) = dn.info() else {
         return Ok(None);
@@ -784,13 +784,17 @@ pub(crate) fn dense_node_raw_metadata(dn: &crate::DenseNode<'_>) -> Result<Optio
     let (timestamp, zero_timestamp_claim) = dense_output_timestamp(dn.id(), info)?;
     let version = reencoded_version(info.version());
     let mut user_sid = info.raw_user_sid();
+    let mut columns = info.columns().for_reencode();
     // Only the plain escape (a rounded-away claim on a versionless slot)
     // judges the user by its name; the dense route copies the index.
-    if zero_timestamp_claim && version < 1 && user_sid != 0 {
-        let name = info
-            .user()
+    if zero_timestamp_claim && version < 1 {
+        let claimed = info
+            .versionless_user()
+            .transpose()
             .map_err(|e| bad_user(e, crate::ElementKind::Node, dn.id(), Some(user_sid)))?;
-        if name.is_empty() {
+        if claimed.is_none() {
+            columns = columns.without_user();
+            // The string-table prune keeps every index it sees here.
             user_sid = 0;
         }
     }
@@ -801,7 +805,7 @@ pub(crate) fn dense_node_raw_metadata(dn: &crate::DenseNode<'_>) -> Result<Optio
         uid: info.uid(),
         user_sid,
         visible: info.visible(),
-        columns: info.columns().for_reencode(),
+        columns,
         zero_timestamp_claim,
     }))
 }
@@ -1380,6 +1384,90 @@ pub(crate) mod tests {
             };
             let claimed = dense.info().unwrap().claimed_milli_timestamp();
             assert_eq!((dense.id(), claimed.map(|t| t.unwrap())), (2, Some(0)));
+        }
+    }
+
+    /// The plain escape writes the user a versionless slot claims: the name
+    /// at string 0 where the group has a user column, and none where it has
+    /// not, though every slot then reads index 0 and that string is a name.
+    /// This compares the raw conversion with what the owned route writes. No
+    /// raw add takes such a table: both seeds refuse one whose string 0 is not
+    /// empty.
+    #[test]
+    fn the_plain_escape_writes_the_claimed_user_of_string_zero() {
+        // One dense node, ID 1, timestamp 500 under granularity 1, over a
+        // table holding "Alice" alone; the user column is one zero delta.
+        let source = |user_column: &[u8]| {
+            let mut info = vec![0x12, 2, 0xe8, 0x07]; // timestamp 500
+            info.extend_from_slice(user_column);
+            let mut dense = vec![0x0a, 1, 2, 0x2a, u8::try_from(info.len()).unwrap()];
+            dense.extend_from_slice(&info);
+            dense.extend_from_slice(&[0x42, 1, 0, 0x4a, 1, 0]);
+            let mut group = vec![0x12, u8::try_from(dense.len()).unwrap()];
+            group.extend_from_slice(&dense);
+            let mut block = vec![0x0a, 7, 0x0a, 5];
+            block.extend_from_slice(b"Alice");
+            block.extend_from_slice(&[0x12, u8::try_from(group.len()).unwrap()]);
+            block.extend_from_slice(&group);
+            with_date_granularity(block, 1)
+        };
+        for (column, want) in [(&[][..], None), (&[0x2a, 1, 0], Some("Alice"))] {
+            let block = source(column);
+            let Some(Element::DenseNode(dn)) = block.elements().next() else {
+                panic!("dense source");
+            };
+            let raw = super::dense_node_raw_metadata(&dn).unwrap().unwrap();
+            assert_eq!(
+                raw.plain_claim_metadata().user_sid,
+                want.map(|_| 0),
+                "raw, {want:?}"
+            );
+            let mut owned = BlockBuilder::new();
+            super::add_owned_node(&mut owned, &read_dense_node(&dn).unwrap());
+            let out = one_block(&mut owned);
+            let Some(Element::Node(plain)) = out.elements().next() else {
+                panic!("the versionless node is written plain");
+            };
+            let user = plain.info().user().map(Result::unwrap);
+            assert_eq!(user, want, "owned");
+        }
+    }
+
+    /// Over a table a raw add takes, the plain escape writes the claimed name
+    /// under either seed, and none for an index other than 0 that resolves to
+    /// the empty string.
+    #[test]
+    fn a_raw_add_writes_the_claimed_user_of_the_plain_escape() {
+        for (sid, want) in [(0u8, None), (1, Some("Alice")), (2, None)] {
+            // One dense node, ID 1, timestamp 500 under granularity 1, over
+            // the table "", "Alice", ""; the user column is a zigzag delta.
+            let mut bytes = vec![0x0a, 11, 0x0a, 0, 0x0a, 5];
+            bytes.extend_from_slice(b"Alice");
+            bytes.extend_from_slice(&[0x0a, 0, 0x12, 20, 0x12, 18, 0x0a, 1, 2]);
+            bytes.extend_from_slice(&[0x2a, 7, 0x12, 2, 0xe8, 0x07, 0x2a, 1, 2 * sid]);
+            bytes.extend_from_slice(&[0x42, 1, 0, 0x4a, 1, 0]);
+            let block = with_date_granularity(bytes, 1);
+            let Some(Element::DenseNode(dn)) = block.elements().next() else {
+                panic!("dense source");
+            };
+            let raw = super::dense_node_raw_metadata(&dn).unwrap();
+            for whole in [true, false] {
+                let mut bb = BlockBuilder::new();
+                if whole {
+                    bb.pre_seed_string_table(&block).unwrap();
+                } else {
+                    bb.pre_seed_subset_string_table(&block, &[true, want.is_some(), false])
+                        .unwrap();
+                }
+                bb.add_node_raw(1, 0, 0, std::iter::empty(), raw.as_ref())
+                    .unwrap();
+                let out = one_block(&mut bb);
+                let Some(Element::Node(plain)) = out.elements().next() else {
+                    panic!("the versionless node is written plain");
+                };
+                let user = plain.info().user().map(Result::unwrap);
+                assert_eq!(user, want, "index {sid}, whole table: {whole}");
+            }
         }
     }
 

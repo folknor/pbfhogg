@@ -119,8 +119,13 @@ const STRINGS: [&str; 6] = ["", "mapper", "highway", "primary", "name", "outer"]
 /// A block of `groups` with date granularity 1, so a timestamp is in
 /// milliseconds on the wire.
 fn block(groups: &[Vec<u8>]) -> Vec<u8> {
+    block_over(&STRINGS, groups)
+}
+
+/// [`block`] over a string table of its own.
+fn block_over(strings: &[&str], groups: &[Vec<u8>]) -> Vec<u8> {
     let mut table = Msg::default();
-    for s in STRINGS {
+    for s in strings {
         table = table.bytes(1, s.as_bytes());
     }
     let mut m = Msg::default().bytes(1, &table.0);
@@ -385,6 +390,110 @@ fn plain_and_dense_presence_rules() {
             ..NormalizedMeta::default()
         })
     );
+}
+
+/// A dense group of one node per user index, IDs from 1, version 0 in every
+/// slot and a changeset, with the user column only when `user_sids` is
+/// `Some`.
+fn versionless_nodes(nodes: usize, user_sids: Option<&[i64]>) -> Vec<u8> {
+    let ids: Vec<i64> = (1..).take(nodes).collect();
+    let mut info = Msg::default()
+        .packed(1, &vec![0; nodes])
+        .delta(3, &vec![42; nodes]);
+    if let Some(sids) = user_sids {
+        info = info.delta(5, sids);
+    }
+    let d = Msg::default()
+        .delta(1, &ids)
+        .bytes(5, &info.0)
+        .delta(8, &vec![550_000_000; nodes])
+        .delta(9, &vec![120_000_000; nodes]);
+    Msg::default().bytes(2, &d.0).0
+}
+
+/// A versionless dense slot claims the user name its index resolves to,
+/// whatever the index: a table can hold a name at 0 and the empty string
+/// anywhere, or nowhere. A group without the user column claims none. This
+/// tests the independent decoder that the library is compared with, which has
+/// the rule on its own.
+#[test]
+fn a_versionless_user_is_judged_by_its_name_not_its_index() {
+    let dir = crate::common::test_scratch();
+    for (what, strings, sids, want) in [
+        ("no column", &["Alice"][..], None, vec![None]),
+        (
+            "a name at 0",
+            &["Alice"],
+            Some(&[0][..]),
+            vec![Some("Alice")],
+        ),
+        (
+            "the empty string at 1",
+            &["Alice", ""],
+            Some(&[1, 0]),
+            vec![None, Some("Alice")],
+        ),
+        (
+            "the reserved layout",
+            &["", "Alice"],
+            Some(&[0, 1]),
+            vec![None, Some("Alice")],
+        ),
+    ] {
+        let path = dir.path().join("user.pbf");
+        write_unindexed_blocks(
+            &path,
+            &[block_over(strings, &[versionless_nodes(want.len(), sids)])],
+        );
+        let users: Vec<Option<String>> = read_normalized_decoded(&path)
+            .nodes
+            .into_iter()
+            .map(|n| n.meta.expect("the changeset is a claim").user)
+            .collect();
+        let want: Vec<Option<String>> = want.into_iter().map(|u| u.map(str::to_owned)).collect();
+        assert_eq!(users, want, "{what}");
+    }
+    // An index that resolves to nothing is refused, 0 included.
+    for (strings, sid) in [(&[][..], 0), (&["Alice"], 1), (&["Alice"], -1)] {
+        let path = dir.path().join("bad_user.pbf");
+        write_unindexed_blocks(
+            &path,
+            &[block_over(strings, &[versionless_nodes(1, Some(&[sid]))])],
+        );
+        assert!(refused(&path), "index {sid} of {strings:?}");
+    }
+}
+
+/// The full digest covers the claimed name, so where a writer put its
+/// strings does not move it.
+#[cfg(feature = "inspect")]
+#[test]
+fn the_full_digest_does_not_depend_on_where_a_user_name_is_stored() {
+    let dir = crate::common::test_scratch();
+    let digest = |name: &str, strings: &[&str], sids: &[i64]| {
+        let path = dir.path().join(name);
+        frame_fixture_blocks(
+            &path,
+            &[block_over(
+                strings,
+                &[versionless_nodes(sids.len(), Some(sids))],
+            )],
+            FixtureFraming::NON_INDEXED,
+        );
+        pbfhogg::inspect::digest(
+            path.as_path(),
+            &pbfhogg::inspect::DigestOptions::default(),
+            &crate::common::test_host(),
+        )
+        .expect("digest")
+    };
+    let reserved = digest("reserved.pbf", &["", "Alice"], &[1, 0]);
+    let swapped = digest("swapped.pbf", &["Alice", ""], &[0, 1]);
+    assert_eq!(reserved, swapped);
+    // The name counts, at string 0 too.
+    let alice = digest("alice.pbf", &["Alice"], &[0]);
+    let bob = digest("bob.pbf", &["Bob"], &[0]);
+    assert_ne!(alice, bob);
 }
 
 /// Tags compare in stored order, duplicate keys included.

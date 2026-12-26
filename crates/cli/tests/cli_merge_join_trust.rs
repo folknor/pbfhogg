@@ -312,7 +312,7 @@ fn understated_max_id_is_rejected_not_silently_truncated() {
          block; stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("this run places and counts the blob by its claim"),
+        stderr.contains("but the decoded blob"),
         "error should say the metadata contradicts the payload; got:\n{stderr}"
     );
 }
@@ -348,13 +348,7 @@ fn understated_max_id_is_rejected_at_every_worker_count() {
     });
     std::fs::write(&lying_new, forged).expect("write forged");
 
-    assert_both_paths(
-        &old,
-        &lying_new,
-        &[],
-        2,
-        Some("this run places and counts the blob by its claim"),
-    );
+    assert_both_paths(&old, &lying_new, &[], 2, Some("but the decoded blob"));
 }
 
 /// A same-kind ID regression, which is the layout `degrade --unsort`
@@ -1022,13 +1016,7 @@ fn a_held_repeat_does_not_hide_an_understated_max_id() {
     });
     std::fs::write(&lying, forged).expect("write forged");
     assert_both_paths(&old, &honest, &[], 1, None);
-    assert_both_paths(
-        &old,
-        &lying,
-        &[],
-        2,
-        Some("this run places and counts the blob by its claim"),
-    );
+    assert_both_paths(&old, &lying, &[], 2, Some("but the decoded blob"));
 }
 
 /// A claim-disjoint blob is emitted whole as one-sided, so its claim decides
@@ -1049,13 +1037,7 @@ fn a_one_sided_blob_with_an_understated_last_id_is_refused() {
     std::fs::write(&lying, forged).expect("write forged");
     assert_both_paths(&old, &honest, &[], 1, None);
     for args in [&[][..], &["-c"], &["-q"]] {
-        assert_both_paths(
-            &old,
-            &lying,
-            args,
-            2,
-            Some("this run places and counts the blob by its claim"),
-        );
+        assert_both_paths(&old, &lying, args, 2, Some("but the decoded blob"));
     }
 }
 
@@ -1074,13 +1056,7 @@ fn a_one_sided_blob_with_an_overstated_first_id_is_refused() {
     let forged = crate::common::adversarial::forge_indexdata_range(&bytes, 1, 2, 2, None);
     std::fs::write(&lying, forged).expect("write forged");
     assert_both_paths(&old, &honest, &[], 1, None);
-    assert_both_paths(
-        &old,
-        &lying,
-        &[],
-        2,
-        Some("this run places and counts the blob by its claim"),
-    );
+    assert_both_paths(&old, &lying, &[], 2, Some("but the decoded blob"));
 }
 
 /// A mixed-sign claim cannot name its first element, so the header order

@@ -373,11 +373,12 @@ impl std::fmt::Display for ResolvedBackend {
 ///   off.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
 ///   regular file, this build lacks the feature that the output backend needs,
-///   the [options cannot be combined](AddLocationsToWaysOptions::validate), the
-///   input has history and
-///   [`keep_untagged_nodes`](AddLocationsToWaysOptions::keep_untagged_nodes) is
-///   off, or
+///   the [options cannot be combined](AddLocationsToWaysOptions::validate), or
 ///   the host grants too few file descriptors for [`LocationIndex::External`].
+/// - [`HistoryNotAccepted`](crate::ErrorKind::HistoryNotAccepted): the input
+///   declares history, and
+///   [`keep_untagged_nodes`](AddLocationsToWaysOptions::keep_untagged_nodes) is
+///   off.
 /// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has no
 ///   indexdata, and
 ///   [`allow_unindexed`](AddLocationsToWaysOptions::allow_unindexed) is off, or
@@ -464,7 +465,7 @@ fn add_locations_to_ways_to<'a>(
     // pass has the counts needed to size it.
     let mut front = InputFront::open(input, options.direct_reads, host)?;
     let header = front.header()?;
-    refuse_partial_history(header, options)?;
+    refuse_partial_history(header, input.path(), options)?;
     let locations_on_ways = header.has_locations_on_ways();
     // Auto-select: sparse unless the input qualifies for external AND a
     // known page-cache budget is exceeded by the estimated store (see
@@ -578,13 +579,15 @@ fn add_locations_to_ways_to<'a>(
 /// take a pass over all of them first.
 fn refuse_partial_history(
     header: &crate::HeaderBlock,
+    path: &std::path::Path,
     options: &AddLocationsToWaysOptions,
 ) -> Result<()> {
     if header.has_historical_information() && !options.keep_untagged_nodes {
-        return Err(Error::invalid_argument(
+        return Err(crate::error::new_history_not_accepted(
             "the input PBF declares HistoricalInformation, so every node has to be kept: to drop \
              the versions of a node that have no tags could bring a deleted node back",
-        ));
+        )
+        .locate(crate::error::Location::in_file(path)));
     }
     Ok(())
 }

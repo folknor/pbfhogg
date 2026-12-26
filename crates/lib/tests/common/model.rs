@@ -804,7 +804,7 @@ impl DenseSlot {
                 milli_timestamp: (self.milli != 0).then_some(self.milli),
                 changeset: (self.changeset > 0).then_some(self.changeset),
                 uid: (self.uid > 0).then_some(self.uid),
-                user: (self.user_sid != 0)
+                user: (!columns.user_sid.is_empty())
                     .then(user)
                     .filter(|user| !user.is_empty()),
                 visible: (!self.visible).then_some(false),

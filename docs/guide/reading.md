@@ -432,7 +432,8 @@ for downstream reuse: a per-way-blob bitmap in BlobHeader field 5
 BlobHeader field 5. `Way::shared_node_pins()` exposes field 20 whenever it is
 present, including in files whose writers carried it through without the
 declaration. Check `HeaderBlock::has_shared_node_pins_v1()` before relying
-on the bitmap. This example reads both raw payloads.
+on the bitmap. Where a header or a way holds one of the fields more than once,
+the last one counts, even if it is empty. This example reads both bitmaps.
 
 ```rust
 use pbfhogg::{BlobReader, BlobDecode, Element};

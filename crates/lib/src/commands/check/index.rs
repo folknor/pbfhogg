@@ -437,6 +437,11 @@ fn diff_blob(
         // cannot tell them apart because it does not need to - both mean
         // "decode the blob" - but a verifier that cannot tell them apart passes
         // the single most obviously broken input there is.
+        //
+        // The walks of the other checks stop at such a blob as one without
+        // indexdata, in a file where other blobs have some: what they need is
+        // a claim to go by. Here the bytes are the finding, and the blob is
+        // not reported as missing its indexdata as well.
         if stored_present {
             out.push(BlobIndexViolationKind::MalformedIndexdata);
         }

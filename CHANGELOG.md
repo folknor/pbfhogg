@@ -7,7 +7,8 @@ operations behind nearly all commands are a documented library API. Who has to a
 
 - Scripts that read the numbers of blobs from `inspect` or `check --index`, that
   read the summary of `diff`, `apply-changes` or `add-locations-to-ways`, or
-  that check the `schema_version` of `inspect --json`, and config files of
+  that check the `schema_version` of `inspect --json`, whoever keeps digests of
+  `digest --form full` to compare with later, and config files of
   `extract --config` with keys that pbfhogg does not know. The command line has
   every command, as before.
 - Programs that name items of the library by anything but their shortest path, or
@@ -46,6 +47,9 @@ Geocode indexes built with 0.7 can still be read.
   `right` are the elements that only one file has, and `different` those that are in
   both and differ. `left` and `right` were all elements of a file, and `different` had
   the created and deleted ones too.
+- `digest --form full` is `v5`, so its digests cannot be compared with those of
+  0.7, which are `v3`. A packed node without a version now counts with its user
+  name wherever the file stores that name.
 - `add-locations-to-ways` refuses a file with history unless `--keep-untagged-nodes`
   is given, and so does `transform::add_locations_to_ways`. It dropped the versions of
   a node that have no tags, so that a deleted node could be back in a snapshot
@@ -161,6 +165,14 @@ Geocode indexes built with 0.7 can still be read.
   `bool`. That of `FilterByTagsOptions` takes the expressions, and that of
   `CountTagsOptions` has them.
 - `parse_rfc3339_utc` and `TimestampError` are no longer public API.
+- Three faults of a file that were `InvalidArgument` or `InvalidData` in some
+  operations have an `ErrorKind` that says what they are. A file that does not declare
+  `LocationsOnWays` is `MissingFeature` in `apply_changes`, `diff`, `diff_stats` and
+  `digest` too. A file that declares history is the new `HistoryNotAccepted` in
+  `add_locations_to_ways`, `filter_by_tags`, `apply_changes` and
+  `check_way_locations`, where they cannot take it. A blob that is not what its
+  indexdata claims is `IndexdataMismatch` in `digest` too. Converted to a
+  `std::io::Error`, `MissingFeature` is `InvalidData` and no longer `Other`.
 
 Take care with these. Code that is changed only until it compiles can do something
 else than before:
@@ -396,6 +408,8 @@ In `geojson`:
   `CheckReferencesOptions` check the elements alone, where false indexdata can
   hide a fault or stops the check. `check_ids_and_references` does so for both
   checks if one is told to.
+- `inspect --show` takes `--distrust-metadata`, which finds an element that false
+  indexdata hides.
 - `pbfhogg::ElementId`, the kind and ID of an element, read from and written
   as text such as `w123`.
 - Regions can be read from GeoJSON text, with `Polygon::from_geojson`, and
@@ -405,6 +419,12 @@ In `geojson`:
 
 ### Fixed
 
+- The user name of a packed node without a version was dropped by everything that
+  prints or compares metadata if the file stores the name as the first of its
+  strings, where most files have an empty one.
+- `digest --form full` refuses a file that declares `pbfhogg.WayMembers-v1` and has a
+  blob with an empty way member field after another one, as it refuses any other
+  malformed one. It went by the earlier field.
 - `changes::apply_changes` could delete its base. If the file had been renamed since
   it was pinned, and the output was to replace it under its new name, the call did
   not notice. It now goes by the file that was pinned, and looks again right before
@@ -479,6 +499,9 @@ In `geojson`:
   compares very high counts exactly.
 - `inspect --get` for a header field that the file does not have, beside
   `--extended` or `--locations`, says so. It said that the key is unknown.
+- `inspect --show` and `inspect::find_element` refuse a file if a blob they decode
+  holds another kind of element than its indexdata claims, as most commands do. An
+  answer from such a file gave no sign that others could be missing.
 - An error of `inspect --show` about a blob that cannot be decoded says which
   blob of which file it is. A lookup that is cancelled before its end prints
   nothing.

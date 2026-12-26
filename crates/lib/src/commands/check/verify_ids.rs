@@ -108,7 +108,9 @@ pub enum IdViolation {
         element: ElementId,
     },
     /// Elements of a kind come after those of a kind that belongs after them.
-    /// Each pair of kinds is reported once for the file.
+    /// Each pair of kinds is reported once for the file. If the file has
+    /// indexdata and it is not distrusted, this goes by the kinds that the blobs
+    /// claim, so a blob without elements can be the one that is out of place.
     KindOrder {
         /// The kind that comes too late.
         found: ElementKind,
@@ -380,8 +382,9 @@ fn violation_to_json(v: &IdViolation) -> serde_json::Value {
 ///   [`type_filter`](CheckIdsOptions::type_filter) leaves out is not decoded.
 ///   If the claim is false, elements in it go unchecked, and the file can pass
 ///   although it should not.
-/// - A blob without any element counts as the kind it claims, so it can be
-///   reported as out of order.
+/// - The order of the kinds is judged by what the blobs claim, for all kinds,
+///   those that `type_filter` leaves out too. So a blob without any element
+///   counts as the kind it claims, and can be reported as out of order.
 ///
 /// [`distrust_blob_indexes`](CheckIdsOptions::distrust_blob_indexes) makes the
 /// check go by the elements alone. It stops at a file of which only some blobs
@@ -1518,6 +1521,15 @@ pub(super) fn settle_overflow(
 /// positions on an unindexed one ([`GroupKinds`]). A pair is inverted when
 /// the lower kind's last position lies past the higher kind's first; equal
 /// positions (two kinds in one group) are in order.
+///
+/// On an indexed file the claims decide, not the elements, so an empty blob
+/// counts as the kind it claims. Type order is judged for every kind whatever
+/// `type_filter` says, without decoding the blobs of the kinds it leaves
+/// out, and an empty blob among those looks like any other. Leaving empty
+/// blobs out only where they are decoded would make this verdict depend on
+/// the filter. `distrust_blob_indexes` judges the elements instead. The block
+/// builder writes no empty block, and `check --index` reports one that has
+/// indexdata.
 ///
 /// Emits one `KindOrder` violation per inversion found (bounded at three:
 /// node-way, node-relation, way-relation), each counted whether or not it

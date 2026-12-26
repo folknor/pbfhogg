@@ -2409,8 +2409,8 @@ fn a_check_that_distrusts_the_indexdata_does_not_stop_at_a_false_claim() {
 }
 
 /// By default a blob without elements counts as the kind it claims, so it can
-/// be out of order. Told to distrust the indexdata the check sees that nothing
-/// is.
+/// be out of order, whether its kind is one whose IDs are checked or not. Told
+/// to distrust the indexdata the check sees that nothing is.
 #[test]
 fn an_empty_blob_is_out_of_order_only_by_its_claim() {
     let dir = crate::common::test_scratch();
@@ -2428,17 +2428,24 @@ fn an_empty_blob_is_out_of_order_only_by_its_claim() {
     });
     let path = dir.path().join("empty-way-blob.osm.pbf");
     std::fs::write(&path, empty).expect("write the fixture");
+    let nodes_only = pbfhogg::TypeFilter {
+        nodes: true,
+        ..pbfhogg::TypeFilter::none()
+    };
     for (distrust_blob_indexes, want) in [(false, vec!["node after way"]), (true, vec![])] {
-        let options = pbfhogg::inspect::CheckIdsOptions {
-            distrust_blob_indexes,
-            ..Default::default()
-        };
-        let report = pbfhogg::inspect::check_ids(&path, &options, &host)
-            .expect("runs")
-            .into_report()
-            .expect("completes");
-        assert_eq!(id_details(&report), want);
-        assert_eq!(id_counts(&report), [Some(1), Some(0), Some(0)]);
+        for (type_filter, others) in [(pbfhogg::TypeFilter::all(), Some(0)), (nodes_only, None)] {
+            let options = pbfhogg::inspect::CheckIdsOptions {
+                distrust_blob_indexes,
+                type_filter,
+                ..Default::default()
+            };
+            let report = pbfhogg::inspect::check_ids(&path, &options, &host)
+                .expect("runs")
+                .into_report()
+                .expect("completes");
+            assert_eq!(id_details(&report), want);
+            assert_eq!(id_counts(&report), [Some(1), others, others]);
+        }
     }
 }
 

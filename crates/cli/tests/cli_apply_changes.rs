@@ -1875,6 +1875,12 @@ fn merge_locations_on_ways_requires_base_feature() {
         "error should mention LocationsOnWays; stderr:\n{}",
         out.stderr_str(),
     );
+    assert!(
+        out.stderr_str()
+            .contains("add-locations-to-ways --keep-untagged-nodes"),
+        "the advice makes a base that later runs can use; stderr:\n{}",
+        out.stderr_str(),
+    );
 }
 
 fn pb_varint(mut v: u64, out: &mut Vec<u8>) {

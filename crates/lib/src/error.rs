@@ -127,6 +127,16 @@ pub(crate) fn new_missing_feature(feature: &'static str) -> Error {
     new_error(ErrorKind::MissingFeature(feature))
 }
 
+/// The input declares `HistoricalInformation` and the operation, with the
+/// options it was given, cannot take it; see
+/// [`ErrorKind::HistoryNotAccepted`].
+#[cold]
+pub(crate) fn new_history_not_accepted(reason: &'static str) -> Error {
+    new_error(ErrorKind::HistoryNotAccepted {
+        reason: Cow::Borrowed(reason),
+    })
+}
+
 #[cold]
 pub(crate) fn new_unsupported_required_feature(feature: String) -> Error {
     new_error(ErrorKind::UnsupportedRequiredFeature(feature))
@@ -169,7 +179,7 @@ pub(crate) fn new_indexdata_mismatch(reason: impl Into<Cow<'static, str>>) -> Er
 }
 
 /// A blob's indexdata claims `claimed` elements and the decoded blob holds
-/// `found` elements, found by a run that routed the blob on that claim.
+/// `found` elements.
 #[cold]
 pub(crate) fn new_kind_contradiction(
     claimed: crate::ElementKind,
@@ -610,6 +620,7 @@ impl Error {
             | ErrorKind::UnsupportedRequiredFeature(_)
             | ErrorKind::MissingIndexdata { .. }
             | ErrorKind::Unsorted { .. }
+            | ErrorKind::HistoryNotAccepted { .. }
             | ErrorKind::IndexdataMismatch { .. }
             | ErrorKind::MissingNodeLocations { .. }
             | ErrorKind::SparseExportOverBudget { .. }
@@ -794,7 +805,8 @@ pub enum ErrorKind {
     WireFormat { msg: &'static str },
     /// The first blob in the PBF file is not an `OsmHeader` blob.
     MissingHeader,
-    /// The input header does not declare a feature required by the operation.
+    /// The input header does not declare a feature required by the operation,
+    /// with the options it was given. Carries the feature string.
     MissingFeature(&'static str),
     /// The input header declares a required feature pbfhogg does not
     /// implement, so its blocks cannot be interpreted. Carries the feature
@@ -804,6 +816,7 @@ pub enum ErrorKind {
     /// run without it. `reason` is a complete sentence saying why it
     /// matters. Whether the caller can grant a slower fallback, and how, is
     /// the caller's business: the text names no flag and no command.
+    /// Indexdata that cannot be read counts as none.
     /// `partial` is set when the file carries indexdata on some data blobs
     /// and not others; no fallback runs on such a file, so a caller has no
     /// slower path to grant and only re-indexing helps. Unset, it says only
@@ -820,6 +833,11 @@ pub enum ErrorKind {
     /// Diagnosing this requires checking element order as well as metadata:
     /// consistent indexdata alone does not establish sorted elements.
     Unsorted { reason: Cow<'static, str> },
+    /// The header of the input declares that it can hold several versions of an
+    /// element (`HistoricalInformation`), and the operation cannot take that
+    /// with the options it was given. `reason` says why. Some operations can
+    /// with other options, which their documentation names.
+    HistoryNotAccepted { reason: Cow<'static, str> },
     /// A blob's indexdata (the `BlobHeader` element-kind and ID-range
     /// claim, including its element count) disagrees with what the blob
     /// holds. `reason` says how. Checking metadata diagnoses the disagreement;
@@ -1443,8 +1461,10 @@ impl From<Error> for io::Error {
             ErrorKind::Io(inner) => inner.kind(),
             ErrorKind::PlatformUnsupported { .. } => io::ErrorKind::Unsupported,
             ErrorKind::InvalidData { .. }
+            | ErrorKind::MissingFeature(_)
             | ErrorKind::MissingIndexdata { .. }
             | ErrorKind::Unsorted { .. }
+            | ErrorKind::HistoryNotAccepted { .. }
             | ErrorKind::IndexdataMismatch { .. }
             | ErrorKind::MissingNodeLocations { .. }
             | ErrorKind::InputReplaced
@@ -1565,6 +1585,7 @@ impl fmt::Display for Message<'_> {
             // advice to give (the CLI maps each kind to its own).
             ErrorKind::MissingIndexdata { ref reason, .. }
             | ErrorKind::Unsorted { ref reason }
+            | ErrorKind::HistoryNotAccepted { ref reason }
             | ErrorKind::IndexdataMismatch { ref reason, .. } => f.write_str(reason),
             ErrorKind::MissingNodeLocations { count, counted } => counted.describe(f, count),
             ErrorKind::SparseExportOverBudget { budget_bytes, .. } => write!(
@@ -1640,20 +1661,10 @@ impl fmt::Display for Message<'_> {
                     "the invocation has been sealed and admits nothing more; nothing was done"
                 )
             }
-            // No CLI flag names here. This is a library `Display` impl and
-            // it has no idea which front end is reading it; naming
-            // `--type node` made the library a dependency of the CLI's
-            // argument surface. The hint stays, phrased in terms of the
-            // file, so any caller can act on it.
+            // The operation that needs the feature is the context of the
+            // error; what to do about it is the front end's advice.
             ErrorKind::MissingFeature(feature) => {
-                write!(f, "input PBF is missing required feature: {feature}")?;
-                if feature == crate::HeaderBlock::LOCATIONS_ON_WAYS {
-                    write!(
-                        f,
-                        "; way geometry needs an input carrying inline way-node coordinates"
-                    )?;
-                }
-                Ok(())
+                write!(f, "the input header does not declare {feature}")
             }
         }
     }

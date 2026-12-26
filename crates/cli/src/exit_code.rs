@@ -179,6 +179,12 @@ pub struct Advice {
     /// (`apply-changes --locations-on-ways`), where unresolved node
     /// locations most often mean a base that lost its untagged nodes.
     pub merge_locations: bool,
+    /// Whether `--distrust-metadata` is on offer for looking an element up
+    /// (`inspect --show`).
+    pub search_every_blob: bool,
+    /// What to do with a file with history that the command line does not
+    /// take.
+    pub history: Option<&'static str>,
 }
 
 /// What `cat --reindex` does for a file with false indexdata, and when it
@@ -234,10 +240,26 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
             input_word(error, "input.osm.pbf"),
             input_word(error, "input.osm.pbf")
         )),
+        ErrorKind::MissingFeature(feature)
+            if advice.merge_locations && *feature == pbfhogg::HeaderBlock::LOCATIONS_ON_WAYS =>
+        {
+            Some(format!(
+                ". Make the base with its locations first:\n\n  pbfhogg add-locations-to-ways \
+                 --keep-untagged-nodes {} -o located.osm.pbf\n\nIt has to keep the untagged \
+                 nodes: ways that later changes modify can need them.",
+                input_word(error, "base.osm.pbf")
+            ))
+        }
+        ErrorKind::HistoryNotAccepted { .. } => advice.history.map(str::to_owned),
         ErrorKind::IndexdataMismatch { .. } => {
             let input = input_word(error, "input.osm.pbf");
+            let search = if advice.search_every_blob {
+                "; pass --distrust-metadata to look in every blob, whatever its indexdata claims"
+            } else {
+                ""
+            };
             Some(format!(
-                "; `pbfhogg check --index {input}` reports which blobs disagree with their \
+                "{search}; `pbfhogg check --index {input}` reports which blobs disagree with their \
                  contents, and `pbfhogg cat --reindex {input} -o reindexed.osm.pbf` {REINDEX_ADVICE}"
             ))
         }

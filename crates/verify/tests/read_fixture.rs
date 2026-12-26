@@ -270,7 +270,7 @@ fn repeat_fault(args: &[&str], fault: &str) -> Option<i32> {
     }
     if matches!(fault, "repeats" | "lone-refusal") && pbfhogg_default_tags_filter(args) {
         eprintln!(
-            "tags-filter without omit-referenced selects objects by ID, and the input repeats \
+            "objects are selected by ID to include what they refer to, and the input repeats \
              an ID whose records disagree about the expressions"
         );
         return Some(2);

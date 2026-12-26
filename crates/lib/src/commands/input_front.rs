@@ -187,6 +187,27 @@ pub(crate) fn require_sorted(
     Ok(())
 }
 
+/// Check that a PBF file declares `LocationsOnWays`, which `needed_for` cannot
+/// do without. The error is [`ErrorKind::MissingFeature`] with `needed_for`
+/// as its context, located at `path`; every operation that needs the
+/// declaration refuses through here, so the kind is one.
+///
+/// [`ErrorKind::MissingFeature`]: crate::ErrorKind::MissingFeature
+pub(crate) fn require_locations_on_ways(
+    header: &HeaderBlock,
+    path: &Path,
+    needed_for: &'static str,
+) -> Result<()> {
+    if header.has_locations_on_ways() {
+        return Ok(());
+    }
+    Err(
+        crate::error::new_missing_feature(HeaderBlock::LOCATIONS_ON_WAYS)
+            .context(needed_for)
+            .locate(crate::error::Location::in_file(path)),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

@@ -15,7 +15,7 @@ use flate2::Compress;
 use flate2::Compression as FlateCompression;
 use flate2::FlushCompress;
 use flate2::Status;
-use protohoggr::{encode_bytes_field, encode_int32_field};
+use protohoggr::{encode_bytes_field, encode_bytes_field_always, encode_int32_field};
 use zstd::zstd_safe::{self, CCtx, CParameter};
 
 use crate::read::blob_wire::{MAX_BLOB_DATASIZE, MAX_BLOB_HEADER_SIZE, MAX_BLOB_MESSAGE_SIZE};
@@ -914,12 +914,12 @@ fn compress_zlib(uncompressed: &[u8], level: ZlibLevel, scratch: &mut FrameScrat
 /// `writer_tagdata_dropped_oversize`) so the loss is observable rather than
 /// silent.
 ///
-/// `indexdata` and `way_members` are *not* droppable. Both are consumed as
-/// claims about blob contents rather than as hints: an absent `WayMembers-v1`
-/// bitmap on one blob of a file whose `HeaderBlock` advertises the feature
-/// reads as "this blob has no way-member nodes", which would silently drop
-/// nodes. If the header still overflows once `tagdata` is gone, that is a
-/// hard error naming the field responsible.
+/// `indexdata` and `way_members` are *not* droppable. A file indexed on some
+/// blobs alone is refused by most of its readers, and one whose `HeaderBlock`
+/// declares `WayMembers-v1` carries a payload on every way blob (ADR-0007),
+/// so a dropped one leaves a file that does not hold what it declares. If the
+/// header still overflows once `tagdata` is gone, that is a hard error naming
+/// the field responsible.
 pub(crate) fn encode_blob_header_into(
     blob_type: &str,
     datasize: i32,
@@ -980,9 +980,10 @@ fn encode_blob_header_fields(
     if let Some(data) = tagdata {
         encode_bytes_field(buf, blob_header::TAGDATA, data);
     }
-    // Field 5: WayMembers-v1 payload (optional bytes).
+    // Field 5: WayMembers-v1 payload (optional bytes). Written even when
+    // empty: that is malformed, and copying it must not make it absent.
     if let Some(data) = way_members {
-        encode_bytes_field(buf, blob_header::WAYMEMBERS, data);
+        encode_bytes_field_always(buf, blob_header::WAYMEMBERS, data);
     }
 }
 
@@ -1160,7 +1161,6 @@ mod tests {
     #[test]
     #[allow(clippy::cast_possible_truncation)]
     fn body_head_and_payload_spell_the_whole_blob() {
-        use protohoggr::encode_bytes_field_always;
         let block: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         for compression in [
             Compression::None,
@@ -1555,6 +1555,15 @@ mod tests {
         match WireBlobHeader::parse(&bytes, false, false, false) {
             Ok(skipped) => assert!(skipped.waymembers.is_none()),
             Err(err) => panic!("failed to parse toggle-off header: {err}"),
+        }
+
+        // An empty payload is malformed, and a copied one stays so: dropped,
+        // it would read as absent.
+        encode_blob_header_into("OSMData", 12, None, None, Some(&[]), &mut bytes)
+            .expect("an empty payload must encode");
+        match WireBlobHeader::parse(&bytes, false, false, true) {
+            Ok(parsed) => assert_eq!(parsed.waymembers.as_deref(), Some([].as_slice())),
+            Err(err) => panic!("failed to parse an empty payload: {err}"),
         }
     }
 

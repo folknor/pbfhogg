@@ -366,49 +366,6 @@ negative time go different ways. The docs of `repack` and
 `add_locations_to_ways` already say "cut" and "rounded down". Other operations
 may say the same in other words.
 
-## CMD-149 - Open questions about which error an inspect operation gives
-
-Reported by: the implementer of the `inspect` digest and checks, with its spar
-partner (2026-12-26). Questions, not established defects.
-
-- A blob whose kind contradicts its indexdata is `IndexdataMismatch` in most
-  operations and `InvalidData` in `digest`, where it is one of four compared
-  claims. One kind for all four may be better. Documented as it is.
-- `ContentLocations` refuses a file that does not declare `LocationsOnWays` as
-  `InvalidArgument`, as `diff` does, and `check_way_locations` refuses a file
-  with history the same way. Both depend on the file, so `InvalidData` could be
-  argued by the rule that values built in code are arguments and faults read
-  from input are data.
-- In a file where one blob has indexdata that cannot be read and others have
-  indexdata that can, `check --ids`, `--refs` and `--locations` stop because
-  the file is partially indexed, while `check --index` reports that blob as
-  malformed and says nothing of the coverage (`verify_blob` in
-  `commands/check/index.rs` asks whether indexdata is there, the walk whether
-  it can be read). Both are documented. Whether they should use the same words
-  is not settled.
-- `find_element` does not check a decoded blob against the kind it claims,
-  where most operations refuse as `IndexdataMismatch`. Kept so that a suspect
-  file can be looked at; a file with false claims can then answer with no sign
-  of it. Documented.
-- When one blob has a kind that contradicts its claim and a coordinate that
-  does not fit, the kind is reported. Which of several damaged blobs
-  `measure_node_coordinates` reports is not fixed, since the workers race. The
-  docs promise neither.
-- An unknown key of `inspect --get` is refused in `run_inspect`, before the
-  input is opened but after the checks all commands share. A parser of the
-  argument, as for `--show`, would give clap's message instead.
-
-## CMD-151 - An empty blob claiming ways can fail check --ids on an ordered file
-
-Reported by: the implementer of the `inspect` checks (2026-12-26). Documented
-and tested behaviour; whether it is right is open.
-
-A blob without elements counts, for the order of the kinds, as the kind its
-indexdata claims. An empty blob claiming ways before a node blob makes
-`check --ids` fail a file in which no element is out of order, and
-`distrust_blob_indexes` avoids it. By `reference/indexdata-trust.md` only a
-hand-made file has such a blob; that was not checked.
-
 ## CMD-156 - One feature with many long tags can fill the memory of an export
 
 Reported by: the spar partner of the `geojson` entry points and of the located

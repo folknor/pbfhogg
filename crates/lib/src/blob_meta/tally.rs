@@ -94,9 +94,10 @@ impl IdTally {
         } else {
             "the decoded blob's first elements include"
         };
+        // Not what the run uses the claim for: that differs by command, and
+        // digest only checks it.
         crate::error::new_indexdata_mismatch(format!(
-            "blob indexdata claims {} {} elements with ids {}..={} but {seen} \
-             {found}, and this run places and counts the blob by its claim",
+            "blob indexdata claims {} {} elements with ids {}..={} but {seen} {found}",
             claim.count, claim.kind, claim.min_id, claim.max_id
         ))
     }

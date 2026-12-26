@@ -143,6 +143,7 @@ impl ApplyChangesOptions {
 
 fn build_header_bytes(
     header: &crate::HeaderBlock,
+    path: &std::path::Path,
     locations_on_ways: bool,
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
@@ -172,20 +173,17 @@ fn build_header_bytes(
     // by version, as osmium's history mode does) that this pipeline does not
     // implement.
     if header.has_historical_information() {
-        return Err(crate::Error::invalid_data(
-            "apply-changes applies changes to a snapshot, and the base PBF declares \
-             HistoricalInformation: every version of a changed object would be replaced. \
-             Make a snapshot first (time-filter at the point the changes start from) \
-             and apply the changes to that.",
+        return Err(crate::error::new_history_not_accepted(
+            "changes are applied to a snapshot, and the base PBF declares \
+             HistoricalInformation: every version of a changed object would be replaced",
         ));
     }
-    if locations_on_ways && !header.has_locations_on_ways() {
-        return Err(crate::Error::invalid_data(
-            "apply-changes with locations_on_ways requires the base PBF to have LocationsOnWays. \
-             Run add-locations-to-ways first to bootstrap coordinates, with its \
-             keep_untagged_nodes option set: later runs need the node records of \
-             untagged nodes that changed ways reference.",
-        ));
+    if locations_on_ways {
+        crate::commands::input_front::require_locations_on_ways(
+            header,
+            path,
+            "cannot keep the locations of ways",
+        )?;
     }
     // Sorted by construction. Under -l every OSC way gets inline
     // coordinates, and every surviving base way keeps the ones it carries
@@ -308,10 +306,16 @@ fn wire_locations(
 ///   [`locations_on_ways`](ApplyChangesOptions::locations_on_ways), created
 ///   or modified ways reference nodes that are in neither file or that the
 ///   changes delete.
+/// - [`MissingFeature`](crate::ErrorKind::MissingFeature): under
+///   `locations_on_ways`, the base does not declare `LocationsOnWays`. Make
+///   such a base with `pbfhogg::transform::add_locations_to_ways`, and have it
+///   keep the untagged nodes: ways that later changes modify can need them.
+/// - [`HistoryNotAccepted`](crate::ErrorKind::HistoryNotAccepted): the base
+///   declares a file with history. Make a snapshot with
+///   `pbfhogg::subset::snapshot_at`, at the time that the changes start from.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): the changes are
-///   malformed, the base is a history file, or a blob without indexdata
-///   mixes kinds of element. Under `locations_on_ways` also: the base does
-///   not declare `LocationsOnWays`, or a node that a changed way needs lies
+///   malformed, or a blob without indexdata mixes kinds of element. Under
+///   `locations_on_ways` also: a node that a changed way needs lies
 ///   outside the world or is in the base at two locations. Or the copied
 ///   blobs claim more elements of one kind than fit a `u64`.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output is
@@ -463,8 +467,14 @@ pub(crate) fn apply_changes_to(
     // LocationsOnWays) come before the OSC is parsed: the header read
     // happens either way, so ordering it first costs nothing and keeps a
     // multi-minute OSC parse from preceding a refusal it cannot change.
-    let header_bytes = build_header_bytes(front.header()?, locations_on_ways, overrides, host)
-        .map_err(|e| e.locate(crate::error::Location::in_file(base.path())))?;
+    let header_bytes = build_header_bytes(
+        front.header()?,
+        base.path(),
+        locations_on_ways,
+        overrides,
+        host,
+    )
+    .map_err(|e| e.locate(crate::error::Location::in_file(base.path())))?;
     drop(front);
     let header_read_ms = header_start.elapsed_ms();
 

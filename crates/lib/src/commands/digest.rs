@@ -91,7 +91,7 @@ use std::sync::Arc;
 
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::blob_meta::BlobIndex;
+use crate::blob_meta::{BlobIndex, IdTally};
 use crate::content::{Prepass, Relation, write_full_record, write_header_record, write_record};
 use crate::error::{Error, Location};
 use crate::read::block::GroupProjection;
@@ -108,7 +108,7 @@ const ALGORITHM: &str = "xxh128";
 
 /// The bytes the full form's first-line hash starts with, so it can never
 /// be mistaken for a hash over a record stream.
-const FULL_DOMAIN: &[u8] = b"pbfhogg-digest-v3\0";
+const FULL_DOMAIN: &[u8] = b"pbfhogg-digest-v5\0";
 
 /// What a [`Digest`] covers.
 ///
@@ -165,7 +165,8 @@ pub enum DigestForm {
     /// - Fields that pbfhogg does not know do not count.
     // `v2` read a negative-version dense slot as no metadata, a dense
     // changeset of -1 as a claim of -1 (now 0), and refused partial-column
-    // `DenseInfo`.
+    // `DenseInfo`. `v3` read a dense slot without a version whose user index
+    // is 0 as claiming no user, whatever name string 0 held.
     #[default]
     Full,
 }
@@ -179,7 +180,7 @@ impl DigestForm {
     pub const fn version(self) -> u32 {
         match self {
             DigestForm::Content => 1,
-            DigestForm::Full => 3,
+            DigestForm::Full => 5,
             DigestForm::ContentLocations => 4,
         }
     }
@@ -295,14 +296,15 @@ pub struct DigestOptions {
 ///
 /// - [`Unsorted`](crate::ErrorKind::Unsorted): the header does not declare the
 ///   input sorted.
-/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the form is
+/// - [`MissingFeature`](crate::ErrorKind::MissingFeature): the form is
 ///   [`ContentLocations`](DigestForm::ContentLocations), and the header does
 ///   not declare `LocationsOnWays`.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): the elements are not in
-///   order, a blob holds several kinds of element or contradicts its
-///   indexdata, there is a blob of an unknown type, or in the
-///   [`Full`](DigestForm::Full) form the prepass data that the header declares
-///   is malformed.
+///   order, a blob without indexdata holds several kinds of element, there is
+///   a blob of an unknown type, or in the [`Full`](DigestForm::Full) form the
+///   prepass data that the header declares is malformed.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a blob does not
+///   hold what its indexdata claims.
 /// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of the
 ///   blobs have indexdata.
 /// - [`WireFormat`](crate::ErrorKind::WireFormat), besides malformed input: a
@@ -364,7 +366,10 @@ fn digest_inner(
     // the reader's: it refuses a file whose first blob is not an OsmHeader,
     // and any later OsmHeader blob, and a frame of unknown type at its
     // header (domain rule 1).
-    let reader = ElementReader::open_in(input, direct_io, host)?.refusing_unknown_frames();
+    let reader = ElementReader::open_in(input, direct_io, host)?
+        .refusing_unknown_frames()
+        // Domain rule 3's kind claim, checked as the blob is decoded.
+        .refusing_kind_claims();
     let header = reader.header();
     if !header.is_sorted() {
         return Err(crate::error::new_unsorted(
@@ -373,12 +378,12 @@ fn digest_inner(
         )
         .locate(Location::in_file(path)));
     }
-    if form == DigestForm::ContentLocations && !header.has_locations_on_ways() {
-        return Err(Error::invalid_argument(
-            "the content-locations digest covers inline way coordinates, but the header does \
-             not declare LocationsOnWays",
-        )
-        .locate(Location::in_file(path)));
+    if form == DigestForm::ContentLocations {
+        super::input_front::require_locations_on_ways(
+            header,
+            path,
+            "cannot digest the locations of ways",
+        )?;
     }
     let full = match form {
         DigestForm::Content | DigestForm::ContentLocations => None,
@@ -933,32 +938,18 @@ impl DigestState {
     /// their claims, and refuses claims that do not add up: a file with a false
     /// claim has no digest, and among true claims neither can go wrong. It holds
     /// for what the comparison takes, regular files, with every kind compared.
+    ///
+    /// The kind is not compared here: the decode refused a blob holding any
+    /// element of a kind it does not claim (`refusing_kind_claims`).
     fn check_index(index: Option<BlobIndex>, content: Option<&BlockContent>) -> crate::Result<()> {
         let Some(index) = index else {
             return Ok(());
         };
-        let Some(c) = content else {
-            return Err(Error::invalid_data("an empty data block carries indexdata"));
-        };
-        if index.kind != c.kind
-            || index.min_id != c.min_id
-            || index.max_id != c.max_id
-            || index.count != c.count
-        {
-            return Err(Error::invalid_data(format!(
-                "a {} blob's indexdata claims kind {}, ids {}..={}, count {}, but the block \
-                 holds ids {}..={}, count {}; diff trusts these claims",
-                c.kind.as_str(),
-                index.kind.as_str(),
-                index.min_id,
-                index.max_id,
-                index.count,
-                c.min_id,
-                c.max_id,
-                c.count,
-            )));
-        }
-        Ok(())
+        content
+            .map_or_else(IdTally::default, |c| {
+                IdTally::of(c.count, c.min_id, c.max_id)
+            })
+            .refuse_inexact(&index)
     }
 
     /// The digest. `header_record` is the full form's, `None` for the

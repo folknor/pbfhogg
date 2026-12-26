@@ -103,15 +103,22 @@ impl std::fmt::Debug for FoundElement {
 /// in a regular file it is passed over without a read of its own. That is trusted unless
 /// [`distrust_blob_indexes`](FindElementOptions::distrust_blob_indexes) is on.
 /// Where it is wrong, this can return `None` for an element that is there, or
-/// a later occurrence than the first. A blob that is decoded is not checked against
-/// its indexdata.
+/// a later occurrence than the first. Of a blob that is decoded, only the kind is
+/// checked against its indexdata.
 ///
 /// That the header declares the input sorted is not relied on. So where the
 /// element is missing, the file is read to its end.
 ///
 /// # Errors
 ///
-/// The [errors every operation shares](crate::inspect#errors), and no others.
+/// Besides the [errors every operation shares](crate::inspect#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded blob
+///   holds another kind of element than its indexdata claims, and
+///   [`distrust_blob_indexes`](FindElementOptions::distrust_blob_indexes) is
+///   off.
+///
 /// Only a blob that is decoded can be an error for what it holds. So the same
 /// damaged file can give an error for one element, and none for another that
 /// comes before the damage or for which the blob is passed over.
@@ -299,23 +306,23 @@ fn search(
             continue;
         }
 
-        let index = frame
-            .header
-            .indexdata
-            .as_ref()
-            .and_then(|d| crate::blob_meta::BlobIndex::deserialize(d));
+        let index = frame.header.index();
         if query.excludes(index.as_ref()) {
             reader.skip_frame_payload()?;
             missed();
             continue;
         }
 
+        // Searched because it claims the kind, so a foreign kind in it is
+        // refused as the block is built. Its range and count are not held to
+        // the claim: that would take a walk of the whole block.
+        let claimed = index.filter(|_| !query.distrust).map(|index| index.kind);
         let blob = reader.read_frame_blob(frame)?;
         // A fresh buffer for each blob: the block takes it, and a hit keeps it.
         let mut bytes = Vec::new();
         let block = blob
             .decompress_into(&mut bytes)
-            .and_then(|()| parse.block(bytes, None, None))
+            .and_then(|()| parse.block(bytes, None, claimed))
             .map_err(|e| blob.locate_error(reader.source(), e))?;
         if first_match(&block, query.target).is_some() {
             return Ok(Some(FoundElement {

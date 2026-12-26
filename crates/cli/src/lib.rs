@@ -2236,8 +2236,9 @@ enum Command {
         /// Show a single element by type/ID (e.g. "n123" or "node/123").
         ///
         /// A mode of its own: it returns one element and nothing else, so
-        /// every other inspect flag is rejected alongside it rather than
-        /// silently discarded (which is what used to happen).
+        /// every other inspect flag but --distrust-metadata and --direct-io
+        /// is rejected alongside it rather than silently discarded (which is
+        /// what used to happen).
         #[arg(
             long,
             value_name = "TYPE_ID",
@@ -2245,7 +2246,6 @@ enum Command {
             conflicts_with_all = [
                 "indexed", "nodes", "jobs", "blocks", "id_ranges", "locations",
                 "anomalies", "extended", "get", "json", "force",
-                "distrust_metadata",
             ],
         )]
         show: Option<ElementId>,
@@ -2262,9 +2262,10 @@ enum Command {
             short,
             long,
             value_name = "KEY",
+            value_parser = parse_get_key,
             conflicts_with_all = ["blocks", "anomalies", "id_ranges", "nodes"]
         )]
-        get: Option<String>,
+        get: Option<GetKey>,
         /// Machine-readable JSON output. Not with --nodes (node stats have no
         /// JSON form) or --get
         #[arg(long, conflicts_with_all = ["nodes", "get"])]
@@ -2808,6 +2809,21 @@ fn advice(command: &Command, matches: &clap::ArgMatches) -> exit_code::Advice {
             .ok()
             .flatten()
             .is_some_and(|on| *on),
+        search_every_blob: matches!(command, Command::Inspect { show: Some(_), .. })
+            && switch_on_offer(leaf, "distrust_metadata"),
+        history: match command {
+            Command::AddLocationsToWays { .. } => Some("; pass --keep-untagged-nodes"),
+            Command::TagsFilter { .. } => Some(
+                "; pass --omit-referenced (-R), which does not go with --remove-tags or \
+                 --jobs, to judge each version alone, or make a snapshot with \
+                 `pbfhogg time-filter` and filter that",
+            ),
+            Command::ApplyChanges { .. } => Some(
+                "; make a snapshot with `pbfhogg time-filter`, at the time that the changes \
+                 start from, and apply them to that",
+            ),
+            _ => None,
+        },
     }
 }
 
@@ -3552,7 +3568,13 @@ pub fn run() -> process::ExitCode {
                         if let Some(show_id) = show {
                             return accept_outcome(
                                 &mut outcome,
-                                run_show_element(&file, show_id, io.direct_io, &host),
+                                run_show_element(
+                                    &file,
+                                    show_id,
+                                    distrust.distrust_metadata,
+                                    io.direct_io,
+                                    &host,
+                                ),
                             );
                         }
                         accept_outcome(
@@ -3573,7 +3595,7 @@ pub fn run() -> process::ExitCode {
                                 },
                                 jobs,
                                 blocks,
-                                get.as_deref(),
+                                get.as_ref(),
                                 io.direct_io,
                                 &host,
                             ),
@@ -5076,18 +5098,7 @@ fn run_add_locations_to_ways(
     options: &AddLocationsToWaysOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::transform::add_locations_to_ways(file, output, scratch, options, host)
-        .map_err(|err| -> Box<dyn std::error::Error> {
-            let history = matches!(
-                err.kind(),
-                pbfhogg::ErrorKind::InvalidArgument { msg, .. }
-                    if msg.contains(pbfhogg::HeaderBlock::HISTORICAL_INFORMATION)
-            );
-            if history {
-                return Box::new(Hinted::new(err, "; pass --keep-untagged-nodes"));
-            }
-            Box::new(err)
-        })?;
+    let stats = pbfhogg::transform::add_locations_to_ways(file, output, scratch, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("altw.summary"))?;
     // Any of them: three claims need not have a sum.
     host::note_unverified_claims(
@@ -5114,11 +5125,12 @@ fn run_time_filter(
 fn run_show_element(
     path: &std::path::Path,
     element_ref: ElementId,
+    distrust_metadata: bool,
     direct_io: bool,
     host: &pbfhogg::host::Host,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     let options = pbfhogg::inspect::FindElementOptions {
-        distrust_blob_indexes: false,
+        distrust_blob_indexes: distrust_metadata,
         direct_reads: direct_io,
     };
     let Some(found) = pbfhogg::inspect::find_element(path, element_ref, &options, host)? else {
@@ -5131,15 +5143,25 @@ fn run_show_element(
 }
 
 /// A `--get` key that exists, and how it was written.
-#[derive(Clone, Copy)]
-struct GetKey<'a> {
-    path: &'a str,
+#[derive(Clone, Debug)]
+struct GetKey {
+    path: String,
     key: pbfhogg::inspect::InspectGetKey,
 }
 
-impl GetKey<'_> {
+/// The value parser of `--get`: which keys there are is the library's to say.
+fn parse_get_key(path: &str) -> Result<GetKey, String> {
+    pbfhogg::inspect::InspectGetKey::parse(path)
+        .map(|key| GetKey {
+            path: path.to_owned(),
+            key,
+        })
+        .ok_or_else(|| "unknown key".to_owned())
+}
+
+impl GetKey {
     /// The value to print, or the error of a file that has none.
-    fn require(self, value: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
+    fn require(&self, value: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
         value.ok_or_else(|| format!("key {} has no value in this file", self.path).into())
     }
 }
@@ -5159,13 +5181,13 @@ enum InspectMode<'a> {
     NodesOnly,
     /// `--get` with a header/file key and nothing else: read just the
     /// header blob.
-    HeaderGet(GetKey<'a>),
+    HeaderGet(&'a GetKey),
     /// Everything else: full scan, with any requested extras folded in.
     Full,
 }
 
 impl<'a> InspectMode<'a> {
-    fn resolve(flags: &InspectFlags, blocks: Option<usize>, get: Option<GetKey<'a>>) -> Self {
+    fn resolve(flags: &InspectFlags, blocks: Option<usize>, get: Option<&'a GetKey>) -> Self {
         let scan_extras = flags.extended
             || flags.id_ranges
             || flags.locations
@@ -5194,18 +5216,10 @@ fn run_inspect(
     flags: InspectFlags,
     jobs: pbfhogg::Parallelism,
     blocks: Option<usize>,
-    get: Option<&str>,
+    get: Option<&GetKey>,
     direct_io: bool,
     host: &pbfhogg::host::Host,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
-    // An unknown key is refused here rather than after a scan.
-    let get = match get {
-        Some(path) => match pbfhogg::inspect::InspectGetKey::parse(path) {
-            Some(key) => Some(GetKey { path, key }),
-            None => return Err(usage(&["inspect"], format!("unknown key: {path}"))),
-        },
-        None => None,
-    };
     let mode = InspectMode::resolve(&flags, blocks, get);
     let InspectFlags {
         indexed: _,
@@ -5220,7 +5234,8 @@ fn run_inspect(
         quiet,
     } = flags;
 
-    // `--distrust-metadata` applies to the scanning report only. The node
+    // `--distrust-metadata` applies to `--show`, which never gets here, and
+    // to the scanning report. The node
     // statistics go by the kind each blob claims, and the flag does not reach
     // them, so it is refused beside `--nodes` alone, and beside `--nodes`
     // with a report flag it changes the report but not the statistics. A header or file `--get`
@@ -5235,8 +5250,8 @@ fn run_inspect(
     if distrust_metadata && (header_key || !matches!(mode, InspectMode::Full)) {
         return Err(usage(
             &["inspect"],
-            "--distrust-metadata applies to the scanning report only, not to --nodes alone \
-             or a header/file --get key",
+            "--distrust-metadata applies to --show and the scanning report only, not to \
+             --nodes alone or a header/file --get key",
         ));
     }
 

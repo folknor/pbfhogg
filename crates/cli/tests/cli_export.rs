@@ -477,10 +477,10 @@ fn metadata_types_and_locations_gate() {
         .arg(raw.as_os_str())
         .arg("--type")
         .arg("way")
-        .assert_refused("input PBF is missing required feature: LocationsOnWays")
+        .assert_refused("cannot export ways: the input header does not declare LocationsOnWays")
         // Nodes were not asked for, so they are no way out.
         .assert_stderr_contains(
-            "way geometry needs an input carrying inline way-node coordinates; \
+            "; \
              if the input is sorted and has indexdata, --type way --resolve-way-locations \
              with -o looks them up in it",
         )
@@ -492,7 +492,7 @@ fn metadata_types_and_locations_gate() {
         // The library half of the message must stay flag-free; the flags are
         // added by the CLI, not by `ErrorKind`.
         .assert_stderr_contains(
-            "way geometry needs an input carrying inline way-node coordinates; \
+            "; \
              use --type node to export nodes only, or, if the input is sorted and has \
              indexdata, --type way --resolve-way-locations",
         );

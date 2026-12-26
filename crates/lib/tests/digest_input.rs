@@ -106,6 +106,133 @@ fn a_partially_indexed_file_is_refused_at_its_first_unindexed_blob() {
     );
 }
 
+/// Indexdata that disagrees with its blob is `IndexdataMismatch`, as in every
+/// operation that decodes a blob it claims something about, whichever part of
+/// the claim it is, on a blob without elements too, in the full and the content
+/// form. Only a blob holding another kind than it claims is a kind contradiction.
+#[test]
+fn a_false_claim_is_an_indexdata_mismatch() {
+    use crate::common::adversarial::mutate_blob_payload;
+    use pbfhogg::ElementKind::{Node, Way};
+    use pbfhogg::inspect::DigestForm;
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_fixture(&input);
+    let bytes = std::fs::read(&input).expect("read fixture");
+    let claim =
+        |at: usize, value: u8| mutate_blob_header_indexdata(&bytes, 2, |index| index[at] = value);
+    // Blob 2 holds node 2 alone. An empty table and no group is a blob
+    // without elements.
+    let forged = [
+        ("kind", claim(1, 1)),
+        ("minimum", claim(2, 1)),
+        ("maximum", claim(10, 3)),
+        ("count", claim(18, 2)),
+        (
+            "empty",
+            mutate_blob_payload(&bytes, 2, |payload| {
+                *payload = vec![0x0a, 0x02, 0x0a, 0x00];
+            }),
+        ),
+        (
+            "mixed kinds",
+            mutate_blob_payload(&bytes, 2, |payload| {
+                use crate::common::groups::{Field, block};
+                *payload = block(&[&[Field::Dense(&[2])], &[Field::Ways(&[2])]]);
+            }),
+        ),
+    ];
+    let path = dir.path().join("forged.osm.pbf");
+    for (what, forged) in forged {
+        std::fs::write(&path, forged).expect("write");
+        for form in [DigestForm::Full, DigestForm::Content] {
+            let options = DigestOptions {
+                form,
+                ..DigestOptions::default()
+            };
+            let result = pbfhogg::inspect::digest(&path, &options, &crate::common::test_host());
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{what}: must be refused"));
+            assert!(
+                matches!(err.kind(), ErrorKind::IndexdataMismatch { .. }),
+                "{what}: {err:?}"
+            );
+            let contradiction = match what {
+                "kind" => Some((Way, Node)),
+                "mixed kinds" => Some((Node, Way)),
+                _ => None,
+            };
+            assert_eq!(
+                err.kind_contradiction().map(|c| (c.claimed, c.found)),
+                contradiction,
+                "{what}"
+            );
+            assert_eq!(err.blob_index(), Some(2), "{what}: {err:?}");
+            assert_eq!(err.source_path(), Some(path.as_path()), "{what}");
+        }
+    }
+}
+
+/// A digest is kept to compare with later, so the one of a given file changes
+/// only together with the version of its form.
+#[test]
+fn a_digest_changes_only_with_its_version() {
+    use pbfhogg::inspect::DigestForm;
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("fixed.osm.pbf");
+    let header = pbfhogg::write::HeaderBuilder::new()
+        .sorted()
+        .writing_program("fixed")
+        .build()
+        .expect("header");
+    let mut writer = pbfhogg::write::PbfWriter::new(Vec::new(), pbfhogg::Compression::None);
+    writer.write_header(&header).expect("write the header");
+    let mut block = pbfhogg::write::BlockBuilder::new();
+    let meta = pbfhogg::write::Metadata {
+        version: 3,
+        timestamp: 1_700_000_000,
+        changeset: 21,
+        uid: 7,
+        user: "Alice",
+        visible: true,
+    };
+    block.add_node(1, 550_000_000, 120_000_000, [("name", "x")], Some(&meta));
+    writer
+        .write_primitive_block(block.take().expect("build").expect("nodes"))
+        .expect("write the nodes");
+    block.add_way(10, [("highway", "primary")], &[1], Some(&meta));
+    writer
+        .write_primitive_block(block.take().expect("build").expect("ways"))
+        .expect("write the ways");
+    std::fs::write(&path, writer.into_inner().expect("bytes")).expect("write the fixture");
+    for (form, version, all) in [
+        (
+            DigestForm::Full,
+            5,
+            0xd69c_ead5_40a4_6b9a_6f0e_5ac0_aac0_9bea_u128,
+        ),
+        (
+            DigestForm::Content,
+            1,
+            0xec19_fbc8_5beb_3edb_cc3f_d046_e5bf_47a5_u128,
+        ),
+    ] {
+        let options = DigestOptions {
+            form,
+            ..DigestOptions::default()
+        };
+        let digest = pbfhogg::inspect::digest(&path, &options, &crate::common::test_host())
+            .expect("the fixed file");
+        assert_eq!(form.version(), version);
+        assert_eq!(
+            digest.all, all,
+            "{form:?}: {:#034x}; a changed digest needs a new version",
+            digest.all
+        );
+    }
+}
+
 /// A blob of unknown type is refused wherever it sits, in an indexed or an
 /// unindexed file, located at that blob.
 #[test]

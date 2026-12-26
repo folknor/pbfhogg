@@ -1784,6 +1784,82 @@ fn find_element_takes_the_first_version_and_can_distrust_the_index() {
     assert_eq!(version_of_7(&hidden, true), Some(1));
 }
 
+/// A blob is searched because its indexdata claims the kind, so a decoded one
+/// that holds another kind is refused, whether the element is in it or not.
+/// Which blobs are passed over, and a blob without a claim, are no error; and
+/// a lookup that distrusts the indexdata searches every blob.
+#[test]
+fn find_element_refuses_a_decoded_blob_with_a_false_kind_claim() {
+    use crate::common::groups::{Field, block};
+    use pbfhogg::ElementKind::{Node, Way};
+    let dir = crate::common::test_scratch();
+    let honest = dir.path().join("honest.osm.pbf");
+    // One blob claiming nodes 1 to 10.
+    write_multi_block_test_pbf(&honest, &generate_nodes(10, 1), &[], &[], 10);
+    let bytes = std::fs::read(&honest).expect("read the fixture");
+    let forged = |groups: &[&[Field<'_>]], claimed: Option<u8>| {
+        let payload = block(groups);
+        let file = crate::common::adversarial::mutate_blob_payload(&bytes, 1, |p| *p = payload);
+        crate::common::adversarial::mutate_blob_header_indexdata(&file, 1, |index| match claimed {
+            Some(kind) => index[1] = kind,
+            None => index.clear(),
+        })
+    };
+    let mixed: &[&[Field<'_>]] = &[&[Field::Dense(&[7])], &[Field::Ways(&[8])]];
+    // The groups, the claimed kind, the lookup, and its answer with the claim
+    // believed (an error is the kind found) and distrusted.
+    let cases = [
+        (mixed, Some(0), (Node, 7), Err(Way), true),
+        (mixed, Some(0), (Node, 9), Err(Way), false),
+        (mixed, Some(1), (Way, 8), Err(Node), true),
+        (
+            &[&[Field::Ways(&[8])][..]],
+            Some(0),
+            (Node, 8),
+            Err(Way),
+            false,
+        ),
+        // Passed over by the claim, unread.
+        (
+            &[&[Field::Dense(&[7])]],
+            Some(1),
+            (Node, 7),
+            Ok(false),
+            true,
+        ),
+        (mixed, None, (Node, 7), Ok(true), true),
+        // A false range or count of the right kind is not looked for.
+        (
+            &[&[Field::Dense(&[7, 11])]],
+            Some(0),
+            (Node, 7),
+            Ok(true),
+            true,
+        ),
+    ];
+    let input = dir.path().join("forged.osm.pbf");
+    for (i, (groups, claimed, (kind, id), believed, distrusted)) in cases.into_iter().enumerate() {
+        std::fs::write(&input, forged(groups, claimed)).expect("write the forged file");
+        let answer = find(&input, kind, id, false);
+        match (answer, believed) {
+            (Ok(found), Ok(there)) => assert_eq!(found.is_some(), there, "case {i}"),
+            (Err(err), Err(found)) => {
+                assert!(
+                    matches!(err.kind(), pbfhogg::ErrorKind::IndexdataMismatch { .. }),
+                    "case {i}: {err:?}"
+                );
+                let contradiction = err.kind_contradiction().map(|c| (c.claimed, c.found));
+                assert_eq!(contradiction, Some((kind, found)), "case {i}");
+                assert_eq!(err.blob_index(), Some(1), "case {i}");
+                assert_eq!(err.source_path(), Some(input.as_path()), "case {i}");
+            }
+            (answer, _) => panic!("case {i}: {answer:?}"),
+        }
+        let answer = find(&input, kind, id, true).expect("no claim is believed");
+        assert_eq!(answer.is_some(), distrusted, "case {i}");
+    }
+}
+
 /// Indexdata on only some blobs is no reason to refuse a lookup, whether it is
 /// believed or not: each blob is passed over on its own.
 #[test]

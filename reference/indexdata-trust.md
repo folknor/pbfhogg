@@ -100,6 +100,13 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
 - tags-filter (two-pass and `-R`), tags-count (so `inspect tags --type`),
   `inspect --nodes`, getid (include, `removeid`, `--add-referenced`,
   `--id-osm-file`) and getparents;
+- `find_element` (`inspect --show`), for every blob it decodes: it passes over
+  a blob claiming another kind than the element's, so one it searches claims
+  that kind. Partially indexed input stays accepted, a blob without a claim
+  being searched like the rest, and the range and count of a searched blob are
+  not compared, since the search ends at the element;
+- `digest`, for every blob. It relies on no claim, and refuses a file with a
+  false one because `diff` relies on them;
 - ordinary export, for every blob it decodes: it skips a blob claiming relations,
   and under `--type` one claiming the other kind, so a node or way inside a
   blob claiming another kind it decodes is refused even where export would have
@@ -116,7 +123,8 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
 
 `time-filter` builds no per-kind schedule and reads no indexdata, so it has
 no kind claim to refuse (its order checks are below).
-`tags-filter --distrust-metadata`, `sort --distrust-metadata` and the
+`tags-filter --distrust-metadata`, `sort --distrust-metadata`,
+`inspect --show --distrust-metadata` and the
 library's `count_tags`, `find_element`, `measure_node_coordinates`,
 `check_ids`, `check_references` and `export` with
 `distrust_blob_indexes` believe no
@@ -270,6 +278,9 @@ range hands a neighbour's upsert to the blob as well.
   undecoded stays believed, and a false range on such a pair can move how
   its neighbours pair and what derive's repeat check sees. Its count goes into
   `DiffStats::common_claimed`, apart from what was counted.
+- **`digest`**, every blob, over the elements it serializes. Nothing in its
+  answer rests on the claim: in the two content forms, the check is what makes
+  equal digests and a `diff` without differences the same statement.
 - **`time-filter`** reads no indexdata, but it believes the header's
   `Sort.Type_then_ID`, which its history path groups versions by: an
   element whose (kind, ID) sorts below the one before is `Unsorted`, one
@@ -449,7 +460,11 @@ ID-bitset callers take the bound from `IdSet::file_bounded_max_id`.
   kind, and type order over every kind whatever `-t` selects. It tests the
   order requirement, not the header's claim: an honestly unsorted file fails
   it too. On indexed input type order is judged across blobs from the
-  claimed kinds (an empty blob counts as the kind it claims); on unindexed
+  claimed kinds, so an empty blob counts as the kind it claims. Kinds that
+  `-t` leaves out are judged without decoding their blobs, where an empty blob
+  looks like any other, and the verdict on type order must not depend on `-t`.
+  pbfhogg's block builder writes no empty block, and `check --index` reports
+  one that has indexdata. On unindexed
   input from the decoded elements, in the order the element walk reads them:
   blobs and their groups in turn, each group's nodes, then its ways, then its
   relations, whatever the group's field order (a group holding several kinds
@@ -555,7 +570,9 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   observation precedes any blob filter (a blob a kind, tag or bbox filter
   skips still counts). An armed walk parses indexdata to observe it even
   where its caller does not keep it. Indexdata present but unreadable
-  counts as absent. A move of the walk (`reposition`) restarts the
+  counts as absent, here and in `ErrorKind::MissingIndexdata`. `check --index`
+  is the one that tells the two apart: it reports such a blob as malformed, and
+  not as one missing its indexdata as well. A move of the walk (`reposition`) restarts the
   observation; each input of a multi-input command is judged alone. The
   public library constructors (`BlobReader::new`, `new_named`,
   `from_path`, `open`, `ElementReader::new`, `from_path`, and the like) are
@@ -658,9 +675,9 @@ Current behaviour recorded as such, not as a contract to preserve:
   `--get indexed` answer across every data blob, and `--indexed` refuses
   every report flag, so the two answers are never printed together.
 - Only `tags-filter`, `inspect` and `sort` have `--distrust-metadata`
-  (it does not reach `inspect --show`, `--nodes` and `tags`, and `check --ids`
+  (it does not reach `inspect --nodes` and `tags`, and `check --ids`
   and `check --refs` have none, though the
-  library's `find_element`, `measure_node_coordinates`, `count_tags`,
+  library's `measure_node_coordinates`, `count_tags`,
   `check_ids` and `check_references` can be told to
   decode every blob); every
   other command believes the claims with no way to decline them.

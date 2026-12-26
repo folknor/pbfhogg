@@ -21,6 +21,20 @@ field 20 when no bit is set. A pin means the node occurs in at least two
 non-closure positions and resolved to an actual location. Missing references
 remain unpinned, preserving the existing zero-coordinate sentinel behavior.
 
+Both fields are protobuf's singular `bytes`: of several length-delimited
+occurrences the last is the value, an empty one included, and an occurrence of
+another wire type is an unknown field and does not count. An empty field-5
+payload is malformed, and so is an empty field-20 bitmap on a way that has
+references. The rule differs on purpose from the one for indexdata and
+tagdata, where an empty occurrence counts for nothing and a second nonempty one
+leaves the blob without an index. A reader can do without an index. One that
+interprets a payload the header declares needs the value the field has: reading
+a malformed one as absent, or an earlier occurrence in its place, would answer
+from bytes that are not that value. Refusing every repetition was considered
+too. Without regard to the declaration it would refuse files that give the
+numbers a meaning of their own, and with it, it would refuse encodings that
+protobuf defines a value for.
+
 The extension is opt-in. Normal ALTW output remains compatible with existing
 flows. Commands that rewrite way payloads do not preserve these extensions.
 The output-header policy (`docs/cli/commands.md` "Output header")

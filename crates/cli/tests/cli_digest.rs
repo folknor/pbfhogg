@@ -16,7 +16,9 @@
 
 use std::path::Path;
 
-use crate::common::adversarial::{locate_blobs, mutate_blob_header_indexdata, mutate_blob_payload};
+use crate::common::adversarial::{
+    append_to_blob_header, locate_blobs, mutate_blob_header_indexdata, mutate_blob_payload,
+};
 use crate::common::{
     TestMember, TestMeta, TestNode, TestRelation, TestWay, generate_nodes,
     generate_nodes_with_negatives, write_multi_block_test_pbf, write_test_pbf,
@@ -843,14 +845,14 @@ fn write_full(path: &Path, f: &FullFixture, indexed: bool, one_per_block: bool) 
     writer.flush().unwrap();
 }
 
-/// Plain `digest` is the full form, `v3`; `--form content` is `v1`.
+/// Plain `digest` is the full form, `v5`; `--form content` is `v1`.
 #[test]
-fn the_default_form_is_full_v3() {
+fn the_default_form_is_full_v5() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("full.osm.pbf");
     write_full(&path, &full_fixture(), true, false);
     let full = full_ok(&path);
-    assert!(full[0].starts_with("xxh128 v3 "), "{}", full[0]);
+    assert!(full[0].starts_with("xxh128 v5 "), "{}", full[0]);
     assert_eq!(full, digest_ok_in(&path, Some("full")));
     let content = digest_ok(&path);
     assert!(content[0].starts_with("xxh128 v1 "), "{}", content[0]);
@@ -1245,6 +1247,25 @@ fn full_digest_covers_declared_prepass_fields() {
             _ => false,
         })
         .expect("a way blob");
+
+    // The last occurrence of field 5 is the payload, an empty one included:
+    // the membership the first one held is gone, so the file is refused, not
+    // digested by it.
+    let path = dir.path().join("emptied.osm.pbf");
+    std::fs::write(
+        &path,
+        append_to_blob_header(&bytes, way_blob, &[0x2A, 0x00]),
+    )
+    .unwrap();
+    assert_refused_in(&path, "full", "an empty last field-5 payload");
+    digest_ok(&path);
+    // Another wire type is another field, so the payload stands.
+    std::fs::write(
+        &path,
+        append_to_blob_header(&bytes, way_blob, &[0x28, 0x01]),
+    )
+    .unwrap();
+    assert_eq!(full_ok(&path), full_ok(&sparse));
 
     // Rebuilding the way blob's BlobHeader drops its field-5 payload.
     let stripped = mutate_blob_header_indexdata(&bytes, way_blob, |_| {});

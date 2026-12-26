@@ -858,9 +858,11 @@ fn node_projections(walk: &Walk, by_pos: Vec<Option<Projection>>) -> Vec<Option<
 ///
 /// - [`MissingFeature`](crate::ErrorKind::MissingFeature): the header does not
 ///   declare `LocationsOnWays`, so there is nothing to check.
+/// - [`HistoryNotAccepted`](crate::ErrorKind::HistoryNotAccepted): the header
+///   declares a file with history, in which the versions of a node have
+///   different locations for good reason.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
-///   regular file, or it is a file with history, in which the versions of a node
-///   have different locations for good reason.
+///   regular file.
 ///
 /// # Example
 ///
@@ -946,16 +948,17 @@ fn check_locations_inner(
     {
         let mut front = crate::commands::input_front::InputFront::open(&pin, false, host)?;
         let header = front.header()?;
-        if !header.has_locations_on_ways() {
-            return Err(crate::error::new_missing_feature(
-                crate::HeaderBlock::LOCATIONS_ON_WAYS,
-            ));
-        }
+        crate::commands::input_front::require_locations_on_ways(
+            header,
+            pin.path(),
+            "cannot check way locations",
+        )?;
         if header.has_historical_information() {
-            return Err(Error::invalid_argument(
+            return Err(crate::error::new_history_not_accepted(
                 "the location check does not check history files: several \
                  versions of one node legitimately carry different coordinates",
-            ));
+            )
+            .locate(crate::error::Location::in_file(pin.path())));
         }
     }
     // Read before any blob: once the passes have streamed the file, a host

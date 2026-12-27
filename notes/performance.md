@@ -838,3 +838,13 @@ Its writes are in none of the counters `writer_direct_write_calls` and
 `writer_direct_write_bytes`, which count another writer. It matters to somebody
 who would choose it for speed or read the counters.
 
+## PERF-106 - The block-wise ordered reads have no recorded measurement
+
+Reported by: the implementer of the editorial choices (2026-12-27). Found by
+search in `docs/` and `reference/performance/`.
+
+No figure was found for `for_each_block_pipelined` or `into_blocks_pipelined`.
+`docs/guide/performance.md` says that they were not measured.
+
+Kind: unmeasured.
+

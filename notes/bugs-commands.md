@@ -450,3 +450,63 @@ declares `LocationsOnWays` falsely.
   (`commands/renumber/wire_rewrite.rs`). It was not looked at for this.
 - `sort`, `cat --dedupe` and plain `cat` copy a blob without looking at its
   ways. Accepted by ruling; `check --locations` finds the way.
+
+## CMD-208 - The docs of time-filter say that it does not read indexdata
+
+Reported by: the implementer of the manual and guide wording (2026-12-27);
+read from source. A documentation fault.
+
+The module doc of `commands/time_filter/mod.rs` says that neither path reads
+blob indexdata, and the doc of the test `indexdata_never_changes_the_output`
+says the same. A partially indexed input is nevertheless refused, as the same
+file says further down, so the walk has to see whether indexdata is there.
+What is true is that no claim in indexdata decides which records survive.
+
+## CMD-209 - The merge-changes docs write a Parallelism value that does not compile
+
+Reported by: the implementer of the manual and guide wording (2026-12-27);
+read from source. A documentation fault.
+
+The docs of `stream_writes_scratch` and of
+`MergeChangesOptions::requires_scratch` in `commands/merge_changes/mod.rs`
+write `Parallelism::Fixed(1)`. `Fixed` takes a `NonZeroUsize`, so a caller who
+copies it gets a type error; `Parallelism::from_jobs(1)` is the public
+constructor for this. The second of the two is public rustdoc.
+`parallelism.rs` and `reference/pipeline.md` use `Fixed(1)` as a shorthand,
+where it reads as one.
+
+## CMD-210 - The apply-changes refusal of an unsorted base describes the order in part
+
+Reported by: the spar partner of the message wording (2026-12-27); read from
+source. A fault of a message text.
+
+`build_header_bytes` in `commands/apply_changes/rewrite.rs` says that all nodes
+must precede all ways, and that elements within a kind must be ordered by ID.
+It leaves out that relations come last, and the order of negative IDs, which is
+not numeric (`osm_id.rs`: 0, then -1, -2, then the positive ones).
+
+## CMD-211 - indexdata-trust says that every other command refuses a partially indexed file
+
+Reported by: the spar partner of the message wording (2026-12-27); read from
+source, not verified by a run. A documentation fault.
+
+The point of `reference/indexdata-trust.md` on plain `cat`, `cat --dedupe`,
+`sort` and `apply-changes --force` says that they write no partially indexed
+file, "which every other pbfhogg command would refuse". An earlier section of
+the same page says "every command but the exempt ones below", and `inspect` and
+`check --index` are among those exempt.
+
+## CMD-212 - "Bypasses the page cache" is said of O_DIRECT without its condition
+
+Reported by: the implementer of the editorial choices (2026-12-27). A
+documentation fault. Found by reading; only opening a tmpfs file with the flag
+was tried.
+
+Whether `O_DIRECT` bypasses the page cache depends on the filesystem: tmpfs
+accepts the flag since Linux 6.6 and still uses the cache (Linux commit
+`e88e0d366f9c`). `docs/guide/advanced.md` says so. Others still state the
+bypass flatly: `README.md`, the feature table in `LIBRARY.md`,
+`docs/guide/install.md` and the crate root, `docs/guide/performance.md`,
+`docs/guide/reading.md`, and, as reported and not all read again,
+`docs/guide/configuration.md`, flag descriptions in `docs/cli/commands.md` and
+rustdoc of the direct readers and writers.

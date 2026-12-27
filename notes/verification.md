@@ -289,3 +289,35 @@ from source.
   it cannot read a quoted word.
 
 Kind: coverage gap.
+
+## VER-211 - verify inspect compares shown coordinates only to 1e-7 degrees
+
+Reported by: the implementer of the message wording (2026-12-27). Known limits
+of the check, read from source.
+
+- `inspect --show` prints every digit of a coordinate, and the check compares
+  with osmium down to 1e-7 degrees. The digits past that, printed for a file
+  with a finer granularity or an offset, are held by pbfhogg's own tests
+  alone. A coordinate reader in the verifier, independent of pbfhogg, would
+  close it.
+- A file with a node coordinate that does not fit 32 bits of 1e-7 degrees
+  cannot go through the whole inspect check: `--extended` and `--nodes` refuse
+  it by contract, and osmium has no number for the coordinate. So the branch
+  that calls a shown coordinate incomparable is otherwise reached only if
+  `--show` prints one wrong.
+
+Kind: known limit.
+
+## VER-212 - extract_many and external add-locations-to-ways lack backend cells
+
+Reported by: the implementer of the editorial choices (2026-12-27). A coverage
+gap.
+
+`crates/lib/tests/output_backend.rs` runs the other operations that take an
+output backend on each one the build has. `extract_many`, which opens a writer
+per region, has no cell, so nothing in that file shows that it honours the
+backend named; whether another test does was not looked at. External
+add-locations-to-ways has only the buffered and parallel backends there;
+`process_nofile.rs` runs the direct and io_uring ones.
+
+Kind: coverage gap.

@@ -192,12 +192,19 @@ pub struct Advice {
     /// Whether an export that looks locations up was told to go on without the
     /// nodes that the input does not have.
     pub export_ignores_missing_nodes: bool,
+    /// Whether the run puts several files into one.
+    pub several_inputs: bool,
 }
 
 /// What `sort --distrust-metadata` can cost, which its own run also warns of.
 const SORT_LOSS: &str = "If it has to encode a blob with ways anew, it drops the declarations of \
      pbfhogg.WayMembers-v1 and pbfhogg.SharedNodePins-v1 for the whole output, and warns of each that \
-     the input has. It keeps LocationsOnWays if the input declares it";
+     the input has. It keeps LocationsOnWays if the input declares it, and then refuses to encode a \
+     way that has nodes and no locations";
+
+/// What to do where the input of a `sort` came from a pipe.
+const SORT_PIPE: &str = "`sort` reads its input more than once: what came from a pipe has to be \
+     saved whole in a file first, and that file named instead";
 
 /// The two commands that repair false indexdata of `input`, a shell word:
 /// the one that keeps the data as it is, and the one that takes a file that the
@@ -210,7 +217,7 @@ pub(crate) fn repair_advice(input: &str) -> String {
          lists of tag keys from the data, which it copies as it is, but refuses a blob that no \
          indexdata can describe, such as one with several kinds of element or none. `pbfhogg \
          sort --distrust-metadata {input} -o sorted.osm.pbf` takes such a blob too, and puts \
-         the file in order. {SORT_LOSS}"
+         the file in order. {SORT_PIPE}. {SORT_LOSS}"
     )
 }
 
@@ -218,8 +225,7 @@ pub(crate) fn repair_advice(input: &str) -> String {
 fn undescribable_advice(input: &str) -> String {
     format!(
         "`pbfhogg sort --distrust-metadata {input} -o sorted.osm.pbf` encodes the elements of such \
-         a blob anew, or leaves it out if it has none, and puts the file in order. It reads its \
-         input more than once: what came from a pipe has to be saved whole in a file first. \
+         a blob anew, or leaves it out if it has none, and puts the file in order. {SORT_PIPE}. \
          {SORT_LOSS}"
     )
 }
@@ -234,17 +240,41 @@ pub(crate) fn if_cat_refuses(input: &str) -> String {
     )
 }
 
-/// `path` as a shell word: bare when it is plain, single-quoted otherwise.
+/// `path` as a word to paste into a shell, in one of three forms:
+///
+/// - bare, if it is plain;
+/// - in single quotes, if it is text;
+/// - as `$'...'`, if it is not UTF-8 or has a control character, with every byte
+///   that is neither plain nor a space as three octal digits. That much bash, zsh,
+///   ksh and POSIX.1-2024 read, and some smaller shells do not. What all of them
+///   read, `"$(printf ...)"`, loses newlines at the end.
+///
+/// A name that starts with a dash gets `./` before it, or the command line would
+/// take it for a flag.
 pub(crate) fn shell_word(path: &std::path::Path) -> String {
-    let text = path.display().to_string();
-    let plain = !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '+' | ':'));
-    if plain {
-        text
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
+    let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+    if bytes.starts_with(b"-") {
+        bytes.splice(..0, *b"./");
+    }
+    let plain =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'+' | b':');
+    match std::str::from_utf8(&bytes) {
+        Ok(text) if !bytes.is_empty() && bytes.iter().all(|&b| plain(b)) => text.to_owned(),
+        Ok(text) if !text.contains(char::is_control) => {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+        _ => {
+            let mut word = String::from("$'");
+            for &b in &bytes {
+                if plain(b) || b == b' ' {
+                    word.push(char::from(b));
+                } else {
+                    word.push_str(&format!("\\{b:03o}"));
+                }
+            }
+            word.push('\'');
+            word
+        }
     }
 }
 
@@ -253,6 +283,18 @@ fn input_word(error: &pbfhogg::Error, placeholder: &str) -> String {
     error
         .source_path()
         .map_or_else(|| placeholder.to_owned(), shell_word)
+}
+
+/// The one remedy for every `Unsorted`: a header without the sorted claim sorts
+/// the same either way, and one whose claim the file contradicts is copied
+/// unchanged by plain `sort`, which believes the claim and the blobs' indexdata.
+fn unsorted_advice(input: &str) -> String {
+    format!(
+        "\n\nSort the input first, decoding every blob rather than believing the header's sort \
+         claim and the blobs' indexdata:\n\n  pbfhogg sort --distrust-metadata {input} -o \
+         sorted.osm.pbf\n\n{SORT_PIPE}. {SORT_LOSS}.\n\nInspect metadata and element order \
+         with:\n\n  pbfhogg check --index --ids {input}"
+    )
 }
 
 /// What to do with a file that holds a blob no indexdata can describe.
@@ -267,6 +309,33 @@ fn not_indexable_advice(input: &str, repairing: bool) -> String {
         ));
     }
     advice
+}
+
+/// The two ways on from a file with a way that lacks the locations its header
+/// declares. What each needs and costs is said, since the error cannot tell
+/// whether the file has the nodes.
+fn unlocated_way_advice(input: &str, advice: &Advice) -> String {
+    let (repair, or_repair) = if advice.repairing {
+        ("--repair ", " if it has metadata that --repair mends,")
+    } else {
+        ("", "")
+    };
+    let several = if advice.several_inputs {
+        " Beside one input without them, the output of several inputs does not declare \
+         locations either."
+    } else {
+        ""
+    };
+    format!(
+        ".\n\nTo look up the locations of all its ways anew, in place of those they have:\n\n  \
+         pbfhogg add-locations-to-ways --keep-untagged-nodes {input} -o located.osm.pbf\n\nThe \
+         file has to have every node of its ways, each in one place. If it has no indexdata, add \
+         --force.\n\nIf it has indexdata on only some of its blobs,{or_repair} or to go on without \
+         locations, encode everything anew first:\n\n  pbfhogg cat {repair}--clean uid {input} -o \
+         unlocated.osm.pbf\n\nThis drops the locations of all ways and the user IDs, or what else \
+         --clean names. The first command can follow, if the nodes are as it needs them. Both \
+         drop pbfhogg.WayMembers-v1 and pbfhogg.SharedNodePins-v1.{several}"
+    )
 }
 
 /// How to export without a table of locations that the memory does not hold.
@@ -317,17 +386,11 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
             &input_word(error, "input.osm.pbf"),
             advice.repairing,
         )),
-        // One remedy for every Unsorted: a header without the sorted claim
-        // sorts the same either way, and one whose claim the file
-        // contradicts is copied unchanged by plain `sort`, which believes
-        // the claim and the blobs' indexdata.
-        ErrorKind::Unsorted { .. } => Some(format!(
-            "\n\nSort the input first, decoding every blob rather than believing the header's \
-             sort claim and the blobs' indexdata:\n\n  pbfhogg sort --distrust-metadata {} -o \
-             sorted.osm.pbf\n\n{SORT_LOSS}.\n\nInspect metadata and element order with:\n\n  pbfhogg check --index --ids {}",
-            input_word(error, "input.osm.pbf"),
-            input_word(error, "input.osm.pbf")
+        ErrorKind::UnlocatedWay { .. } => Some(unlocated_way_advice(
+            &input_word(error, "input.osm.pbf"),
+            advice,
         )),
+        ErrorKind::Unsorted { .. } => Some(unsorted_advice(&input_word(error, "input.osm.pbf"))),
         ErrorKind::MissingFeature(feature)
             if advice.merge_locations && *feature == pbfhogg::HeaderBlock::LOCATIONS_ON_WAYS =>
         {
@@ -439,6 +502,29 @@ mod tests {
     use super::{Hinted, error_report, is_platform_unsupported};
     use pbfhogg_test_scratch::scratch;
     use std::io;
+
+    #[test]
+    fn a_shell_word_is_bare_quoted_or_spelt_out() {
+        use std::os::unix::ffi::OsStrExt;
+        for (name, word) in [
+            (&b"a/b-c_1.osm.pbf"[..], "a/b-c_1.osm.pbf"),
+            (b"", "''"),
+            (b"it's \xc3\xb8", r"'it'\''s \u{f8}'"),
+            (b"-", "./-"),
+            (b"-a b", "'./-a b'"),
+            (b"./-a", "./-a"),
+            (b"\xff7 '\\\n", r"$'\3777 \047\134\012'"),
+            // A control character of two bytes.
+            (b"\xc2\x85", r"$'\302\205'"),
+        ] {
+            let path = std::path::Path::new(std::ffi::OsStr::from_bytes(name));
+            assert_eq!(
+                super::shell_word(path),
+                word.replace(r"\u{f8}", "\u{f8}"),
+                "{name:?}"
+            );
+        }
+    }
 
     fn platform() -> pbfhogg::Error {
         pbfhogg::Error::platform_unsupported("io-uring", io::Error::other("refused"))

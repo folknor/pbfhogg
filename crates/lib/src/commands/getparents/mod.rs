@@ -112,8 +112,9 @@ impl SelectParentsStats {
 ///   the blobs of the input have indexdata.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob holds another kind of element than its indexdata claims.
-/// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
-///   `LocationsOnWays`, but a way to be written lacks locations.
+/// - [`UnlocatedWay`](crate::ErrorKind::UnlocatedWay): the input declares
+///   `LocationsOnWays`, but a way to be written lacks locations for its
+///   nodes.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
 ///   a regular file, or this build lacks the feature that the output backend
 ///   needs.

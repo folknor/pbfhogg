@@ -1952,7 +1952,7 @@ fn external_refuses_node_blobs_in_descending_order() {
     let input = dir.path().join("descending.osm.pbf");
     let refs = [1, 4];
     write_three_per_blob(&input, &[4, 5, 6, 1, 2, 3], &[way_over(10, &refs)]);
-    assert_external_refuses_and_sparse_joins(&input, "contradict the sorted header", &refs);
+    assert_external_refuses_and_sparse_joins(&input, "or the indexdata of a blob is wrong", &refs);
 }
 
 /// Ranges [1, 5] then [2, 6]: both bounds rise, so a check on monotone
@@ -1964,7 +1964,7 @@ fn external_refuses_interleaved_overlapping_node_blobs() {
     let input = dir.path().join("interleaved.osm.pbf");
     let refs = [2, 5];
     write_three_per_blob(&input, &[1, 3, 5, 2, 4, 6], &[way_over(10, &refs)]);
-    assert_external_refuses_and_sparse_joins(&input, "contradict the sorted header", &refs);
+    assert_external_refuses_and_sparse_joins(&input, "or the indexdata of a blob is wrong", &refs);
 }
 
 /// The order checked is the header's whole claim, not just the node blobs':
@@ -1987,7 +1987,7 @@ fn external_refuses_way_blobs_in_descending_order() {
         "external must refuse; stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("contradict the sorted header") && stderr.contains("a way blob"),
+        stderr.contains("compared way id 10 for this blob with way id 16 for an earlier one"),
         "stderr:\n{stderr}"
     );
     assert!(
@@ -2054,7 +2054,35 @@ fn external_tells_a_mixed_sign_descent_from_a_valid_layout() {
     let descent = descent_dir.join("descent.osm.pbf");
     let refs = [-4, 1, 0];
     write_three_per_blob(&descent, &[-1, -2, -3, 0, -4, 1], &[way_over(10, &refs)]);
-    assert_external_refuses_and_sparse_joins(&descent, "contradict the sorted header", &refs);
+    assert_external_refuses_and_sparse_joins(
+        &descent,
+        "or the indexdata of a blob is wrong",
+        &refs,
+    );
+}
+
+/// Blobs in order, of which the first claims to reach a node it does not have:
+/// the refusal compares what is claimed and does not say that the node is there.
+#[test]
+fn external_does_not_take_a_false_bound_for_an_element() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("false-bound.osm.pbf");
+    write_three_per_blob(&input, &[1, 2, 3, 4, 5, 6], &[way_over(10, &[1, 6])]);
+    let bytes = std::fs::read(&input).unwrap();
+    let forged = crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 1, |ix| {
+        ix[10..18].copy_from_slice(&30i64.to_le_bytes());
+    });
+    std::fs::write(&input, forged).unwrap();
+    let output = dir.path().join("external.osm.pbf");
+    let out = run_altw(&input, &output, true, IndexBackend::External, false);
+    let stderr = out.stderr_str();
+    assert_eq!(out.status.code(), Some(EXIT_FAILED), "{stderr}");
+    assert!(
+        stderr.contains("compared node id 4 for this blob with node id 30 for an earlier one")
+            && stderr.contains("or the indexdata of a blob is wrong"),
+        "{stderr}"
+    );
+    assert!(!output.exists());
 }
 
 /// Equal boundaries are in order: a node id may end one blob and start the

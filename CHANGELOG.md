@@ -179,6 +179,8 @@ Geocode indexes built with 0.7 can still be read.
   `reindex` and `concatenate` refuse it. It was `InvalidData`, and so was a blob without
   indexdata whose ways would lose what the header declares, which is now
   `MissingIndexdata`.
+- A way that has nodes and no locations in a file that declares them (`LocationsOnWays`) is the new
+  `ErrorKind::UnlocatedWay` where an operation refuses it. It was `InvalidData`.
 - `ErrorKind::SparseExportOverBudget` has a field `history`, which says whether the
   input declares history. A `match` that takes the variant apart needs `..` or the field.
 - Converted to a `std::io::Error`, every fault of a file is `InvalidData`, but for a
@@ -500,6 +502,18 @@ In `geojson`:
   `add-locations-to-ways` refuses a file with history.
 - When `apply-changes` finds its base out of order as it writes, the error names the
   file, and says that false indexdata can be the reason too.
+- `repack` refuses a way that has nodes and no locations in a file that declares them, and
+  so do `cat` and `cat --repair` if they have to encode the way anew, because no indexdata
+  can describe its blob. The way went into the output without a word, and `sort`, which
+  refuses such a way, could then copy it unseen. The refusal, in every command that has
+  it, now says how to go on.
+- In commands that are printed as advice, a file name that starts with a dash is no longer
+  taken for a flag, and one that is not UTF-8 or has control characters is spelt out byte
+  for byte, in quotes that bash and zsh read. All advice to use `sort` says that what came
+  from a pipe has to be saved in a file first.
+- When `add-locations-to-ways` with the external index, or `diff`, finds blobs out of
+  order, the error no longer takes for certain what only the indexdata claims, and says
+  that the indexdata can be what is wrong.
 - An internal error, or a panic, that ends the work on the blobs is no longer hidden
   when the file is also refused for how its blobs are laid out, such as indexdata that
   only some of them have. `check` could say that it had stopped for the second, and

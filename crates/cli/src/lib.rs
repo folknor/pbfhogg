@@ -2835,6 +2835,7 @@ fn advice(command: &Command, matches: &clap::ArgMatches) -> exit_code::Advice {
             .is_some_and(|on| *on),
         distrust: distrust_advice(command, leaf),
         repairing: matches!(command, Command::Cat { repair: true, clean, .. } if clean.is_empty()),
+        several_inputs: matches!(command, Command::Cat { files, .. } if files.len() > 1),
         export_ignores_missing_nodes: matches!(
             command,
             Command::Export {

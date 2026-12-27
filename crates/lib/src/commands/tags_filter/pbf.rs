@@ -292,8 +292,10 @@ impl FilterByTagsOptions {
 ///   filter a snapshot, which [`snapshot_at`](crate::subset::snapshot_at) makes.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): references are to be
 ///   included, and the input has records of one ID of which some
-///   match and others do not; or the input declares `LocationsOnWays`, but a
-///   way to be written lacks locations.
+///   match and others do not.
+/// - [`UnlocatedWay`](crate::ErrorKind::UnlocatedWay): the input declares
+///   `LocationsOnWays`, but a way to be written lacks locations for its
+///   nodes.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob holds another kind of element than its indexdata claims, and
 ///   [`distrust_blob_indexes`](FilterByTagsOptions::distrust_blob_indexes) is

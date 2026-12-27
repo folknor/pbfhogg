@@ -417,11 +417,15 @@ header follows from them.
   whose declared prepass fields are malformed, or that lacks field 5 on a way
   blob. A command that
   re-encodes ways with their coordinates keeps `LocationsOnWays` only; one that re-encodes ways
-  otherwise keeps none. `sort` and `cat --dedupe` re-encode a rewritten way
+  otherwise keeps none. `sort`, `cat --dedupe`, `repack` and plain `cat`, the
+  last for a blob that no single index describes, re-encode a rewritten way
   with its coordinates when every input declares `LocationsOnWays`, and
   refuse a rewritten way that has refs but no coordinates there, since the
-  kept declaration would misdescribe it; a way blob they copy is not
-  decoded, so its arrays are believed. The filters that write each
+  kept declaration would misdescribe it; a way blob they copy is not checked
+  for them, so its arrays are believed. The refusal's advice names two ways on:
+  `add-locations-to-ways --keep-untagged-nodes`, where the file has the nodes of
+  all its ways, each in one place, and `cat --clean`, which drops all locations.
+  `apply-changes` leaves such a way as it is. The filters that write each
   selected way whole (`extract`, `tags-filter`, `getid`, `getparents`)
   re-encode it with its coordinates when the input declares
   `LocationsOnWays`, and refuse a way they re-encode that has refs but no
@@ -1611,8 +1615,10 @@ unknown fields it carried. A `Note:` line says how many blobs were rebuilt
 and how many omitted; the summary counts both as decoded. A way in such a
 block is refused under a declared `WayMembers-v1`, and a way carrying pins
 under a declared `SharedNodePins-v1`, since the rebuild cannot write either.
-`sort --distrust-metadata` takes such a file and drops the declarations, with a
-warning. If the file also needs `--repair`, which `sort` does not do, `--repair
+So is a way that has refs and no locations if the output declares
+`LocationsOnWays`, with advice of its own: see [Output header](#output-header).
+For the two prepass features, `sort --distrust-metadata` takes the file, if its ways
+have the locations it declares, and drops the declarations, with a warning. If the file also needs `--repair`, which `sort` does not do, `--repair
 --clean <ATTR>` takes it: that encodes everything anew, drops way locations too,
 and strips the attribute.
 
@@ -1722,7 +1728,7 @@ pbfhogg repack [OPTIONS] --output <OUTPUT> <FILE>
 | `--generator` | Override writing program name |
 | `--output-header <K=V>` | Set output header fields (repeatable) |
 
-Input blobs with fewer elements of a kind than the cap coalesce across input-blob boundaries (growing, e.g. europe 8 k -> 64 k), so caps larger than the input blob size fire correctly. An input blob with at least the cap's worth is encoded on its own: full blocks of the cap, then the rest as its own possibly-under-cap block, which never coalesces with the blobs after it. So on a shrink the output blob count is not the general `ceil(elements / cap)`, and repacking the output again at the same cap can merge such a remainder with the small blobs that follow it. The elements of an unindexed input (`--force`) are read in one pass, and its encoded ways and relations wait in temporary files beside the staged output until the nodes are written, so the output's filesystem needs room for them twice. When the input header declares `LocationsOnWays`, the output re-advertises it and every inline way-node coordinate round-trips at decimicrodegree precision (exactly, from a default-framed block); the two `pbfhogg.*` prepass features (`WayMembers-v1`, `SharedNodePins-v1`) are dropped with a warning.
+Input blobs with fewer elements of a kind than the cap coalesce across input-blob boundaries (growing, e.g. europe 8 k -> 64 k), so caps larger than the input blob size fire correctly. An input blob with at least the cap's worth is encoded on its own: full blocks of the cap, then the rest as its own possibly-under-cap block, which never coalesces with the blobs after it. So on a shrink the output blob count is not the general `ceil(elements / cap)`, and repacking the output again at the same cap can merge such a remainder with the small blobs that follow it. The elements of an unindexed input (`--force`) are read in one pass, and its encoded ways and relations wait in temporary files beside the staged output until the nodes are written, so the output's filesystem needs room for them twice. When the input header declares `LocationsOnWays`, the output re-advertises it and every inline way-node coordinate round-trips at decimicrodegree precision (exactly, from a default-framed block), and a way that has refs and no coordinates is refused; the two `pbfhogg.*` prepass features (`WayMembers-v1`, `SharedNodePins-v1`) are dropped with a warning.
 
 ### degrade
 

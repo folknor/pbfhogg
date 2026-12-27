@@ -1617,7 +1617,7 @@ mod tests {
         let mut keep = mostly_pulled_way_cursor(16);
         crate::test_support::assert_err_kind!(
             keep.demote(true),
-            crate::ErrorKind::InvalidData { msg, .. } if msg.contains("0 inline location(s)"),
+            crate::ErrorKind::UnlocatedWay { id: 16, refs: 2 },
             "way 16 has refs and no inline coordinates"
         );
         let mut plain = mostly_pulled_way_cursor(16);

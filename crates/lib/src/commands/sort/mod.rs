@@ -174,10 +174,11 @@ impl SortStats {
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded blob
 ///   was seen not to be what its indexdata claims. Not every such blob is
 ///   noticed.
+/// - [`UnlocatedWay`](crate::ErrorKind::UnlocatedWay): the input declares
+///   `LocationsOnWays`, but a way that has to be encoded lacks locations for its
+///   nodes.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
-///   cannot be decoded: the input declares `LocationsOnWays`, but a way that has
-///   to be encoded lacks locations. Or the copied blobs claim more elements
-///   than fit a `u64`.
+///   cannot be decoded: the copied blobs claim more elements than fit a `u64`.
 ///
 /// # Example
 ///

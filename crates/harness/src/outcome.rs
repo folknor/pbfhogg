@@ -22,6 +22,7 @@ fn kind_id(kind: &ErrorKind) -> &'static str {
         ErrorKind::HistoryNotAccepted { .. } => "history_not_accepted",
         ErrorKind::IndexdataMismatch { .. } => "indexdata_mismatch",
         ErrorKind::MissingNodeLocations { .. } => "missing_node_locations",
+        ErrorKind::UnlocatedWay { .. } => "unlocated_way",
         ErrorKind::InputReplaced => "input_replaced",
         ErrorKind::BlobTooLarge { .. } => "blob_too_large",
         ErrorKind::VersionRegression { .. } => "version_regression",

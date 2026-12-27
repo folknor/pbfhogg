@@ -1077,7 +1077,34 @@ fn a_mixed_sign_blob_starting_before_its_predecessor_is_refused() {
         &new,
         &[],
         2,
-        Some("before the id -3 the blob preceding it in this file reaches"),
+        Some("before the id -3 that the preceding blob reaches by its indexdata"),
+    );
+}
+
+/// The same refusal where the elements are in order and the indexdata of the
+/// preceding blob is false. That blob is the same in both files, so nobody looks
+/// into it, and the error says that its indexdata can be what is wrong.
+#[test]
+fn a_false_bound_of_a_skipped_blob_is_not_taken_for_an_element() {
+    let dir = crate::common::test_scratch();
+    let write = |name: &str, second: &'static [i64]| {
+        let path = dir.path().join(name);
+        write_blobs(&path, &[Blob::Nodes(&[-1, -2]), Blob::Nodes(second)]);
+        let bytes = std::fs::read(&path).expect("read fixture");
+        let forged = crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 1, |ix| {
+            ix[2..10].copy_from_slice(&(-4i64).to_le_bytes());
+        });
+        std::fs::write(&path, forged).expect("write forged");
+        path
+    };
+    let old = write("old.osm.pbf", &[-3, -5, 1]);
+    let new = write("new.osm.pbf", &[-3, -5, 2]);
+    let (code, stderr) = run_diff_args(&old, &new, "1", &["-c"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("before the id -4 that the preceding blob reaches by its indexdata")
+            && stderr.contains("or that indexdata is wrong"),
+        "{stderr}"
     );
 }
 

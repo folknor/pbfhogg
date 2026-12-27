@@ -773,20 +773,6 @@ Reported by: the implementer of taking impossible indexdata for none
   a claimed count goes by the second. It is right for every blob that can be in
   a file, but somebody who reads only `from_vec` could think it too low.
 
-## CMD-198 - cat can write a way without locations under a LocationsOnWays header
-
-Reported by: the spar partner of the advice and blob header item (2026-12-26).
-A defect, read from source, not run.
-
-Plain `cat` and `cat --repair` encode a blob anew where no indexdata can
-describe it, and keep the inline locations its ways have
-(`reencode_unclassifiable` in `commands/cat/mod.rs`). A way there with
-references and no locations is written without any, while the output goes on
-declaring `LocationsOnWays`. `sort` and the filters refuse such a way when they
-encode it. It takes a file that declares locations falsely for that way, in a
-blob without indexdata of several kinds. A refusal in `cat` would leave the user
-without a repair, since `sort` refuses too.
-
 ## CMD-199 - Ideas for cat and the commands that copy way blobs
 
 Reported by: the implementer of the advice and blob header item and its spar
@@ -810,29 +796,11 @@ partner (2026-12-26). Ideas, none tried.
   An option of `--repair` that accepts the loss of the two features would do.
   Takes a hand-made file.
 
-## CMD-200 - Commands printed as advice may not work as pasted
-
-Reported by: the scout of the advice item (2026-12-26). Unverified, read from
-source.
-
-- `shell_word` (`crates/cli/src/exit_code.rs`) leaves a file name that starts
-  with `-` as it is, which the command line would take for a flag. `./` before
-  the name would settle it.
-- The same function shows a name that is not UTF-8 changed.
-- `repair_advice` names `sort --distrust-metadata` without saying that `sort`
-  reads its input more than once, so that input from a pipe has to be saved
-  first. The advice for a blob no indexdata can describe says it.
-
-## CMD-201 - What apply-changes and the external join do with indexdata and blob headers
+## CMD-201 - What apply-changes does with indexdata and blob headers
 
 Reported by: the implementer of the advice item (2026-12-26); read from source,
 not run.
 
-- Unverified wording: `add-locations-to-ways` with the external index says of a
-  blob out of order that it is "holding id N"
-  (`commands/altw/external/blob_meta.rs`), where N can come from the indexdata
-  of a blob that was not decoded. `diff` and `apply-changes` no longer word it
-  so.
 - Known limit, accepted by ADR-0013: a false range that does not make the output
   go backwards is not seen by `apply-changes` for a blob it copies undecoded. A
   change to a node that the blob holds outside its claimed range is written

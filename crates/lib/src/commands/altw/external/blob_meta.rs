@@ -203,6 +203,11 @@ pub(super) fn scan_blob_metadata(
 /// locates the error at the blob. Auto routing asks the same question of the
 /// same claims through [`super::HeaderAdmission`], without the decode, so it
 /// never routes here an input these checks refuse on its indexdata.
+///
+/// The refusal has one wording, whether either blob was decoded or not: it
+/// reports the comparison made, and leaves open which of the claims and the
+/// order is false. An ID in it need not be in the blob, and a mixed-sign range
+/// does not say where the blob starts.
 pub(super) fn check_range(
     idx: &crate::blob_meta::BlobIndex,
     decoded: Option<(i64, i64)>,
@@ -228,10 +233,11 @@ pub(super) fn check_range(
     };
     if let Err(v) = observed {
         return Err(crate::error::new_unsorted(format!(
-            "altw external: indexdata ranges contradict the sorted header - a {} blob \
-             holding id {} follows {} blobs already reaching id {}. \
-             The external join needs Sort.Type_then_ID input with exact indexdata \
-             ranges, and one of the two is false here.",
+            "altw external: the order check compared {} id {} for this blob with {} id {} \
+             for an earlier one, which has to come first. It goes by the indexdata of a blob \
+             that it does not decode. The elements are not in the order that the header declares, or the \
+             indexdata of a blob is wrong, or both. The external join needs \
+             Sort.Type_then_ID input with exact indexdata.",
             idx.kind.as_str(),
             v.first_id,
             ElementKind::from_ordinal(v.previous_kind).map_or("unknown", ElementKind::as_str),

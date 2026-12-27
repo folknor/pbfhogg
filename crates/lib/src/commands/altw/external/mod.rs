@@ -172,15 +172,15 @@ mod admission_tests {
         for (blobs, says) in [
             (
                 vec![idx(ElementKind::Node, 5, 9), idx(ElementKind::Node, 1, 2)],
-                "contradict the sorted header",
+                "or the indexdata of a blob is wrong",
             ),
             (
                 vec![idx(ElementKind::Node, -1, -1), idx(ElementKind::Node, 0, 0)],
-                "contradict the sorted header",
+                "or the indexdata of a blob is wrong",
             ),
             (
                 vec![idx(ElementKind::Way, 1, 2), idx(ElementKind::Node, 1, 2)],
-                "contradict the sorted header",
+                "or the indexdata of a blob is wrong",
             ),
             (
                 vec![idx(ElementKind::Node, 1, (1 << 38) + 1)],

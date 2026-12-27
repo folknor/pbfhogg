@@ -153,7 +153,7 @@ pub(crate) fn blob_osm_last_id(min_id: i64, max_id: i64) -> i64 {
 }
 
 /// The smallest OSM-order key of an element a blob's numeric range proves
-/// present, for order checks.
+/// present if the range is exact, for order checks.
 ///
 /// Not [`blob_osm_first_key`]: that one is a lower bound on the blob's first
 /// element (key 0 for a mixed-sign range, which may or may not hold 0), the
@@ -176,9 +176,11 @@ pub(crate) fn blob_osm_present_first_key(min_id: i64, max_id: i64) -> OsmIdKey {
     }
 }
 
-/// A blob [`OrderWatermark::observe`] refused: `first_id` is the element the
-/// blob holds that sorts before `previous_id`, the furthest element already
-/// observed, of kind ordinal `previous_kind`.
+/// A blob [`OrderWatermark`] refused: `first_id`, by which the blob was
+/// compared, sorts before `previous_id`, the furthest ID already observed, of
+/// kind ordinal `previous_kind`. Either is only as true as what was observed: an
+/// ID that comes from a claimed range need not be in the blob, so a message must
+/// not say that it is.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct OrderViolation {
     pub(crate) previous_kind: u8,

@@ -781,6 +781,54 @@ fn repack_preserves_locations_on_ways_at(cap: usize) {
     );
 }
 
+/// Every way is encoded anew under the declaration, so one that lacks its
+/// locations is refused, on indexed input and without.
+#[test]
+fn repack_refuses_a_way_without_the_declared_locations() {
+    use pbfhogg::Compression;
+    use pbfhogg::write::{BlockBuilder, HeaderBuilder, PbfWriter};
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let mut bb = BlockBuilder::new();
+    bb.add_way_with_locations(10, [], &[1, 2], &[(1, 2), (3, 4)], None);
+    // Without refs there is nothing to locate.
+    bb.add_way(11, [], &[], None);
+    bb.add_way(12, [], &[1, 2, 3], None);
+    let ways = bb.take().expect("take").expect("block").to_vec();
+    let header = HeaderBuilder::new()
+        .optional_feature("LocationsOnWays")
+        .build()
+        .expect("header");
+    for indexed in [true, false] {
+        let file = std::fs::File::create(&input).expect("create");
+        let mut writer = PbfWriter::new(file, Compression::default());
+        writer.write_header(&header).expect("header");
+        if indexed {
+            writer.write_primitive_block(&ways).expect("block");
+        } else {
+            writer
+                .write_primitive_block_no_indexdata(&ways)
+                .expect("block");
+        }
+        writer.flush().expect("flush");
+        // A cap that the blob does not reach, and one that cuts it.
+        for cap in ["8", "2"] {
+            CliInvoker::new(&invocation_scratch)
+                .args(["repack", "--elements-per-blob", cap])
+                .args((!indexed).then_some("--force"))
+                .arg("-o")
+                .arg(&output)
+                .arg(&input)
+                .assert_refused("way 12: ")
+                .assert_stderr_contains("3 node ref(s) and 0 inline location(s)")
+                .assert_stderr_contains("pbfhogg add-locations-to-ways ");
+            assert!(!output.exists());
+        }
+    }
+}
+
 /// Sentinel for the no-implicit-conversion constraint: when the input header
 /// lacks `LocationsOnWays`, repack must NOT emit the feature and must NOT
 /// synthesize inline way coordinates. The standard fixture has no LOW.

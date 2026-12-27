@@ -318,8 +318,9 @@ impl<'a> From<&'a RemoveByIdOptions> for ScanOptions<'a> {
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob was seen not to be what its indexdata claims. Not every such blob
 ///   is noticed.
-/// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
-///   `LocationsOnWays`, but a way to be written lacks locations.
+/// - [`UnlocatedWay`](crate::ErrorKind::UnlocatedWay): the input declares
+///   `LocationsOnWays`, but a way to be written lacks locations for its
+///   nodes.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
 ///   a regular file, or this build lacks the feature that the output backend
 ///   needs.
@@ -493,9 +494,11 @@ pub(crate) fn select_by_id_to<'a>(
 ///   some of the blobs have it, whatever the options.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob holds another kind of element than its indexdata claims.
-/// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
-///   `LocationsOnWays`, but a way that has to be encoded lacks locations. Or the
-///   copied blobs claim more elements than fit a `u64`.
+/// - [`UnlocatedWay`](crate::ErrorKind::UnlocatedWay): the input declares
+///   `LocationsOnWays`, but a way that has to be encoded lacks locations for its
+///   nodes.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): the copied blobs claim more
+///   elements than fit a `u64`.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
 ///   a regular file, or this build lacks the feature that the output backend
 ///   needs.

@@ -335,10 +335,8 @@ pub(crate) fn expect_unsorted_refusal(
     refusal: &Refusal<'_>,
 ) -> Result<(), Error> {
     let label = format!("pbfhogg {}", refusal.label);
-    let operand = refusal
-        .operand
-        .to_str()
-        .ok_or_else(|| Error::tool("non-UTF-8 refusal operand"))?;
+    let operand = refusal.operand.display();
+    let expected = advised(refusal.operand);
     let outputs = argv.writes().to_vec();
     harness.msg(&format!("--- {label} (expected to refuse {operand}) ---"));
     let run = match refusal.sink {
@@ -384,11 +382,12 @@ pub(crate) fn expect_unsorted_refusal(
         Some(2) => {
             let stderr = String::from_utf8_lossy(&captured.stderr);
             match advice_operands(&stderr).as_slice() {
-                [named] if *named == operand => {
+                [named] if *named == expected => {
                     harness.msg(&format!("  {label}: refused as Unsorted, naming it PASS"));
                     Ok(())
                 }
                 [named] => {
+                    let named = String::from_utf8_lossy(named);
                     harness.msg(&format!(
                         "  {label}: refused as Unsorted naming {named}, not {operand} FAIL"
                     ));
@@ -428,51 +427,71 @@ fn exists(path: &Path) -> Result<bool, Error> {
     }
 }
 
-/// The advice command pbfhogg's CLI appends to every `Unsorted` refusal,
-/// around the refused input as a shell word.
-const ADVICE_HEAD: &str = "pbfhogg sort --distrust-metadata ";
+/// The bytes of `operand` as the advice names it: a name that starts with a dash
+/// gets `./` before it, and nothing else changes.
+fn advised(operand: &Path) -> Vec<u8> {
+    let bytes = operand.as_os_str().as_encoded_bytes();
+    if bytes.starts_with(b"-") {
+        [b"./", bytes].concat()
+    } else {
+        bytes.to_vec()
+    }
+}
+
+/// The advice pbfhogg's CLI appends to every `Unsorted` refusal, around the
+/// refused input as a shell word. The end of the sentence before the command is
+/// part of it: other advice names the same command.
+const ADVICE_HEAD: &str = "the blobs' indexdata:\n\n  pbfhogg sort --distrust-metadata ";
 const ADVICE_TAIL: &str = " -o sorted.osm.pbf";
 
-/// The operand of every `Unsorted` advice command in `stderr`, decoded.
+/// The operand of every `Unsorted` advice in `stderr`, decoded.
 ///
-/// pbfhogg writes the operand plain when every character is ASCII
-/// alphanumeric or one of `._-/+:`, else in single quotes with each `'`
-/// written `'\''` (its `shell_word`); a quoted word may hold a newline, so the
-/// command is read across lines. An occurrence that does not parse to the
-/// whole command is not advice.
-fn advice_operands(stderr: &str) -> Vec<String> {
+/// An occurrence that does not parse to the whole command, up to the end of its
+/// line, is not advice. A message that shows a file name with newlines could
+/// hold one that does; the operands here are paths of the verifier's own making,
+/// which have none.
+fn advice_operands(stderr: &str) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     let mut rest = stderr;
     while let Some(at) = rest.find(ADVICE_HEAD) {
-        let after = &rest[at + ADVICE_HEAD.len()..];
-        if let Some((word, tail)) = shell_word(after)
-            && tail.starts_with(ADVICE_TAIL)
+        rest = &rest[at + ADVICE_HEAD.len()..];
+        if let Some((word, after)) = shell_word(rest)
+            && let Some(after) = after.strip_prefix(ADVICE_TAIL)
+            && (after.is_empty() || after.starts_with('\n'))
         {
             found.push(word);
+            rest = after;
         }
-        rest = after;
     }
     found
 }
 
-/// Decode one shell word as pbfhogg writes it, returning it and what follows.
-fn shell_word(text: &str) -> Option<(String, &str)> {
+/// Whether pbfhogg writes `c` as it is in a word without quotes.
+fn plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '+' | ':')
+}
+
+/// Decode one shell word as pbfhogg writes it, returning it and what follows:
+/// plain characters alone; text in single quotes with each `'` as `'\''`; or, for
+/// a name that is not UTF-8 or has a control character, `$'...'` with plain
+/// characters and spaces, and every other byte as three octal digits. Which form a
+/// name gets is not checked, only that it is one of these.
+fn shell_word(text: &str) -> Option<(Vec<u8>, &str)> {
+    if let Some(spelt) = text.strip_prefix("$'") {
+        return spelt_word(spelt);
+    }
     let Some(mut quoted) = text.strip_prefix('\'') else {
-        let end = text
-            .find(|c: char| {
-                !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '+' | ':'))
-            })
-            .unwrap_or(text.len());
-        return (end > 0).then(|| (text[..end].to_owned(), &text[end..]));
+        let end = text.find(|c| !plain(c)).unwrap_or(text.len());
+        return (end > 0).then(|| (text.as_bytes()[..end].to_vec(), &text[end..]));
     };
-    let mut word = String::new();
+    let mut word = Vec::new();
     loop {
-        let close = quoted.find('\'')?;
-        word.push_str(&quoted[..close]);
-        let after = &quoted[close + 1..];
+        let close = quoted.find(|c: char| c == '\'' || c.is_control())?;
+        word.extend_from_slice(&quoted.as_bytes()[..close]);
+        let after = quoted[close..].strip_prefix('\'')?;
         match after.strip_prefix("\\''") {
             Some(next) => {
-                word.push('\'');
+                word.push(b'\'');
                 quoted = next;
             }
             None => return Some((word, after)),
@@ -480,9 +499,32 @@ fn shell_word(text: &str) -> Option<(String, &str)> {
     }
 }
 
+/// The rest of a `$'...'` word, behind its opening quote.
+fn spelt_word(mut rest: &str) -> Option<(Vec<u8>, &str)> {
+    let mut word = Vec::new();
+    loop {
+        let c = rest.chars().next()?;
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '\'' => return Some((word, rest)),
+            '\\' => {
+                let digits = rest.get(..3)?;
+                if !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                    return None;
+                }
+                let byte = u8::from_str_radix(digits, 8).ok().filter(|&b| b != 0)?;
+                word.push(byte);
+                rest = &rest[3..];
+            }
+            c if plain(c) || c == ' ' => word.push(u8::try_from(c).ok()?),
+            _ => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{advice_operands, refusal_claim};
+    use super::{advice_operands, advised, refusal_claim};
 
     fn advice(word: &str) -> String {
         format!(
@@ -497,34 +539,57 @@ mod tests {
     fn a_plain_operand_is_read_whole() {
         assert_eq!(
             advice_operands(&advice("/data/denmark-unsorted.osm.pbf")),
-            ["/data/denmark-unsorted.osm.pbf"]
+            [b"/data/denmark-unsorted.osm.pbf"]
         );
     }
 
     #[test]
-    fn a_quoted_operand_is_decoded_across_quotes_and_lines() {
-        assert_eq!(advice_operands(&advice("'a b.pbf'")), ["a b.pbf"]);
-        assert_eq!(advice_operands(&advice("'it'\\''s.pbf'")), ["it's.pbf"]);
-        assert_eq!(
-            advice_operands(&advice("'two\nlines.pbf'")),
-            ["two\nlines.pbf"]
-        );
+    fn a_quoted_operand_is_decoded() {
+        for (word, name) in [
+            ("'a b.pbf'", &b"a b.pbf"[..]),
+            (r"'it'\''s.pbf'", b"it's.pbf"),
+            (r"$'two\012 \377\0477.pbf'", b"two\n \xff'7.pbf"),
+        ] {
+            assert_eq!(advice_operands(&advice(word)), [name], "{word}");
+        }
+    }
+
+    #[test]
+    fn only_a_name_that_starts_with_a_dash_is_changed() {
+        for (name, word) in [("-", "./-"), ("-a.pbf", "./-a.pbf"), ("a-b", "a-b")] {
+            assert_eq!(advised(std::path::Path::new(name)), word.as_bytes());
+        }
     }
 
     #[test]
     fn text_that_is_not_the_whole_command_is_not_advice() {
         assert!(advice_operands("Error: unreadable input\n").is_empty());
-        assert!(advice_operands("pbfhogg sort --distrust-metadata x.pbf -o other.pbf").is_empty());
+        // Other advice that names the command.
         assert!(
-            advice_operands("pbfhogg sort --distrust-metadata 'open -o sorted.osm.pbf").is_empty()
+            advice_operands("  pbfhogg sort --distrust-metadata a.pbf -o sorted.osm.pbf\n")
+                .is_empty()
         );
-        assert!(advice_operands("pbfhogg sort --distrust-metadata  -o sorted.osm.pbf").is_empty());
+        assert!(advice_operands(&advice("x.pbf -o other.pbf")).is_empty());
+        assert!(advice_operands(&advice("x.pbf").replace("sorted.osm", "sorted.osm.x")).is_empty());
+        for word in [
+            "",
+            "'open",
+            "'two\nlines'",
+            "$'open",
+            r"$'\47'",
+            r"$'\400'",
+            r"$'\000'",
+            r"$'\n'",
+            "$'a\"b'",
+        ] {
+            assert!(advice_operands(&advice(word)).is_empty(), "{word}");
+        }
     }
 
     #[test]
     fn every_advice_is_returned() {
         let twice = format!("{}{}", advice("a.pbf"), advice("b.pbf"));
-        assert_eq!(advice_operands(&twice), ["a.pbf", "b.pbf"]);
+        assert_eq!(advice_operands(&twice), [b"a.pbf", b"b.pbf"]);
     }
 
     #[test]

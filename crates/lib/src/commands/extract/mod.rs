@@ -1144,8 +1144,9 @@ fn output_facts(
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob was seen not to be what its indexdata claims. Not every such blob
 ///   is noticed.
-/// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
-///   `LocationsOnWays`, but a way to be written lacks locations.
+/// - [`UnlocatedWay`](crate::ErrorKind::UnlocatedWay): the input declares
+///   `LocationsOnWays`, but a way to be written lacks locations for its
+///   nodes.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the region fails
 ///   [`validate`](Region::validate), the input is not a regular file, or this
 ///   build lacks the feature that the output backend needs.

@@ -571,7 +571,11 @@ pub fn tool(args: &[OsString]) -> i32 {
                     if fault == "publish" {
                         std::fs::write(output(), "partial").unwrap();
                     }
-                    eprintln!("pbfhogg sort --distrust-metadata {input} -o sorted.osm.pbf");
+                    eprintln!(
+                        "rather than believing the header's sort claim and the blobs' \
+                         indexdata:\n\n  pbfhogg sort --distrust-metadata {input} -o \
+                         sorted.osm.pbf"
+                    );
                     return 2;
                 }
                 if fault == "engine" && value("--index-type") == "sparse" {

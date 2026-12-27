@@ -228,8 +228,8 @@ impl WorkerScratch {
     }
 }
 
-/// Preserve the distinction between a way with inline coordinates and a
-/// plain way, even under a LocationsOnWays header.
+/// Under a LocationsOnWays header (`preserve_locations`) the way is written with
+/// its inline coordinates, and refused if it has none for its refs.
 ///
 /// On bygg, the Germany 4,000-element shrink spent about 6.2 summed
 /// worker-seconds unpacking and packing refs. At the observed worker rate
@@ -246,13 +246,7 @@ fn encode_way(
     refs.extend(way.refs());
     let meta = element_metadata(ElementKind::Way, way.id(), &way.info())?;
     if preserve_locations {
-        locations.clear();
-        for loc in way.node_locations() {
-            locations.push((loc.decimicro_lat()?, loc.decimicro_lon()?));
-        }
-        crate::owned::check_way_locations(way.id(), refs.len(), locations.len(), true)?;
-    }
-    if preserve_locations && !locations.is_empty() {
+        crate::owned::declared_way_locations(way, refs.len(), locations)?;
         bb.add_way_with_locations_partial(way.id(), way.tags(), refs, locations, meta.as_ref());
     } else {
         bb.add_way_partial(way.id(), way.tags(), refs, meta.as_ref());

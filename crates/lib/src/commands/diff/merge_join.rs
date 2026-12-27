@@ -1522,9 +1522,10 @@ fn hold_decoded_claim(
         && crate::osm_id::osm_id_key(first) < prev_last
     {
         return Err(crate::error::new_unsorted(format!(
-            "block-pair merge: a {} blob starts at id {first}, before the id {} the blob \
-             preceding it in this file reaches. The input's header claims Sort.Type_then_ID \
-             but its blobs are not in canonical order.",
+            "block-pair merge: a {} blob starts at id {first}, before the id {} that the \
+             preceding blob reaches by its indexdata. The input's header claims \
+             Sort.Type_then_ID but its blobs are not in canonical order, or that \
+             indexdata is wrong.",
             claim.kind.as_str(),
             crate::osm_id::osm_id_from_key(prev_last),
         )));

@@ -175,6 +175,13 @@ pub(crate) fn new_not_indexable(consequence: impl fmt::Display) -> Error {
     })
 }
 
+/// A way lacks the locations its file declares; see
+/// [`ErrorKind::UnlocatedWay`].
+#[cold]
+pub(crate) fn new_unlocated_way(id: i64, refs: usize) -> Error {
+    new_error(ErrorKind::UnlocatedWay { id, refs })
+}
+
 /// The table of an export with location lookup is too large for the memory; see
 /// [`ErrorKind::SparseExportOverBudget`].
 #[cfg(feature = "geojson")]
@@ -656,6 +663,7 @@ impl Error {
             | ErrorKind::Unsorted { .. }
             | ErrorKind::HistoryNotAccepted { .. }
             | ErrorKind::IndexdataMismatch { .. }
+            | ErrorKind::UnlocatedWay { .. }
             | ErrorKind::MissingNodeLocations { .. }
             | ErrorKind::SparseExportOverBudget { .. }
             | ErrorKind::InputReplaced
@@ -885,12 +893,14 @@ pub enum ErrorKind {
     /// kinds of element or none, and the operation does not encode its elements
     /// anew: because it never does, or because the ways among them would lose
     /// what the header of the output declares of them. `reason` says which.
-    /// Sorting without belief in the claims takes such a blob: it encodes the
-    /// elements anew, and declares only what is left.
+    /// Sorting without belief in the claims takes such a blob, if it has no
+    /// other fault, such as an [`UnlocatedWay`](Self::UnlocatedWay): it encodes the elements
+    /// anew, and declares only what is left.
     NotIndexable { reason: Cow<'static, str> },
     /// The input is not in `Sort.Type_then_ID` order (its header does not
     /// declare it, or its blobs or elements contradict the declaration) and
-    /// the operation needs that order. `reason` says what was found.
+    /// the operation needs that order. Blobs that are not decoded are judged by
+    /// their indexdata, so false indexdata can be the cause too. `reason` says what was found.
     /// Diagnosing this requires checking element order as well as metadata:
     /// consistent indexdata alone does not establish sorted elements.
     Unsorted { reason: Cow<'static, str> },
@@ -918,6 +928,15 @@ pub enum ErrorKind {
     /// placeholder was written to a writer of the caller's. `count`
     /// is in the unit `counted` names, which differs by command.
     MissingNodeLocations { count: u64, counted: Unresolved },
+    /// A way of the input has no locations for its nodes, although the header
+    /// declares that every way has them (`LocationsOnWays`), and the operation
+    /// was to encode ways anew under the same declaration. In a merge the way
+    /// can be a copy that would not have been written. `id` is the ID of the way
+    /// and `refs` the number of its nodes. An operation that copies the blob
+    /// does not notice. If the input has all nodes of its ways, each in one
+    /// place, `pbfhogg::transform::add_locations_to_ways` can look up the
+    /// locations of all ways anew.
+    UnlocatedWay { id: i64, refs: usize },
     /// To export ways with the locations of their nodes takes a table of the
     /// locations, which was judged too large for the memory that the
     /// [`Host`](crate::host::Host) reports. It was not created. Giving the ways
@@ -1559,6 +1578,7 @@ impl From<Error> for io::Error {
             | ErrorKind::HistoryNotAccepted { .. }
             | ErrorKind::IndexdataMismatch { .. }
             | ErrorKind::MissingNodeLocations { .. }
+            | ErrorKind::UnlocatedWay { .. }
             | ErrorKind::InputReplaced
             | ErrorKind::VersionRegression { .. } => io::ErrorKind::InvalidData,
             ErrorKind::InvalidArgument { .. } | ErrorKind::BlobTooLarge { .. } => {
@@ -1697,6 +1717,11 @@ impl fmt::Display for Message<'_> {
             | ErrorKind::HistoryNotAccepted { ref reason }
             | ErrorKind::IndexdataMismatch { ref reason, .. } => f.write_str(reason),
             ErrorKind::MissingNodeLocations { count, counted } => counted.describe(f, count),
+            ErrorKind::UnlocatedWay { id, refs } => write!(
+                f,
+                "way {id}: the input declares LocationsOnWays, but the way has {refs} node \
+                 ref(s) and 0 inline location(s)"
+            ),
             ErrorKind::SparseExportOverBudget { budget_bytes, .. } => write!(
                 f,
                 "the table of node locations that exporting the ways needs was judged too large for a page-cache budget of {budget_bytes} bytes"

@@ -15,7 +15,9 @@ use crate::commands::pbf_output::{
     ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
 };
 use crate::file_reader::FileReader;
-use crate::owned::{TypeFilter, dense_node_metadata, element_metadata};
+use crate::owned::{
+    TypeFilter, declared_way_locations, dense_node_metadata, element_metadata, way_locations,
+};
 use crate::write::OutputBackend;
 use crate::writer::{Compression, PbfWriter};
 use crate::{BlobFilter, Element, ElementKind, PrimitiveBlock};
@@ -272,11 +274,15 @@ impl ConcatenateStats {
 ///   indexdata and a later one with ways has none, if the header declares
 ///   locations or something else of the ways: encoded anew, these would lose it.
 ///   Without the filter, this function completes the indexdata of such a file,
-///   if it is not refused as `NotIndexable`.
+///   if it is not refused as `NotIndexable` or `UnlocatedWay`.
 /// - [`NotIndexable`](crate::ErrorKind::NotIndexable): a blob without indexdata is one that
 ///   [indexdata cannot describe](crate::transform#indexdata), and a way in it would
 ///   lose what the header declares besides locations.
-///   [`sort`](crate::transform::sort) with `distrust_blob_indexes` takes it.
+///   [`sort`](crate::transform::sort) with `distrust_blob_indexes` takes it,
+///   unless it refuses it for another fault, such as `UnlocatedWay`.
+/// - [`UnlocatedWay`](crate::ErrorKind::UnlocatedWay): the output declares
+///   `LocationsOnWays`, but a way that has to be encoded lacks locations for its
+///   nodes.
 ///
 /// # Example
 ///
@@ -541,7 +547,8 @@ fn cat_passthrough(
     // indexdata and keeps the rest, its field 5 included, so it does not matter
     // which blobs have indexdata. The exception is a blob whose block the index
     // scan cannot classify: it is re-encoded, and `reencode_unclassifiable`
-    // refuses to lose a declared pin or way membership.
+    // refuses to lose a declared pin or way membership, and a way without the
+    // declared locations.
     let headers = read_headers(files, direct_io, host)?;
     let header = cat_output_header(&headers, Ways::BlobsCopied, &options.header, host)?;
     let declared = header.declared;
@@ -990,7 +997,10 @@ fn note_reencoded(host: &crate::host::Entered<'_>, rebuilt: u64, omitted: u64) {
 ///   read as an empty string. Tags need no check here: their string indices
 ///   were validated when the block was constructed.
 /// - Inline way locations (`LocationsOnWays`) are carried whenever a way has
-///   them; the decoder has already checked they match its refs one for one.
+///   them; the decoder has already checked they match its refs one for one. A
+///   way with refs and none is refused if the output declares
+///   `LocationsOnWays`, as by `sort` and the filters. Written as it is, it would come out in an indexed blob, which
+///   the next command copies unseen.
 /// - The builder cannot write field 20, so a way carrying pins under a
 ///   declared `SharedNodePins-v1` is refused, as is any way under a declared
 ///   `WayMembers-v1`, whose bits belong to the ways of the one blob they came
@@ -1086,9 +1096,10 @@ fn reencode_unclassifiable(
                 ensure_way_capacity_local(&mut bb, &mut output)?;
                 refs_buf.clear();
                 refs_buf.extend(w.refs());
-                locations_buf.clear();
-                for loc in w.node_locations() {
-                    locations_buf.push((loc.decimicro_lat()?, loc.decimicro_lon()?));
+                if declared.locations_on_ways {
+                    declared_way_locations(w, refs_buf.len(), &mut locations_buf)?;
+                } else {
+                    way_locations(w, &mut locations_buf)?;
                 }
                 if locations_buf.is_empty() {
                     bb.add_way_partial(w.id(), w.tags(), &refs_buf, meta.as_ref());

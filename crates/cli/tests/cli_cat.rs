@@ -2104,6 +2104,26 @@ fn write_raw_block_pbf(path: &Path, sorted: bool, features: &[&str], blocks: &[(
     writer.flush().expect("flush fixture");
 }
 
+/// The length-delimited `field` of a `BlobHeader` message.
+fn blob_header_bytes(header: &[u8], wanted: u64) -> Vec<u8> {
+    use crate::common::adversarial::read_varint;
+    let mut pos = 0;
+    while pos < header.len() {
+        let (tag, n) = read_varint(&header[pos..]).expect("tag");
+        pos += n;
+        let (v, n) = read_varint(&header[pos..]).expect("value");
+        pos += n;
+        if tag & 7 == 2 {
+            let end = pos + usize::try_from(v).expect("len");
+            if tag >> 3 == wanted {
+                return header[pos..end].to_vec();
+            }
+            pos = end;
+        }
+    }
+    panic!("no field {wanted}");
+}
+
 /// For every OsmData frame, whether its `BlobHeader` carries indexdata
 /// (field 2). Parsed independently of the crate's own frame reader.
 fn data_blob_indexdata(path: &Path) -> Vec<bool> {
@@ -2552,6 +2572,23 @@ fn located_ways(path: &Path) -> Vec<LocatedWay> {
     ways
 }
 
+/// The user ID of every way of a PBF, in file order.
+fn way_uids(path: &Path) -> Vec<Option<i32>> {
+    let mut uids = Vec::new();
+    for blob in pbfhogg::BlobReader::from_path(path).expect("open") {
+        let blob = blob.expect("blob");
+        let pbfhogg::BlobDecode::OsmData(block) = blob.decode().expect("decode") else {
+            continue;
+        };
+        for element in block.elements() {
+            if let pbfhogg::Element::Way(w) = element {
+                uids.push(w.info().uid());
+            }
+        }
+    }
+    uids
+}
+
 /// `sort` and `cat --dedupe` rewrite the way entries of a restructured
 /// frame through the sweep's sorted views; on an input declaring
 /// `LocationsOnWays` each way keeps its own inline coordinates and the
@@ -2615,6 +2652,14 @@ fn merge_engine_restructured_way_rewrite_refuses_a_way_without_the_declared_loca
     let dedupe = run_dedupe(&[&input], &dir.path().join("dedupe.osm.pbf"));
     assert_eq!(dedupe.status.code(), Some(2), "{}", dedupe.stderr_str());
     dedupe.assert_stderr_contains("0 inline location(s)");
+    // Also of a duplicate that would not be written, naming the input it is in.
+    let good = dir.path().join("restructured-located.osm.pbf");
+    write_restructured_located_ways(&good, false);
+    let dedupe = run_dedupe(&[&good, &input], &dir.path().join("dedupe.osm.pbf"));
+    assert_eq!(dedupe.status.code(), Some(2), "{}", dedupe.stderr_str());
+    dedupe
+        .assert_stderr_contains("way 11: ")
+        .assert_stderr_contains(&format!("--clean uid {}", input.display()));
     CliInvoker::new(&invocation_scratch)
         .arg("sort")
         .arg(&input)
@@ -2622,6 +2667,123 @@ fn merge_engine_restructured_way_rewrite_refuses_a_way_without_the_declared_loca
         .arg(dir.path().join("sort.osm.pbf"))
         .arg("--force")
         .assert_refused("0 inline location(s)");
+}
+
+/// Plain `cat` and `cat --repair` encode such a frame anew too, and refuse the
+/// way for the same reason: its output would go on declaring what the way does
+/// not have, and `sort`, which copies the blobs `cat` indexed, would no longer
+/// see it. Each command of the advice does what it says: the first on input
+/// without indexdata, and the second, which the first can follow, on that and on
+/// input that has indexdata in part.
+#[test]
+fn passthrough_reencode_refuses_a_way_without_the_declared_locations() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let other = dir.path().join("other.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let unlocated = dir.path().join("unlocated.osm.pbf");
+    let located = dir.path().join("located.osm.pbf");
+    let run = |args: &[&str], input: &Path, output: &Path| {
+        CliInvoker::new(&invocation_scratch)
+            .args(args)
+            .args(["-O", "-o"])
+            .arg(output)
+            .arg(input)
+    };
+    write_restructured_located_ways(&other, false);
+    write_restructured_located_ways(&input, true);
+    for args in [&["cat"][..], &["cat", "--repair"]] {
+        let refused = run(args, &input, &output).assert_refused("way 11: ");
+        refused
+            .assert_stderr_contains("3 node ref(s) and 0 inline location(s)")
+            .assert_stderr_contains(&input.display().to_string())
+            .assert_stderr_contains("pbfhogg add-locations-to-ways --keep-untagged-nodes ")
+            .assert_stderr_lacks("several inputs");
+        run(args, &other, &output)
+            .arg(&input)
+            .assert_refused("way 11: ")
+            .assert_stderr_contains(&format!(" --clean uid {}", input.display()))
+            .assert_stderr_contains("several inputs");
+        assert!(!output.exists());
+    }
+
+    let check_located = || {
+        CliInvoker::new(&invocation_scratch)
+            .args(["check", "--locations"])
+            .arg(&located)
+            .assert_success();
+        assert!(crate::common::read_header(&located).has_locations_on_ways());
+    };
+    let locate = ["add-locations-to-ways", "--keep-untagged-nodes"];
+    run(&[locate[0], locate[1], "--force"], &input, &located).assert_success();
+    check_located();
+    run(&["cat", "--clean", "uid"], &input, &unlocated).assert_success();
+    assert!(!crate::common::read_header(&unlocated).has_locations_on_ways());
+    let ways = located_ways(&unlocated);
+    assert!(ways.len() == 3 && ways.iter().all(|way| way.2.is_empty()));
+    assert_eq!(way_uids(&input), [Some(5); 3]);
+    // Cleaned is 0, as osmium writes it.
+    assert_eq!(way_uids(&unlocated), [Some(0); 3]);
+    run(&locate, &unlocated, &located).assert_success();
+    check_located();
+
+    // It is the output's declaration that counts: beside an input that does not
+    // declare locations, all ways are written with what they have.
+    let plain = dir.path().join("plain.osm.pbf");
+    let mut bb = pbfhogg::write::BlockBuilder::new();
+    bb.add_way(1, [], &[1], None);
+    let way = bb.take().expect("take").expect("block").to_vec();
+    write_raw_block_pbf(&plain, false, &[], &[(true, way)]);
+    for args in [&["cat"][..], &["cat", "--repair"]] {
+        run(args, &input, &output).arg(&plain).assert_success();
+        assert!(!crate::common::read_header(&output).has_locations_on_ways());
+        let mut want = located_ways(&input);
+        want.extend(located_ways(&plain));
+        assert_eq!(located_ways(&output), want);
+        std::fs::remove_file(&output).expect("remove");
+    }
+
+    // Indexdata on the first blob only, and metadata to repair beside the way:
+    // the advice keeps the repair.
+    let meta = pb::info(3, 8);
+    let mut repeated = pb::node(1, Some(&meta));
+    pb::bytes(&mut repeated, 4, &meta);
+    let mut bb = pbfhogg::write::BlockBuilder::new();
+    bb.add_node(2, 20, 40, [], None);
+    let node = bb.take().expect("take").expect("block").to_vec();
+    write_raw_block_pbf(
+        &input,
+        false,
+        &["LocationsOnWays"],
+        &[
+            (true, node),
+            (
+                false,
+                pb::block(&[
+                    vec![(1, repeated)],
+                    vec![(3, pb::way(11, &[1, 2], None, &meta))],
+                ]),
+            ),
+        ],
+    );
+    std::fs::remove_file(&unlocated).expect("remove");
+    run(&["cat", "--repair"], &input, &output)
+        .assert_refused("way 11: ")
+        .assert_stderr_contains("pbfhogg cat --repair --clean uid ");
+    assert!(!output.exists());
+    // The repair looks into an indexed blob too, whatever its indexdata says.
+    let bytes = std::fs::read(&input).expect("read");
+    let frame = crate::common::adversarial::locate_blobs(&bytes)[1];
+    let index = blob_header_bytes(&bytes[frame.header_start..frame.header_end], 2);
+    let indexed = dir.path().join("indexed.osm.pbf");
+    std::fs::write(&indexed, with_header_field(&bytes, 2, 2, &index)).expect("write");
+    assert_eq!(data_blob_indexdata(&indexed), [true, true]);
+    run(&["cat", "--repair"], &indexed, &output).assert_refused("way 11: ");
+    assert!(!output.exists());
+    run(&["cat", "--repair", "--clean", "uid"], &input, &unlocated).assert_success();
+    run(&locate, &unlocated, &located).assert_success();
+    check_located();
 }
 
 /// A malformed payload keeps its own error through the merge engine's scan,

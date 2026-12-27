@@ -167,6 +167,9 @@ impl RepackStats {
 ///   only some of the blobs have it.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a blob holds
 ///   another kind of element than its indexdata claims.
+/// - [`UnlocatedWay`](crate::ErrorKind::UnlocatedWay): the input declares
+///   `LocationsOnWays`, but a way lacks locations for its
+///   nodes.
 ///
 /// # Example
 ///
@@ -645,7 +648,8 @@ mod byte_tests {
         [1, 2, 0],
     ];
 
-    fn fixture_block(first: [i64; 3], counts: [usize; 3], odd: bool) -> Vec<u8> {
+    /// Every way has inline coordinates if `located`, else every other one.
+    fn fixture_block(first: [i64; 3], counts: [usize; 3], odd: bool, located: bool) -> Vec<u8> {
         let (key, value, user, role) = if odd { (4, 3, 2, 1) } else { (1, 2, 3, 4) };
         let strings = if odd {
             ["", "outer", "mapper", "value", "key", "key"]
@@ -682,7 +686,7 @@ mod byte_tests {
                 .map(|i| {
                     let id = first[1] + i64::try_from(i).expect("fixture id");
                     let mut data = way(id, &[1, 3, -5], (key, value));
-                    if i % 2 == 0 {
+                    if located || i % 2 == 0 {
                         field_bytes(&mut data, 9, &deltas(&[11, 33, -55]));
                         field_bytes(&mut data, 10, &deltas(&[31, -53, 72]));
                     }
@@ -709,7 +713,7 @@ mod byte_tests {
         data
     }
 
-    fn fixture(indexed: bool) -> Vec<(Option<ElementKind>, Vec<u8>)> {
+    fn fixture(indexed: bool, located: bool) -> Vec<(Option<ElementKind>, Vec<u8>)> {
         let mut out = Vec::new();
         let mut first = [1, 101, 201];
         for (i, counts) in SHAPES.into_iter().enumerate() {
@@ -719,11 +723,11 @@ mod byte_tests {
                     if counts[index] != 0 {
                         let mut only = [0; 3];
                         only[index] = counts[index];
-                        out.push((Some(kind), fixture_block(first, only, i % 2 != 0)));
+                        out.push((Some(kind), fixture_block(first, only, i % 2 != 0, located)));
                     }
                 }
             } else {
-                out.push((None, fixture_block(first, counts, i % 2 != 0)));
+                out.push((None, fixture_block(first, counts, i % 2 != 0, located)));
             }
             for (id, count) in first.iter_mut().zip(counts) {
                 *id += i64::try_from(count).expect("fixture count");
@@ -846,7 +850,7 @@ mod byte_tests {
         let actual = directory.path().join("actual.osm.pbf");
         let expected = directory.path().join("expected.osm.pbf");
         let host = Host::for_tests();
-        let blocks = fixture(indexed);
+        let blocks = fixture(indexed, locations);
         write_fixture(&input, &blocks, locations, &host)?;
         let cap = NonZeroUsize::MIN.saturating_add(4);
         let options = RepackOptions {

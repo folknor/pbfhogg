@@ -875,32 +875,36 @@ pub(crate) fn read_way(w: &crate::Way<'_>) -> Result<OwnedWay> {
     })
 }
 
+/// The inline coordinates a way has, if any, into `out`.
+pub(crate) fn way_locations(w: &crate::Way<'_>, out: &mut Vec<(i32, i32)>) -> Result<()> {
+    out.clear();
+    for loc in w.node_locations() {
+        out.push((loc.decimicro_lat()?, loc.decimicro_lon()?));
+    }
+    Ok(())
+}
+
 /// A way's inline coordinates, into `out`, for a writer whose output header
 /// declares `LocationsOnWays` because its inputs do: one location per ref,
 /// or the run is refused. A declaring input whose way carries refs without
 /// coordinates would otherwise be re-encoded into a way the output header
-/// misdescribes. The decoder already refuses arrays whose lengths disagree
-/// with each other or with the refs, so the one case left is a way with
-/// refs and no arrays. `refs` is the way's ref count, which the caller has
-/// already decoded.
+/// misdescribes. This holds for every command that encodes a way anew under the
+/// input's declaration, but for apply-changes, which documents that it leaves
+/// such a way as it is. The decoder already refuses arrays whose lengths
+/// disagree with each other or with the refs, so the one fault of the input
+/// left is a way with refs and no arrays; any other disagreement is a defect
+/// here ([`check_way_locations`]). `refs` is the way's ref count, which the
+/// caller has already decoded.
 pub(crate) fn declared_way_locations(
     w: &crate::Way<'_>,
     refs: usize,
     out: &mut Vec<(i32, i32)>,
 ) -> Result<()> {
-    out.clear();
-    for loc in w.node_locations() {
-        out.push((loc.decimicro_lat()?, loc.decimicro_lon()?));
+    way_locations(w, out)?;
+    if refs > 0 && out.is_empty() {
+        return Err(crate::error::new_unlocated_way(w.id(), refs));
     }
-    if out.len() != refs {
-        return Err(crate::Error::invalid_data(format!(
-            "way {}: the input declares LocationsOnWays, but the way has {refs} node ref(s) \
-             and {} inline location(s)",
-            w.id(),
-            out.len()
-        )));
-    }
-    Ok(())
+    check_way_locations(w.id(), refs, out.len(), false)
 }
 
 /// [`read_way`] with [`declared_way_locations`]: the owned form of a way

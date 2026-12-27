@@ -1374,6 +1374,50 @@ fn the_printed_sort_recipe_makes_the_refused_diff_succeed() {
     );
 }
 
+/// The recipe names a file so that it works as pasted: one whose name starts
+/// with a dash is not taken for a flag, and the bytes of one that is not UTF-8
+/// are spelt out. It says that `sort` cannot read a pipe.
+#[test]
+fn a_printed_recipe_names_a_file_with_an_awkward_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let fx = Fx::new();
+    let cwd = crate::common::test_scratch();
+    let names: [(&[u8], &str); 3] = [
+        (b"-map.osm.pbf", "./-map.osm.pbf"),
+        (b"-", "./-"),
+        (b"-\xff\n'.osm.pbf", r"$'./-\377\012\047.osm.pbf'"),
+    ];
+    for (name, word) in names {
+        let name = std::ffi::OsStr::from_bytes(name);
+        CliInvoker::new(&invocation_scratch)
+            .arg("degrade")
+            .arg(fx.path("indexed.osm.pbf"))
+            .arg("--unsort")
+            .arg("-o")
+            .arg(cwd.path().join(name))
+            .assert_success();
+        let refused = CliInvoker::new(&invocation_scratch)
+            .current_dir(cwd.path())
+            .args(["renumber", "-o", "renumbered.osm.pbf", "--"])
+            .arg(name)
+            .run();
+        let stderr = refused.stderr_str();
+        assert_eq!(refused.status.code(), Some(2), "{stderr}");
+        let recipe =
+            printed_recipe(&stderr).unwrap_or_else(|| panic!("no recipe printed:\n{stderr}"));
+        assert_eq!(recipe[..3], ["sort", "--distrust-metadata", word]);
+        assert!(stderr.contains("more than once"), "{stderr}");
+        if !word.starts_with('$') {
+            CliInvoker::new(&invocation_scratch)
+                .current_dir(cwd.path())
+                .args(&recipe)
+                .arg("-O")
+                .assert_success();
+        }
+    }
+}
+
 /// The table covers exactly the commands whose Clap arguments offer `--force`:
 /// a command that gains the flag without refusing anything, or refuses
 /// without the flag being tested, fails here.

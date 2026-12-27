@@ -2072,7 +2072,7 @@ fn merge_locations_on_ways_fails_loudly_on_undecodable_node_coordinates() {
         "stderr:\n{}",
         out.stderr_str()
     );
-    out.assert_stderr_contains("apply-changes: base blob");
+    out.assert_stderr_contains("applying changes: base blob");
     // The location is the walker's true blob ordinal (the header is blob 0),
     // not the pipeline's data-blob sequence number.
     out.assert_stderr_contains("base.osm.pbf, blob 1, at byte offset");

@@ -158,7 +158,7 @@ fn walk(
             return Err(walker.locate_meta(
                 &meta,
                 crate::error::new_missing_indexdata(
-                    "renumber requires indexdata on every OsmData blob: blobs are routed \
+                    "renumbering requires indexdata on every OsmData blob: blobs are routed \
                      by their indexdata kind, and node and way ids are precomputed from \
                      their indexdata element counts",
                 ),

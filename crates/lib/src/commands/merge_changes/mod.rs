@@ -650,7 +650,7 @@ impl<D: ChangeDest> OwnedSink<D> {
     /// The element a child belongs to; every object, deleted ones included.
     fn current(&mut self) -> crate::Result<&mut CurrentElem> {
         self.current.as_mut().ok_or_else(|| {
-            crate::Error::internal("merge-changes: an object child with no current object")
+            crate::Error::internal("merging changes: an object child with no current object")
         })
     }
 }
@@ -842,7 +842,7 @@ fn encode_batch(
 /// [`encode_batch`] writing only the changes `keep` admits, in input order,
 /// each action section opened when a kept change needs it. Every change is
 /// checked whether kept or not. A batch that keeps nothing is empty bytes,
-/// not an empty gzip member. `owner` names the command in refusals.
+/// not an empty gzip member. `owner` names the operation in refusals.
 pub(crate) fn encode_batch_filtered(
     batch: &crate::osc::xml_parse::LexBatch,
     path: &Path,
@@ -942,11 +942,7 @@ fn check_version_advance(floor: &mut VersionFloor, incoming: &Change) -> Result<
             ChangeElement::Relation(r) => (ElementKind::Relation, r.id),
         };
         return Err(crate::error::new_version_regression(
-            "merge-changes simplification",
-            kind,
-            id,
-            version,
-            held,
+            kind, id, version, held,
         ));
     }
     floor.raise(claim);

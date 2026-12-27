@@ -46,7 +46,7 @@ pub(super) fn blob_walk(claim: Option<&BlobIndex>) -> BlobWalk<'_> {
     BlobWalk::new(
         claim,
         crate::blob_meta::Order::Required(
-            "apply-changes: refusing to write an unsorted PBF under a Sort.Type_then_ID header",
+            "refusing to write an unsorted PBF under a Sort.Type_then_ID header",
         ),
     )
 }

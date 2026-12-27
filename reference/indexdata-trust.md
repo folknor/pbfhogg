@@ -573,9 +573,11 @@ How `check --index` is built, so its verdict means what it says:
   case (a skipped blob holding matches); a listed key the blob lacks only
   costs a decode, and is reported as a separate violation.
 - `degrade --corrupt-indexdata`, `--corrupt-indexdata-kind` and
-  `--corrupt-tagdata` write well-formed false sidecars through the honest
+  `--corrupt-tagdata` write well-formed sidecars through the honest
   encoders, so tests built on them exercise a consumer's belief rather than
-  the reader's rejection of malformed bytes.
+  the reader's rejection of malformed bytes. The last writes one fixed key
+  without looking at the payload: the claim is true of an indexable blob whose
+  only key is that one, `pbfhogg:degrade:no-such-key`, and false of any other.
 
 Gaps no verifier covers:
 
@@ -694,8 +696,8 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   indexdata scanned from it (and, from `cat` in every mode and `sort`, its
   scanned tag keys), a blob no single index describes is re-encoded into
   single-kind blocks, and one holding no element is dropped. `apply-changes`
-  refuses a blob whose elements span more than one kind, which it cannot
-  place in type order; plain `cat` splits it in element order (input order,
+  refuses, as `NotIndexable`, a blob whose elements span more than one kind, since
+  it puts changes in type order between blobs of one kind; plain `cat` splits it in element order (input order,
   except that a group carrying several element fields is read dense nodes,
   plain nodes, ways, relations, whatever its field order), and the merge
   engine behind `cat --dedupe` and `sort` merges each kind's share of it

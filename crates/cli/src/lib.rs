@@ -5308,6 +5308,19 @@ impl<'a> InspectMode<'a> {
     }
 }
 
+/// Say that `--direct-io` had nothing to act on, if `unused`: a report that needs
+/// no decode reads the headers of the blobs alone, and those buffered. Said once the
+/// answer is known, since only then it is known where it came from. `--nodes`
+/// beside the report does use direct reads, so the note is about that scan.
+fn note_buffered_report(unused: bool) {
+    if unused {
+        host::cli_note(
+            "cli.inspect_buffered",
+            format_args!("the scan of the blob headers did not use direct I/O"),
+        );
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_inspect(
     path: &std::path::Path,
@@ -5368,7 +5381,10 @@ fn run_inspect(
             let options = pbfhogg::ProbeBlobIndexesOptions {
                 direct_reads: direct_io,
             };
-            // A file without a data blob has none that lacks indexdata.
+            // A file without a data blob has none that lacks indexdata. The JSON
+            // carries no schema version: the exit code gives the same answer, and
+            // the one of the report would say that this is the report, whose
+            // `indexed` is about every data blob and not only the first.
             let has_index = pbfhogg::probe_blob_indexes(path, &options, host)?
                 .is_none_or(|blob| blob.indexdata);
             host.invocation.check()?;
@@ -5448,12 +5464,12 @@ fn run_inspect(
     // clap refuses `--get` beside `--nodes`, so a value is all there is to print.
     if let Some(get) = get {
         // A key without a value fails the command whatever stdout does.
-        let value = get.require(pbfhogg::inspect::inspect_get(
-            path, get.key, &request, host,
-        )?)?;
+        let found = pbfhogg::inspect::inspect_get(path, get.key, &request, host)?;
+        let value = get.require(found.text)?;
         // The completion decision, as for `--indexed`.
         host.invocation.check()?;
         let mut out = output::buffered();
+        note_buffered_report(direct_io && found.from_blob_indexes);
         let printed = writeln!(out, "{value}").and_then(|()| out.flush());
         output::tolerate_reader_gone(printed)?;
         return Ok(Outcome::Positive);
@@ -5493,6 +5509,7 @@ fn run_inspect(
     host.invocation.check()?;
 
     // Everything is computed; only output remains.
+    note_buffered_report(direct_io && report.from_blob_indexes());
     let printed = (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut out = output::buffered();
         if let Some(ref node_report) = node_report {

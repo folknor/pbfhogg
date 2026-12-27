@@ -375,8 +375,7 @@ fn digest_inner(
     let header = reader.header();
     if !header.is_sorted() {
         return Err(crate::error::new_unsorted(
-            "the header does not claim Sort.Type_then_ID; digest covers sorted input only, \
-             as diff does.",
+            "the header does not claim Sort.Type_then_ID; only sorted input has a digest.",
         )
         .locate(Location::in_file(path)));
     }
@@ -705,8 +704,8 @@ fn block_kind(block: &PrimitiveBlock) -> crate::Result<Option<ElementKind>> {
     }
     kinds.single().map(Some).ok_or_else(|| {
         Error::invalid_data(
-            "a data block holds elements of more than one kind; diff's \
-             streaming merge rejects such blocks",
+            "a data block holds elements of more than one kind; a digest takes only \
+             blocks whose elements are all of one kind",
         )
     })
 }
@@ -747,8 +746,7 @@ fn summarize_block(
         let kind = element.kind();
         if classified != Some(kind) {
             return Err(Error::invalid_data(format!(
-                "a data block classified as {} holds a {} element; diff's streaming merge \
-                 would misroute it",
+                "a data block classified as {} holds a {} element",
                 classified.map_or("empty", ElementKind::as_str),
                 kind.as_str(),
             )));

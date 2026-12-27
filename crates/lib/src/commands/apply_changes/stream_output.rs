@@ -286,12 +286,12 @@ fn encode_and_frame(
     // other elements into this block or overflow it.
     if !bb.is_empty() {
         return Err(crate::error::Error::internal(
-            "apply-changes create block started on a builder that still holds elements",
+            "applying changes: create block started on a builder that still holds elements",
         ));
     }
     if run.len() > DEFAULT_ELEMENT_CAP.get() {
         return Err(crate::error::Error::internal(format!(
-            "apply-changes create run of {} elements is over the {}-element block cap",
+            "applying changes: create run of {} elements is over the {}-element block cap",
             run.len(),
             DEFAULT_ELEMENT_CAP.get()
         )));
@@ -347,7 +347,7 @@ fn encode_and_frame(
                     Some(Ok(frame)) => Ok((Some(frame), added)),
                     Some(Err(_)) => Err(overflow),
                     None => Err(crate::error::Error::internal(
-                        "apply-changes: a plain retry of a create framed nothing",
+                        "applying changes: a plain retry of a create framed nothing",
                     )),
                 };
             }

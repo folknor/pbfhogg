@@ -7,7 +7,7 @@ const SORTED: &str = "Sort.Type_then_ID";
 const LOW: &str = "LocationsOnWays";
 /// The CLI's rendering of the library's `header.way_metadata_loss`.
 const LOSS_WARNING: &str = "Warning: the input declares LocationsOnWays, which the output does \
-                            not declare: this command does not keep it on every way it writes, \
+                            not declare: the operation does not keep it on every way it writes, \
                             or cannot vouch for it in the output";
 
 const T1: &str = "2020-01-01T00:00:00Z";
@@ -311,7 +311,7 @@ pub fn tool(args: &[OsString]) -> i32 {
                     std::fs::write(output, "bad").unwrap();
                 }
                 eprintln!(
-                    "Error: apply-changes requires a sorted base PBF (Sort.Type_then_ID). (in {})\n\nSort the input first, decoding every blob rather than believing the header's sort claim and the blobs' indexdata:\n\n  pbfhogg sort --distrust-metadata {} -o sorted.osm.pbf",
+                    "Error: applying changes requires a sorted base PBF (Sort.Type_then_ID). (in {})\n\nSort the input first, decoding every blob rather than believing the header's sort claim and the blobs' indexdata:\n\n  pbfhogg sort --distrust-metadata {} -o sorted.osm.pbf",
                     args[1], args[1]
                 );
                 return 2;
@@ -319,7 +319,7 @@ pub fn tool(args: &[OsString]) -> i32 {
             if fault == "regression" {
                 assert!(ours, "references must not run on a predicted refusal");
                 eprintln!(
-                    "Error: apply-changes base merge: node 7 ...; pass --allow-version-regression \
+                    "Error: node 7 ...; pass --allow-version-regression \
                      to permit lower-version changes"
                 );
                 return 2;

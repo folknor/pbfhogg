@@ -95,7 +95,7 @@ impl InspectReport {
 fn totals_json(totals: &BlobTotals) -> Value {
     json!({
         "count": totals.blobs,
-        "compressed_bytes": totals.frame_bytes,
+        "frame_bytes": totals.frame_bytes,
         "elements": totals.elements,
     })
 }
@@ -150,7 +150,7 @@ fn row_json(row: &Row) -> Value {
         "number": row.number,
         "type": short_label(row.sort),
         "elements": row.elements,
-        "compressed_bytes": row.body_bytes,
+        "body_bytes": row.body_bytes,
         "raw_bytes": row.raw_bytes,
     })
 }

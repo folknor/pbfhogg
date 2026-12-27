@@ -103,7 +103,7 @@ fn refusal(bytes: &[u8], index: &BlobIndex, limits: &Limits) -> Error {
     match limits.check_whole(&block) {
         Err(e) => e,
         Ok(()) => {
-            Error::internal("renumber cut: a block that does not frame passed the frame check")
+            Error::internal("renumbering: cut: a block that does not frame passed the frame check")
         }
     }
 }
@@ -163,7 +163,7 @@ fn index_pieces(
         let piece_index = match numbering {
             Numbering::ReadBack => {
                 let (min_id, max_id) = relation_range(&piece.bytes)?.ok_or_else(|| {
-                    Error::internal("renumber: a relation piece without a relation")
+                    Error::internal("renumbering: a relation piece without a relation")
                 })?;
                 BlobIndex {
                     kind: crate::ElementKind::Relation,
@@ -182,12 +182,12 @@ fn index_pieces(
         };
         preceding = preceding
             .checked_add(piece.count)
-            .ok_or_else(|| Error::internal("renumber: piece count overflow"))?;
+            .ok_or_else(|| Error::internal("renumbering: piece count overflow"))?;
         out.push((piece.bytes, piece_index));
     }
     if preceding != index.count {
         return Err(Error::internal(format!(
-            "renumber: block cut into pieces holding {preceding} elements, the block held {}",
+            "renumbering: block cut into pieces holding {preceding} elements, the block held {}",
             index.count
         )));
     }

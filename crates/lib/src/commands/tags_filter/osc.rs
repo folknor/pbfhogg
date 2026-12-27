@@ -358,8 +358,13 @@ fn filter_batch(
         stats.record(action, kept);
         kept
     };
-    let bytes =
-        merge_changes::encode_batch_filtered(batch, path, is_gz, "tags-filter OSC", &mut keep)?;
+    let bytes = merge_changes::encode_batch_filtered(
+        batch,
+        path,
+        is_gz,
+        "filtering changes by tags",
+        &mut keep,
+    )?;
     Ok((bytes, stats))
 }
 
@@ -408,7 +413,9 @@ impl FilterSink<'_> {
     /// The element a child belongs to; every object, deleted ones included.
     fn current(&mut self) -> Result<&mut CurrentElem> {
         self.current.as_mut().ok_or_else(|| {
-            crate::Error::internal("tags-filter OSC: an object child with no current object")
+            crate::Error::internal(
+                "filtering changes by tags: an object child with no current object",
+            )
         })
     }
 }

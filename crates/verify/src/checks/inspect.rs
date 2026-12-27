@@ -14,9 +14,11 @@
 //!
 //! osmium cannot tell some things apart, so they are not judged: a field
 //! that is absent and one that is zero, empty or `visible` true print
-//! alike to it, and coordinates past 1e-7 degrees are cut off where
-//! `--show` rounds. A sampled coordinate exactly one unit from osmium's is
-//! therefore no verdict but a verifier error. A node osmium gives no
+//! alike to it, and it cuts a coordinate at 1e-7 degrees where `--show` prints
+//! all of it. So `--show`'s is held to osmium's once cut the same way: what it
+//! says past 1e-7 is for pbfhogg's own tests. osmium keeps a coordinate in 32
+//! bits, so one that `--show` prints beyond them is no verdict but a verifier
+//! error. A node osmium gives no
 //! location (a deleted one) may store one, so with any in the file the box
 //! and the `--nodes` ranges are named gaps. Timestamps are assumed within
 //! `1..u32::MAX` seconds, as libosmium cuts others before any record is seen.
@@ -450,7 +452,7 @@ fn shown(row: &Row<'_>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// A coordinate at 1e-7 degrees as `--show` prints it.
+/// A coordinate at 1e-7 degrees as `--show` prints one that is exact at that.
 fn degrees(e7: i64) -> String {
     let sign = if e7 < 0 { "-" } else { "" };
     let e7 = e7.unsigned_abs();
@@ -461,22 +463,34 @@ fn degrees(e7: i64) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum Shown {
     Same,
-    /// A coordinate one unit from osmium's: `--show` rounds and osmium cuts,
-    /// or one of them is wrong.
-    Ambiguous(String),
+    /// A coordinate that osmium has no number for.
+    Incomparable(String),
     Differs(String),
 }
 
-/// The value, at 1e-7 degrees, of a line that is `axis` and a coordinate with
-/// its seven decimals. A rounded tiny negative prints as -0.0000000.
-fn coordinate(line: &str, axis: &str) -> Option<i64> {
-    let (whole, decimals) = line.strip_prefix(axis)?.split_once('.')?;
+/// The value, cut to 1e-7 degrees as libosmium cuts one, of a line that is `axis`
+/// and a coordinate in the one spelling it has: seven decimals, or nine if the last
+/// two are not both zero, no zero before a digit of the degrees, and no minus
+/// before nothing. In 128 bits, since a file can hold any number.
+fn coordinate(line: &str, axis: &str) -> Option<i128> {
+    let text = line.strip_prefix(axis)?;
+    let (negative, size) = text
+        .strip_prefix('-')
+        .map_or((false, text), |size| (true, size));
+    let (whole, decimals) = size.split_once('.')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if decimals.len() != 7 || !digits(decimals) || !digits(whole.strip_prefix('-').unwrap_or(whole))
-    {
+    let exact = match decimals.len() {
+        7 => true,
+        9 => !decimals.ends_with("00"),
+        _ => false,
+    };
+    let canonical = whole == "0" || !whole.starts_with('0');
+    let nothing = size.bytes().all(|b| matches!(b, b'0' | b'.'));
+    if !exact || !digits(whole) || !digits(decimals) || !canonical || negative && nothing {
         return None;
     }
-    format!("{whole}{decimals}").parse().ok()
+    let cut: i128 = format!("{whole}{}", &decimals[..7]).parse().ok()?;
+    Some(if negative { -cut } else { cut })
 }
 
 fn judge_shown(text: &str, row: &Row<'_>) -> Result<Shown, String> {
@@ -504,28 +518,23 @@ fn judge_shown(text: &str, row: &Row<'_>) -> Result<Shown, String> {
             ours.remove(1);
         }
     }
-    let mut ambiguous = None;
+    let mut incomparable = None;
     for i in 0..ours.len().max(wanted.len()) {
         let (o, w) = (ours.get(i).copied(), wanted.get(i).map(String::as_str));
         if o == w {
             continue;
         }
         let why = format!("line {}: {o:?}, expected {w:?}", i + 1);
-        let near = ["  lat: ", "  lon: "].into_iter().any(|axis| {
-            match (
-                o.and_then(|l| coordinate(l, axis)),
-                w.and_then(|l| coordinate(l, axis)),
-            ) {
-                (Some(a), Some(b)) => a.abs_diff(b) <= 1,
-                _ => false,
-            }
-        });
-        if !near {
-            return Ok(Shown::Differs(why));
+        let pair = ["  lat: ", "  lon: "]
+            .into_iter()
+            .find_map(|axis| Some((coordinate(o?, axis)?, coordinate(w?, axis)?)));
+        match pair {
+            Some((a, b)) if a == b => {}
+            Some((a, _)) if i32::try_from(a).is_err() => incomparable = Some(why),
+            _ => return Ok(Shown::Differs(why)),
         }
-        ambiguous = Some(why);
     }
-    Ok(ambiguous.map_or(Shown::Same, Shown::Ambiguous))
+    Ok(incomparable.map_or(Shown::Same, Shown::Incomparable))
 }
 
 /// The node count and coordinate ranges `inspect --nodes` prints:
@@ -723,10 +732,10 @@ impl Inspect<'_> {
                     match judge_shown(&text, &row).map_err(Error::Tool)? {
                         Shown::Same => {}
                         Shown::Differs(why) => wrong.push(why),
-                        Shown::Ambiguous(why) => {
+                        Shown::Incomparable(why) => {
                             return Err(Error::Tool(format!(
-                                "{what}: {why}: osmium cuts a coordinate at 1e-7 degrees where \
-                                 --show rounds, so one unit apart it cannot say which is right"
+                                "{what}: {why}: the coordinate shown is outside the range that \
+                                 can be compared with osmium"
                             )));
                         }
                     }
@@ -1062,16 +1071,27 @@ mod tests {
             ("lat: -90.0000000", "lat: -89.9999998"),
             ("lat: -90.0000000", "lon: -90.0000001"),
             ("lat: -90.0000000", "lat: -900.000001"),
+            ("lat: -90.0000000", "lat: -90.0000001"),
+            ("lat: -90.0000000", "lat: -90.000000000"),
+            ("lat: -90.0000000", "lat: -090.0000000"),
             ("  version: 2\n", "  version: 2\n  version: 0\n"),
             ("  visible: true\n", "  visible: true\n  visible: true\n"),
         ] {
             let judged = judge_shown(&text.replace(from, to), &row).unwrap();
             assert!(matches!(judged, Shown::Differs(_)), "{from}: {judged:?}");
         }
-        let near = text.replace("lat: -90.0000000", "lat: -90.0000001");
+        // osmium cuts what is finer, and has no number for what is larger. A
+        // difference elsewhere is one all the same.
+        let finer = text.replace("lat: -90.0000000", "lat: -90.000000099");
+        assert_eq!(judge_shown(&finer, &row).unwrap(), Shown::Same);
+        let larger = text.replace("lon: -180.0000000", "lon: -9223372036.854775808");
         assert!(matches!(
-            judge_shown(&near, &row).unwrap(),
-            Shown::Ambiguous(_)
+            judge_shown(&larger, &row).unwrap(),
+            Shown::Incomparable(_)
+        ));
+        assert!(matches!(
+            judge_shown(&larger.replace("version: 2", "version: 3"), &row).unwrap(),
+            Shown::Differs(_)
         ));
 
         let relation = FIXTURE.lines().last().unwrap();
@@ -1086,6 +1106,28 @@ mod tests {
                 "    relation/-2 \"\\\"\""
             ]
         );
+    }
+
+    #[test]
+    fn a_coordinate_has_one_spelling() {
+        let of = |text: &str| coordinate(&format!("  lat: {text}"), "  lat: ");
+        assert_eq!(of("0.0000000"), Some(0));
+        assert_eq!(of("-0.000000050"), Some(0));
+        assert_eq!(of("-1.000000199"), Some(-10_000_001));
+        for text in [
+            "-0.0000000",
+            "00.0000000",
+            "01.0000000",
+            "+1.0000000",
+            "--1.0000000",
+            ".0000000",
+            "1",
+            "1.00000000",
+            "1.000000100",
+            "1.00000001x",
+        ] {
+            assert_eq!(of(text), None, "{text}");
+        }
     }
 
     #[test]

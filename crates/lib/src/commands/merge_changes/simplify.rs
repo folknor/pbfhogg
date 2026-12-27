@@ -320,7 +320,6 @@ fn dedupe(
     }
     if let Some((key, version, held)) = first_regression {
         return Err(crate::error::new_version_regression(
-            "merge-changes simplification",
             key.0,
             element(&key).id,
             version,
@@ -355,7 +354,7 @@ fn sort_in_lanes(executor: crate::host::ExecutorRef<'_>, keys: &mut [Key], lanes
 
 fn position(i: usize) -> crate::Result<u32> {
     u32::try_from(i)
-        .map_err(|_| crate::Error::internal("merge-changes: more than 4 Gi batches or elements"))
+        .map_err(|_| crate::Error::internal("merging changes: more than 4 Gi batches or elements"))
 }
 
 #[cfg(test)]

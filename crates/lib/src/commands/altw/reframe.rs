@@ -275,9 +275,9 @@ fn refuse_coordinates_under_dropped_framing(
                     "reframe: a way blob in a non-default coordinate framing \
                      (granularity {granularity}, lat_offset {lat_offset}, \
                      lon_offset {lon_offset}) also carries {name}. \
-                     add-locations-to-ways writes its way blocks in the default \
-                     framing and copies nodes in a way blob verbatim, so their \
-                     coordinates would be reinterpreted. Re-encoding the input \
+                     The rewrite writes the ways in the default framing and copies \
+                     nodes in the same blob verbatim, which would change the \
+                     coordinates these stand for. Re-encoding the input \
                      through a full decode and encode separates the kinds."
                 )));
             }

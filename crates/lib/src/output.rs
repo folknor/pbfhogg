@@ -3244,7 +3244,7 @@ fn refuse_other(
         Ok(())
     } else {
         Err(Error::invalid_argument(format!(
-            "output {} is bound to a different invocation than the one running the command",
+            "output {} is bound to a different invocation than the one running the operation",
             dest.display()
         )))
     }

@@ -1105,9 +1105,11 @@ text that needs every kind of quoting, coordinates at the ends of the axes, and
 history with deleted nodes. Not compared: a metadata field that is absent
 against one that is zero, which osmium prints alike; block sizes, anomalies
 and the bit widths of `--nodes`, which have no other tool; the box and ranges
-of a file with a node osmium gives no location. `--show` rounds a coordinate
-finer than 1e-7 degrees and osmium cuts it, so a sample one unit apart is a
-verifier error, not a verdict.
+of a file with a node osmium gives no location. `--show` prints a coordinate
+exactly and osmium cuts it at 1e-7 degrees, so it is compared once cut the same
+way, and what is finer is not compared. osmium keeps a coordinate in 32 bits, so
+a sample that `--show` prints outside them is a verifier error, not a verdict,
+unless the record differs elsewhere.
 
 Digest has no other tool that computes its hashes, so the check holds the
 equality they stand for. On input the command must accept (the sort feature

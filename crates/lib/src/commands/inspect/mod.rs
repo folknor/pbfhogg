@@ -17,4 +17,6 @@ mod types;
 
 pub use keys::InspectGetKey;
 pub use report::{BlockDetail, InspectReport};
-pub use scan::{InspectHeader, InspectRequest, inspect_get, inspect_header, inspect_report};
+pub use scan::{
+    InspectHeader, InspectRequest, InspectValue, inspect_get, inspect_header, inspect_report,
+};

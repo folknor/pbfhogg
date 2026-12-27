@@ -92,7 +92,7 @@ pub(super) fn spatial_blob_filter(bbox_int: &BboxInt) -> BlobFilter {
 /// its indexdata bbox - an unverified claim (`check --index` exists to check
 /// it). Nothing may be copied or counted on that claim alone: a lying bbox
 /// used to put out-of-region nodes in the output, and a lying `count` used
-/// to land in the "N in bbox" headline as if it had been observed.
+/// to land in the "N in region" headline as if it had been observed.
 ///
 /// So the classify phase, which decodes every node blob anyway, upgrades a
 /// [`Candidate`](Passthrough::Candidate) to [`Verified`](Passthrough::Verified)

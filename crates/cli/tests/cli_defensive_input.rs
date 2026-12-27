@@ -77,7 +77,7 @@ fn renumber_survives_lying_sorted_header_out_of_order_blobs() {
     );
     let stderr = out.stderr_str();
     assert!(
-        stderr.contains("renumber requires node ids to strictly increase in file order"),
+        stderr.contains("renumbering requires node ids to strictly increase in file order"),
         "expected the cross-blob order refusal; stderr:\n{stderr}",
     );
     assert!(

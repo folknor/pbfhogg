@@ -974,9 +974,9 @@ pub(super) fn try_extract_multi_single_pass(
     let total_ways: u64 = stats.iter().map(|s| s.ways_matched).sum();
     let total_relations: u64 = stats.iter().map(|s| s.relations).sum();
     host.invocation
-        .counter("multi_extract_nodes_written", total_nodes);
+        .counter("multi_extract_nodes_in_region", total_nodes);
     host.invocation
-        .counter("multi_extract_ways_written", total_ways);
+        .counter("multi_extract_ways_matched", total_ways);
     host.invocation
         .counter("multi_extract_relations_written", total_relations);
     host.invocation.marker("MULTI_EXTRACT_END");

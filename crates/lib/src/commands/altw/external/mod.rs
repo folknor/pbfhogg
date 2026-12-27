@@ -875,9 +875,9 @@ fn validate_slot_layout(starts: &[u64], total: u64, buckets: usize) -> Result<()
     let widest = last_end - last_start;
     if widest > 1u64 << 32 {
         return Err(crate::Error::invalid_data(format!(
-            "add-locations-to-ways, external index: the input's ways carry {total} node \
+            "the input's ways carry {total} node \
              refs, which split over {buckets} slot buckets put {widest} in the widest, \
-             above the {} a bucket of this backend can encode. The sparse index has no \
+             above the {} a bucket of the external index can encode. The sparse index has no \
              such limit.",
             1u64 << 32,
         )));
@@ -890,7 +890,7 @@ fn validate_slot_layout(starts: &[u64], total: u64, buckets: usize) -> Result<()
     };
     if !representable(COORD_SLOT_SIZE) || !representable(RESOLVED_ENTRY_SIZE) {
         return Err(crate::Error::invalid_data(format!(
-            "add-locations-to-ways, external index: the input's ways carry {total} node \
+            "the input's ways carry {total} node \
              refs, which split over {buckets} slot buckets put {widest} in the widest, \
              more than one buffer on this platform can hold. The sparse index has no \
              such limit.",
@@ -1049,8 +1049,8 @@ pub(super) fn external_join_in(
     // clear migration hint.
     if !has_indexdata {
         return Err(crate::error::new_missing_indexdata(
-            "add-locations-to-ways with the external index requires indexed input, \
-             even when forced: its ID bucket ranges come from per-blob indexdata. \
+            "the external index requires indexed input, whatever was permitted: its ID \
+             bucket ranges come from per-blob indexdata. \
              The sparse index decodes every blob and runs without it.",
         )
         .locate(crate::error::Location::in_file(input.path())));

@@ -342,12 +342,12 @@ fn search(
 fn write_element(out: &mut impl Write, id: i64, element: &Element<'_>) -> io::Result<()> {
     match element {
         Element::DenseNode(dn) => {
-            write_node_header(out, id, dn.lat(), dn.lon())?;
+            write_node_header(out, id, dn.nano_lat_exact(), dn.nano_lon_exact())?;
             write_dense_node_info(out, dn)?;
             write_tags(out, dn.tags())
         }
         Element::Node(n) => {
-            write_node_header(out, id, n.lat(), n.lon())?;
+            write_node_header(out, id, n.nano_lat_exact(), n.nano_lon_exact())?;
             write_info(out, &n.info())?;
             write_tags(out, n.tags())
         }
@@ -366,10 +366,30 @@ fn write_element(out: &mut impl Write, id: i64, element: &Element<'_>) -> io::Re
     }
 }
 
-fn write_node_header(out: &mut impl Write, id: i64, lat: f64, lon: f64) -> io::Result<()> {
+/// A node's coordinates as the file holds them, in nanodegrees. Nothing is cut
+/// or rounded: nodes that `digest --form full` tells apart by their coordinates are
+/// to look apart.
+fn write_node_header(out: &mut impl Write, id: i64, lat: i128, lon: i128) -> io::Result<()> {
     writeln!(out, "node/{id}")?;
-    writeln!(out, "  lat: {lat:.7}")?;
-    writeln!(out, "  lon: {lon:.7}")
+    writeln!(out, "  lat: {}", ExactDegrees(lat))?;
+    writeln!(out, "  lon: {}", ExactDegrees(lon))
+}
+
+/// Nanodegrees as degrees: with 7 decimals if that is exact, as for all that
+/// osmium writes, and with 9 if not.
+struct ExactDegrees(i128);
+
+impl std::fmt::Display for ExactDegrees {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let nano = self.0.unsigned_abs();
+        let (whole, rest) = (nano / 1_000_000_000, nano % 1_000_000_000);
+        if rest % 100 == 0 {
+            write!(f, "{sign}{whole}.{:07}", rest / 100)
+        } else {
+            write!(f, "{sign}{whole}.{rest:09}")
+        }
+    }
 }
 
 fn write_dense_node_info(out: &mut impl Write, dn: &crate::DenseNode<'_>) -> io::Result<()> {

@@ -1208,7 +1208,7 @@ const POLICY: &[PolicyRow] = &[
         build: renumber,
         exit: &[0],
         policy: Policy::Refuses {
-            reason: "renumber requires indexdata on every OsmData blob",
+            reason: "renumbering requires indexdata on every OsmData blob",
             escape: Escape::Rejected("unexpected argument '--force'"),
         },
     },

@@ -2627,6 +2627,60 @@ fn the_pair_keeps_a_finished_reference_check_beside_an_error_of_the_id_check() {
     assert!(references.report().is_none() && !references.passed());
 }
 
+/// The scan of the pair is one span however it ends, a run that fails as a whole
+/// included.
+#[test]
+fn the_pair_closes_its_scan_on_every_way_out() {
+    use crate::common::adversarial;
+
+    #[derive(Default)]
+    struct Scans(std::sync::Mutex<Vec<String>>);
+    impl pbfhogg::debug::InstrumentSink for Scans {
+        fn marker(&self, name: &str) {
+            if name.starts_with("CHECKPAIR_SCAN") {
+                self.0.lock().expect("sink").push(name.to_owned());
+            }
+        }
+        fn counter(&self, _: &str, _: i64) {}
+    }
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("in.osm.pbf");
+    for indexed in [true, false] {
+        write_blobs(
+            &path,
+            &[Blob::Nodes(&[node(5)]), Blob::Ways(&[way(10, &[5])])],
+            indexed,
+        );
+        let good = std::fs::read(&path).expect("read fixture");
+        let frames = adversarial::locate_blobs(&good);
+        for (what, len, ends_well) in [
+            ("whole", good.len(), true),
+            ("cut in the way blob", frames[2].blob_end - 1, false),
+            ("cut in the node blob", frames[1].blob_end - 1, false),
+        ] {
+            std::fs::write(&path, &good[..len]).expect("write fixture");
+            let sink = std::sync::Arc::new(Scans::default());
+            let host = pbfhogg::host::Host {
+                invocation: pbfhogg::host::Invocation::with_sink(std::sync::Arc::clone(&sink)
+                    as std::sync::Arc<dyn pbfhogg::debug::InstrumentSink>),
+                ..crate::common::test_host()
+            };
+            let outcomes = pbfhogg::inspect::check_ids_and_references(
+                &path,
+                &Default::default(),
+                &Default::default(),
+                &host,
+            );
+            assert_eq!(outcomes.is_ok(), ends_well, "{what}, indexed {indexed}");
+            assert_eq!(
+                *sink.0.lock().expect("sink"),
+                ["CHECKPAIR_SCAN_START", "CHECKPAIR_SCAN_END"],
+                "{what}, indexed {indexed}"
+            );
+        }
+    }
+}
+
 /// An error of the pass that looks for duplicates does not cost the reference
 /// check its outcome either. That pass reads blobs that could be read before, so
 /// the file is cut short when it starts.

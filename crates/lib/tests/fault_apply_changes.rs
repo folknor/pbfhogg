@@ -1891,7 +1891,7 @@ mod apply_changes {
 
         // The ordinal counts every required spawn of the run, the writer's
         // included, so find the last streaming worker's by its refusal.
-        let last_worker = format!("spawn apply-changes streaming worker {}", JOBS - 1);
+        let last_worker = format!("spawn worker {} that applies changes", JOBS - 1);
         for refuse_at in 0..64 {
             let (result, host) = run_low(&base, &osc, &output, JOBS, false, |f| {
                 f.scoped_spawn_refuse_at.store(refuse_at, SeqCst);

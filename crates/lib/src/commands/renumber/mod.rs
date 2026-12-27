@@ -394,7 +394,7 @@ impl BaseCursor {
             if last.is_none() {
                 let (start, kind) = (self.start, self.kind);
                 return Err(Error::invalid_data(format!(
-                    "renumber: {kind} start id {start} plus the input's {kind} count \
+                    "renumbering: {kind} start id {start} plus the input's {kind} count \
                      runs past the 64-bit id range"
                 )));
             }
@@ -420,7 +420,7 @@ fn blob_index(
 ) -> crate::Result<crate::blob_meta::BlobIndex> {
     let last = count
         .checked_sub(1)
-        .ok_or_else(|| Error::internal("renumber: an index for an empty blob"))
+        .ok_or_else(|| Error::internal("renumbering: an index for an empty blob"))
         .and_then(|span| wire_rewrite::offset_id(base, span))?;
     Ok(crate::blob_meta::BlobIndex {
         kind,
@@ -853,7 +853,7 @@ fn positional_last_fits(start: i64, count: u64, kind: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::invalid_data(format!(
-            "renumber: {kind} start id {start} plus the input's {count} {kind}s \
+            "renumbering: {kind} start id {start} plus the input's {count} {kind}s \
              runs past the 64-bit id range"
         )))
     }
@@ -871,7 +871,7 @@ fn set_matches_written(kind: &str, in_set: u64, written: u64) -> Result<()> {
         Ok(())
     } else {
         Err(Error::internal(format!(
-            "renumber: collected {in_set} distinct {kind} ids but wrote {written} {kind}s"
+            "renumbering: collected {in_set} distinct {kind} ids but wrote {written} {kind}s"
         )))
     }
 }

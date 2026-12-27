@@ -1,7 +1,7 @@
 //! Output header fields the caller sets.
 
 use crate::error::{Error, Result};
-use crate::timestamp::parse_seconds_or_rfc3339;
+use crate::timestamp::{is_integer, parse_seconds_or_rfc3339};
 use crate::write::HeaderBuilder;
 
 /// What becomes of one field of the output's header.
@@ -124,23 +124,24 @@ impl std::str::FromStr for OutputHeaderEntry {
                 HeaderOverrideKind::BaseUrl => Self::ReplicationBaseUrl(None),
             });
         }
+        let invalid = |cause: Error| {
+            cause.context(format!(
+                "invalid {}: '{value}' (nothing after the = omits the field)",
+                key.name
+            ))
+        };
         Ok(match key.kind {
-            HeaderOverrideKind::Timestamp => {
-                Self::ReplicationTimestamp(Some(parse_seconds_or_rfc3339(value).map_err(|_| {
-                    Error::invalid_argument(format!(
-                        "invalid {}: '{value}' (expected UNIX seconds or \
-                         YYYY-MM-DDTHH:MM:SSZ, or nothing to omit the field)",
-                        key.name
-                    ))
-                })?))
-            }
+            HeaderOverrideKind::Timestamp => Self::ReplicationTimestamp(Some(
+                parse_seconds_or_rfc3339(value)
+                    .map_err(|e| invalid(Error::invalid_argument_from(e)))?,
+            )),
             HeaderOverrideKind::SequenceNumber => {
                 Self::ReplicationSequenceNumber(Some(value.parse::<i64>().map_err(|_| {
-                    Error::invalid_argument(format!(
-                        "invalid {}: '{value}' (expected an integer, or nothing to \
-                         omit the field)",
-                        key.name
-                    ))
+                    invalid(Error::invalid_argument(if is_integer(value) {
+                        "sequence number does not fit a signed 64-bit integer"
+                    } else {
+                        "sequence number must be an integer"
+                    }))
                 })?))
             }
             HeaderOverrideKind::BaseUrl => Self::ReplicationBaseUrl(Some(value.to_string())),

@@ -276,25 +276,37 @@ struct PairScratch {
     relations: Vec<RelationSpan>,
 }
 
-#[allow(clippy::too_many_lines)]
 fn pair_inner(
     input: InputSource<'_>,
     ids_opts: &CheckIdsOptions,
     refs_opts: &CheckReferencesOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<IdAndReferenceOutcomes> {
-    let judge = Judge::new(refs_opts);
     // The ID check opens its input twice (front probe, schedule walk), so
     // it pins; the reference check reads through the same walk.
     let pin = input.pin(host)?;
+    // The span is the attempt, however it ends: what became of it is the
+    // result's to say, not the marker's.
     host.invocation.marker("CHECKPAIR_SCAN_START");
+    let outcomes = pair_scan(&pin, ids_opts, refs_opts, host);
+    host.invocation.marker("CHECKPAIR_SCAN_END");
+    outcomes
+}
 
+#[allow(clippy::too_many_lines)]
+fn pair_scan(
+    pin: &crate::read::input::PinnedInput,
+    ids_opts: &CheckIdsOptions,
+    refs_opts: &CheckReferencesOptions,
+    host: &crate::host::Entered<'_>,
+) -> Result<IdAndReferenceOutcomes> {
+    let judge = Judge::new(refs_opts);
     // The front probe is the ID check's alone: its finding stops only that
     // check, its error ends the call as it ends the ID check's run.
     let mut ids_stopped: Option<StoppedCheck> = None;
     let mut front = None;
     match CheckOutcome::stop_on_finding(crate::commands::input_front::sorted_and_indexed(
-        &pin,
+        pin,
         ids_opts.direct_reads,
         host,
     ))? {
@@ -317,7 +329,7 @@ fn pair_inner(
     let ids_reads_nodes =
         ids_stopped.is_none() && verify_ids::selects(&type_filter, ElementKind::Node);
     let walked = CheckOutcome::stop_on_finding(crate::scan::classify::stream_node_phase(
-        (&pin).into(),
+        pin.into(),
         super::kind_claims(ids_opts.distrust_blob_indexes || refs_opts.distrust_blob_indexes),
         true,
         host,
@@ -385,7 +397,6 @@ fn pair_inner(
         Ok(CheckOutcome::Complete(walk)) => walk,
         Ok(CheckOutcome::Stopped(stopped)) => {
             host.invocation.marker("CHECKPAIR_NODES_END");
-            host.invocation.marker("CHECKPAIR_SCAN_END");
             return IdAndReferenceOutcomes::settled(
                 Ok(CheckOutcome::Stopped(
                     ids_stopped.unwrap_or_else(|| stopped.clone()),
@@ -396,7 +407,6 @@ fn pair_inner(
         Err(error) => {
             host.invocation.marker("CHECKPAIR_NODES_END");
             if let Some(stopped) = ids_stopped {
-                host.invocation.marker("CHECKPAIR_SCAN_END");
                 return IdAndReferenceOutcomes::settled(
                     Ok(CheckOutcome::Stopped(stopped)),
                     Err(error),
@@ -419,11 +429,10 @@ fn pair_inner(
                 scanned,
                 &file,
                 &schedules,
-                &pin,
+                pin,
                 ids_opts,
                 host,
             );
-            host.invocation.marker("CHECKPAIR_SCAN_END");
             return IdAndReferenceOutcomes::settled(ids, refs);
         }
         PhasedRest::Indexed {
@@ -470,7 +479,6 @@ fn pair_inner(
     };
     let mut physical_blobs = nodes.len() as u64;
     if let Err(error) = settle.apply(node_run, nodes.len()) {
-        host.invocation.marker("CHECKPAIR_SCAN_END");
         let refs = refs.after(&error);
         return IdAndReferenceOutcomes::settled(Err(error), refs);
     }
@@ -528,7 +536,6 @@ fn pair_inner(
         };
         host.invocation.marker(end);
         if let Err(error) = settle.apply(run, schedule.len()) {
-            host.invocation.marker("CHECKPAIR_SCAN_END");
             let refs = refs.after(&error);
             return IdAndReferenceOutcomes::settled(Err(error), refs);
         }
@@ -556,11 +563,10 @@ fn pair_inner(
         scanned,
         &file,
         &schedules,
-        &pin,
+        pin,
         ids_opts,
         host,
     );
-    host.invocation.marker("CHECKPAIR_SCAN_END");
     IdAndReferenceOutcomes::settled(ids, refs)
 }
 

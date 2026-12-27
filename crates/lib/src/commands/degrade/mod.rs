@@ -806,8 +806,15 @@ fn degrade_passthrough(
     })
 }
 
-/// The key a `--corrupt-tagdata` index claims the blob carries. The rewrite
-/// does not inspect the payload for a collision.
+/// The key a `--corrupt-tagdata` index claims the blob carries.
+///
+/// Whether that is false is not guaranteed: the index of an indexable blob that has
+/// this key and no other is written as it should be. No fixed set of keys is false for
+/// every blob, so a guarantee would take a decode of each one, where this
+/// rewrite touches headers alone. It would not get a test further either: what
+/// one wants of the file is that a filter misses an element, and a blob without
+/// tags has none to miss. The index corruptions promise no more, since the claim
+/// that they change can have been false before.
 const CORRUPT_TAGDATA_KEY: &[u8] = b"pbfhogg:degrade:no-such-key";
 
 /// The lying `BlobIndex` to write for one blob, or `None` when no

@@ -251,6 +251,10 @@ fn a_key_that_falls_back_to_the_decode_reads_only_the_pinned_input() {
             },
             host,
         )
+        .map(|found| {
+            assert!(!found.from_blob_indexes, "a blob has no claims");
+            found.text
+        })
     }
     for &direct in pinned_cell::modes() {
         let dir = crate::common::test_scratch();

@@ -850,7 +850,7 @@ pub(super) fn try_extract_multi_dependent(
         .counter("multi_extract_write_blobs", write_schedule.len());
     let sum = |field: fn(&ExtractStats) -> u64| stats.iter().map(field).sum::<u64>();
     host.invocation
-        .counter("multi_extract_nodes_written", sum(|s| s.nodes_in_region));
+        .counter("multi_extract_nodes_in_region", sum(|s| s.nodes_in_region));
     host.invocation
         .counter("multi_extract_nodes_from_ways", sum(|s| s.nodes_from_ways));
     host.invocation.counter(
@@ -858,7 +858,7 @@ pub(super) fn try_extract_multi_dependent(
         sum(|s| s.nodes_from_relations),
     );
     host.invocation
-        .counter("multi_extract_ways_written", sum(|s| s.ways_matched));
+        .counter("multi_extract_ways_matched", sum(|s| s.ways_matched));
     host.invocation.counter(
         "multi_extract_ways_from_relations",
         sum(|s| s.ways_from_relations),

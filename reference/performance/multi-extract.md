@@ -479,6 +479,12 @@ Counters emitted (UUID `c1ff6ec9` values):
 - `multi_extract_nodes_written`, `multi_extract_ways_written`,
   `multi_extract_relations_written` (cross-region totals)
 
+Runs stored before 0.8.0 have older names for some counters, with the same
+meaning: `multi_extract_nodes_written` is now `multi_extract_nodes_in_region` (it
+never counted the nodes that ways or relations bring), `multi_extract_ways_written`
+is `multi_extract_ways_matched`, and in the single extract `extract_nodes_in_bbox`
+is `extract_nodes_in_region` and `extract_ways_written` is `extract_ways_matched`.
+
 ## History
 
 ### Multi-extract

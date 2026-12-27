@@ -229,7 +229,7 @@ impl StreamTx<'_> {
         self.cancel.check()?;
         if self.failure.has_failed() {
             return Err(Error::internal(
-                "apply-changes: stopped writing a deferred blob after a failure was published",
+                "applying changes: stopped writing a deferred blob after a failure was published",
             ));
         }
         Ok(())
@@ -238,11 +238,12 @@ impl StreamTx<'_> {
     fn send(&self, msg: StreamMsg) -> Result<()> {
         self.check()?;
         let slot = self.slot.borrow();
-        let tx = slot
-            .as_ref()
-            .ok_or_else(|| Error::internal("apply-changes: a deferred blob has no open stream"))?;
-        tx.send(msg)
-            .map_err(|_| Error::internal("apply-changes: the drain closed a blob's frame stream"))
+        let tx = slot.as_ref().ok_or_else(|| {
+            Error::internal("applying changes: a deferred blob has no open stream")
+        })?;
+        tx.send(msg).map_err(|_| {
+            Error::internal("applying changes: the drain closed a blob's frame stream")
+        })
     }
 
     /// Send the end of the stream and close it. Only a successful send
@@ -291,7 +292,7 @@ pub(super) fn collect_ops<'a>(
     }
     if ops.len() < end {
         return Err(Error::internal(format!(
-            "apply-changes overflow replay found {} operations where the rewrite wrote {end}",
+            "applying changes: overflow replay found {} operations where the rewrite wrote {end}",
             ops.len()
         )));
     }
@@ -415,10 +416,9 @@ impl Planner<'_, '_> {
     /// plain `Node` when it is a bare node, kept if that fits, otherwise
     /// refused with `error`, the refusal of its ordinary form.
     fn lone(&mut self, at: usize, strategy: Strategy, error: Error) -> Result<Plan> {
-        let op = self
-            .ops
-            .get(at)
-            .ok_or_else(|| Error::internal("apply-changes overflow plan outside its operations"))?;
+        let op = self.ops.get(at).ok_or_else(|| {
+            Error::internal("applying changes: overflow plan outside its operations")
+        })?;
         if !op_is_bare_node(op, self.inputs.diff)? {
             return Err(error);
         }
@@ -468,7 +468,7 @@ impl Planner<'_, '_> {
         {
             if range.len() == 1 {
                 let error = overflows.into_iter().next().map_or_else(
-                    || Error::internal("apply-changes overflow plan lost its refusal"),
+                    || Error::internal("applying changes: overflow plan lost its refusal"),
                     |o| o.error,
                 );
                 return self.lone(range.start, Strategy::WholeTable, error);
@@ -525,7 +525,7 @@ fn write_attempt<S: OpSink>(
 ) -> Result<()> {
     let ops = ops
         .get(range)
-        .ok_or_else(|| Error::internal("apply-changes overflow plan outside its operations"))?;
+        .ok_or_else(|| Error::internal("applying changes: overflow plan outside its operations"))?;
     let mut used = match strategy {
         Strategy::WholeTable => Vec::new(),
         Strategy::Compact => vec![false; inputs.block.string_table_len()],
@@ -552,7 +552,7 @@ fn write_attempt<S: OpSink>(
     if bare_plain {
         let [op] = ops else {
             return Err(Error::internal(
-                "apply-changes: a plain retry was planned for more than one operation",
+                "applying changes: a plain retry was planned for more than one operation",
             ));
         };
         tx.check()?;
@@ -565,7 +565,7 @@ fn write_attempt<S: OpSink>(
             }
             Op::Osc(..) => {
                 return Err(Error::internal(
-                    "apply-changes: a plain retry was planned for a way or relation",
+                    "applying changes: a plain retry was planned for a way or relation",
                 ));
             }
         }
@@ -638,7 +638,7 @@ impl<'e, 'a> EmitSink<'e, 'a> {
     pub(super) fn finish(self) -> Result<u64> {
         if self.next.is_some() {
             return Err(Error::internal(
-                "apply-changes: a deferred blob's second writing did not reach a recorded overflow",
+                "applying changes: a deferred blob's second writing did not reach a recorded overflow",
             ));
         }
         Ok(self.framed.frame_ns + self.nested_ns)
@@ -665,7 +665,7 @@ impl BlockSink for EmitSink<'_, '_> {
                 .filter(|plan| plan.range() == ops)
                 .ok_or_else(|| {
                     Error::internal(
-                        "apply-changes: a deferred blob overflowed where its plan recorded no overflow",
+                        "applying changes: a deferred blob overflowed where its plan recorded no overflow",
                     )
                 })?;
             self.next = self.children.next();
@@ -683,7 +683,7 @@ impl BlockSink for EmitSink<'_, '_> {
             && ops.end > plan.range().start
         {
             return Err(Error::internal(
-                "apply-changes: a deferred blob framed a block its plan recorded as an overflow",
+                "applying changes: a deferred blob framed a block its plan recorded as an overflow",
             ));
         }
         for (_, frame) in self.framed.frames.drain(..) {
@@ -716,7 +716,7 @@ fn emit(
             children,
         } => {
             let (mine, below) = scratches.split_first_mut().ok_or_else(|| {
-                Error::internal("apply-changes: a deferred blob's plan outran its scratch")
+                Error::internal("applying changes: a deferred blob's plan outran its scratch")
             })?;
             let mut sink = EmitSink::new(inputs, ops, children, below, tx, range.start);
             write_attempt(

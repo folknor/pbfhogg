@@ -280,7 +280,7 @@ pub(super) fn write_base_node_bare_plain_local<O: BlockSink + ?Sized>(
 ) -> Result<()> {
     if !base_node_is_bare(element)? {
         return Err(crate::error::Error::internal(
-            "apply-changes: a plain retry was planned for an element that is not a bare node",
+            "applying changes: a plain retry was planned for an element that is not a bare node",
         ));
     }
     ensure_node_capacity_local(bb, output)?;
@@ -297,7 +297,7 @@ pub(super) fn write_base_node_bare_plain_local<O: BlockSink + ?Sized>(
             bb.add_node_raw_bare_plain(n.id(), n.decimicro_lat()?, n.decimicro_lon()?, n.raw_tags())
         }
         crate::Element::Way(_) | crate::Element::Relation(_) => Err(crate::error::Error::internal(
-            "apply-changes: a plain retry was planned for a way or relation",
+            "applying changes: a plain retry was planned for a way or relation",
         )),
     }
 }

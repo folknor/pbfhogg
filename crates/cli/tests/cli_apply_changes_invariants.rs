@@ -695,7 +695,11 @@ fn forced_run_refuses_a_blob_that_mixes_kinds_and_publishes_nothing() {
             "stderr:\n{stderr}"
         );
         assert!(
-            stderr.contains("each blob holds one kind of element"),
+            stderr.contains("each nonempty blob holds one kind of element"),
+            "stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("pbfhogg sort --distrust-metadata "),
             "stderr:\n{stderr}"
         );
     };
@@ -706,6 +710,23 @@ fn forced_run_refuses_a_blob_that_mixes_kinds_and_publishes_nothing() {
     std::fs::write(&output, b"keep").unwrap();
     refused(&["--overwrite"]);
     assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+
+    // What the advice names makes a base that is taken.
+    let sorted = dir.path().join("sorted.osm.pbf");
+    CliInvoker::new(&invocation_scratch)
+        .args(["sort", "--distrust-metadata"])
+        .arg(&base)
+        .arg("-o")
+        .arg(&sorted)
+        .assert_success();
+    CliInvoker::new(&invocation_scratch)
+        .arg("apply-changes")
+        .arg(&sorted)
+        .arg(&osc)
+        .arg("-o")
+        .arg(&output)
+        .arg("--overwrite")
+        .assert_success();
 }
 
 // ---------------------------------------------------------------------------

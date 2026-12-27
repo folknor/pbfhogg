@@ -1,6 +1,6 @@
 # ADR-0012: Document library entry points and keep CLI plumbing hidden
 
-Date: 2026-08-20 (revised 2026-12-26)
+Date: 2026-08-20 (revised 2026-12-27)
 Status: Accepted
 
 ## Decision
@@ -146,6 +146,14 @@ flag, such as the name of the backend that `--direct-io` picks, is in the comman
 line. What the command line cannot do without and no program would ask for is
 hidden. What a run says at its end is not hidden, since only the caller knows
 when that is: `Invocation::emit_counters` and `Host::report_degradations`.
+
+So with what the library says. An error or a note names no command, no flag and
+no program to run. It says what is wrong and what would be needed, in the words of
+the library, and the command line adds its advice by the kind of the error. A verb
+that both have, such as to sort or to extract, is no command's name. The
+source-policy rule `library_text` catches the spellings that can be nothing else,
+and review the rest. The summaries that the command line has the library print are
+exempt, and so is what a developer asks for to look inside a run.
 
 A program that wants to know in advance whether a file is indexed calls
 `probe_blob_indexes`, an operation at the root, for it goes with every group. It

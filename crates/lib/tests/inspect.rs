@@ -10,6 +10,7 @@ fn get(
 ) -> pbfhogg::Result<Option<String>> {
     let key = pbfhogg::inspect::InspectGetKey::parse(key).expect("a key that exists");
     pbfhogg::inspect::inspect_get(path, key, request, &crate::common::test_host())
+        .map(|found| found.text)
 }
 
 fn write_simple_pbf(path: &std::path::Path) {
@@ -389,12 +390,41 @@ fn inspect_json_with_blocks() {
     let detail = json["blocks_detail"].as_array().expect("value");
     assert!(!detail.is_empty());
 
-    // Each block has the expected fields
-    let first = &detail[0];
-    assert!(first["number"].is_u64());
-    assert!(first["type"].is_string());
-    assert!(first["elements"].is_u64());
-    assert!(first["compressed_bytes"].is_u64());
+    // Each block has the expected fields, and the two sizes are the ones that
+    // their names say: a frame is the length, the header and the body.
+    let bytes = std::fs::read(&input).expect("read");
+    let frames = crate::common::adversarial::locate_blobs(&bytes);
+    assert_eq!(detail.len() + 1, frames.len(), "the header is not listed");
+    let mut text = Vec::new();
+    report.write_report(&mut text).expect("write to memory");
+    let text = String::from_utf8(text).expect("utf8");
+    assert!(!json.to_string().contains("compressed_bytes"));
+    assert!(
+        text.lines().any(|line| line
+            .split_whitespace()
+            .eq(["Block", "Type", "Elements", "Body"])),
+        "{text}"
+    );
+    for (row, frame) in detail.iter().zip(&frames[1..]) {
+        assert!(row["number"].is_u64());
+        assert!(row["elements"].is_u64());
+        let whole = frame.blob_end - frame.frame_start;
+        let header = u32::from_be_bytes(
+            bytes[frame.frame_start..][..4]
+                .try_into()
+                .expect("four bytes"),
+        ) as usize;
+        let body = whole - 4 - header;
+        assert_eq!(row["body_bytes"], body, "{row}");
+        // One blob for each kind.
+        let kind = row["type"].as_str().expect("a kind");
+        assert_eq!(json["blocks"][kind]["frame_bytes"], whole, "{kind}");
+        assert!(text.contains(&format!("({whole} B in the file)")), "{text}");
+        assert!(
+            text.contains(&format!("body bytes/block: {body} B\n")),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -704,10 +734,7 @@ fn summarize_all(input: &std::path::Path) -> FileSummary {
 }
 
 fn summarize_claims(input: &std::path::Path) -> pbfhogg::Result<Option<BlobIndexSummary>> {
-    let options = SummarizeBlobIndexesOptions {
-        list_blobs: true,
-        ..Default::default()
-    };
+    let options = SummarizeBlobIndexesOptions { list_blobs: true };
     pbfhogg::inspect::summarize_blob_indexes(input, &options, &crate::common::test_host())
 }
 
@@ -980,7 +1007,7 @@ fn the_report_numbers_blobs_by_their_place_behind_unknown_frames() {
             .collect();
         assert_eq!(
             rows,
-            [["2", "Ways:"], ["4", "DenseNodes:"], ["5", "Relations:"]],
+            [["2", "Ways:"], ["4", "Nodes:"], ["5", "Relations:"]],
             "{text}"
         );
     }
@@ -2304,6 +2331,39 @@ fn find_element_prints_present_zeros_and_visibility() {
     );
     let bare = show(ElementKind::Node, 2);
     assert_eq!(bare, "node/2\n  lat: 0.0000000\n  lon: 0.0000000\n");
+}
+
+/// A coordinate prints as the file holds it, dense and plain alike: with seven
+/// decimals where these are exact, else with nine, each axis for itself. Nothing
+/// is rounded or cut, and what no other reader takes prints all the same.
+#[test]
+fn find_element_prints_coordinates_exactly() {
+    use crate::common::groups::{framed_node_block, write_unindexed_blocks};
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    for (raw_lat, granularity, lat_offset, want) in [
+        (556_000_001, None, 0, "55.6000001"),
+        (-556_000_001, None, 0, "-55.6000001"),
+        // Rounded to seven decimals this was 1.2345679, and 0.0000000 below.
+        (1_234_567_890, Some(1), 0, "1.234567890"),
+        (1_234_567_800, Some(1), 0, "1.2345678"),
+        (-1, Some(1), 0, "-0.000000001"),
+        (0, None, -50, "-0.000000050"),
+        (10_000_000, None, 99, "1.000000099"),
+        // Past 64 bits of nanodegrees.
+        (1, Some(1), i64::MAX, "9223372036.854775808"),
+        (0, None, i64::MIN, "-9223372036.854775808"),
+    ] {
+        for plain in [false, true] {
+            let block = framed_node_block(7, plain, raw_lat, granularity, lat_offset);
+            write_unindexed_blocks(&input, &[block]);
+            assert_eq!(
+                show(&input, pbfhogg::ElementKind::Node, 7).as_deref(),
+                Some(&*format!("node/7\n  lat: {want}\n  lon: 0.0000000\n")),
+                "plain: {plain}"
+            );
+        }
+    }
 }
 
 /// A timestamp whose scaling to milliseconds overflows `i64` prints the

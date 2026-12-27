@@ -2192,7 +2192,7 @@ fn single_region_config(dir: &Path) -> std::path::PathBuf {
     config
 }
 
-/// A raw-passthrough blob used to add its indexdata `count` to "N in bbox":
+/// A raw-passthrough blob used to add its indexdata `count` to "N in region":
 /// an unverified claim reported as an observation. `--corrupt-indexdata`
 /// inflates every count by 1 000 000 while leaving the bbox honest, so both
 /// node blobs still pass through - the output carries their headers
@@ -2239,7 +2239,7 @@ fn passthrough_counts_observed_nodes_not_the_indexdata_count() {
     );
     assert!(
         out.stderr_str()
-            .contains("Extract (simple): 30 nodes (30 in bbox, 0 from ways)"),
+            .contains("Extract (simple): 30 nodes (30 in region, 0 from ways)"),
         "the summary must count decoded nodes, not the inflated claim; stderr:\n{}",
         out.stderr_str()
     );
@@ -2267,7 +2267,7 @@ fn passthrough_counts_observed_nodes_not_the_indexdata_count() {
         "stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("Extract (simple): 30 nodes (30 in bbox, 0 from ways)"),
+        stderr.contains("Extract (simple): 30 nodes (30 in region, 0 from ways)"),
         "multi-extract must count decoded nodes too; stderr:\n{stderr}"
     );
 }
@@ -2497,7 +2497,7 @@ fn lying_bbox_case(
     );
     let stderr = out.stderr_str();
     assert!(
-        stderr.contains("Extract (simple): 20 nodes (20 in bbox, 0 from ways)"),
+        stderr.contains("Extract (simple): 20 nodes (20 in region, 0 from ways)"),
         "{tag}: stderr:\n{stderr}"
     );
     assert!(
@@ -2514,7 +2514,7 @@ fn lying_bbox_case(
     );
     let stderr = out.stderr_str();
     assert!(
-        stderr.contains("Extract (simple): 20 nodes (20 in bbox, 0 from ways)"),
+        stderr.contains("Extract (simple): 20 nodes (20 in region, 0 from ways)"),
         "{tag}: stderr:\n{stderr}"
     );
     assert!(

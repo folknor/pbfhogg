@@ -239,8 +239,7 @@ impl AddLocationsToWaysStats {
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         writeln!(
             w,
-            "add-locations-to-ways: counted {} nodes ({} written, {} dropped), {} ways, \
-             {} relations, {} missing locations",
+            "add-locations-to-ways: counted {} nodes ({} written, {} dropped), {} ways, {} relations, {} missing locations",
             self.nodes_written + self.nodes_dropped,
             self.nodes_written,
             self.nodes_dropped,
@@ -615,7 +614,7 @@ fn note_rerouted(over: &OverBudget, host: &crate::host::Entered<'_>) {
         host.diagnostics,
         Note,
         "altw.auto_recheck",
-        "auto re-routed to index type external: the exact sparse store of \
+        "auto changed to the external index: the exact sparse store of \
          {:.1} GB ({} referenced node IDs) plus {:.1} GB of \
          negative-ID sets exceeds {AUTO_STORE_BUDGET_PCT} % of the {:.1} GB \
          page-cache budget",
@@ -624,6 +623,18 @@ fn note_rerouted(over: &OverBudget, host: &crate::host::Entered<'_>) {
         over.extra_anon_bytes as f64 / 1e9,
         over.budget_bytes as f64 / 1e9,
     );
+}
+
+/// What keeps the external index from an input that is not both.
+fn lacks_for_external(sorted: bool, has_index: bool) -> &'static str {
+    match (sorted, has_index) {
+        (true, _) => "its first data blob has no readable indexdata",
+        (_, true) => "its header does not declare the order",
+        _ => {
+            "its header does not declare the order, and its first data blob has no \
+             readable indexdata"
+        }
+    }
 }
 
 // Auto-select: sparse unless the input qualifies for external (sorted +
@@ -657,7 +668,9 @@ fn auto_select_backend(
             host.diagnostics,
             Note,
             "altw.auto_select",
-            "auto-selected index type sparse (sorted={sorted}, indexed={has_index})"
+            "auto chose the sparse index: the external one needs sorted input with \
+             indexdata, and {}",
+            lacks_for_external(sorted, has_index)
         );
         return Ok((
             ResolvedBackend::Sparse,
@@ -686,8 +699,8 @@ fn auto_select_backend(
             host.diagnostics,
             Note,
             "altw.auto_select",
-            "auto-selected index type sparse (sorted=true, indexed=true; {why}, so no \
-             page-cache budget can justify the external index)"
+            "auto chose the sparse index: {why}, so no page-cache budget can justify the \
+             external one"
         );
         return Ok((ResolvedBackend::Sparse, SparseRoute::unlimited()));
     };
@@ -708,8 +721,8 @@ fn auto_select_backend(
             host.diagnostics,
             Note,
             "altw.auto_select",
-            "auto-selected index type sparse (sorted=true, indexed=true; auto does not \
-             route this input to the external index: {refusal})"
+            "auto chose the sparse index: it does not route this input to the external one: \
+             {refusal}"
         );
         return Ok((
             ResolvedBackend::Sparse,
@@ -741,8 +754,8 @@ fn auto_select_backend(
             host.diagnostics,
             Note,
             "altw.auto_select",
-            "auto-selected index type {chosen} (store estimate {:.1} GB {rel} \
-             {AUTO_STORE_BUDGET_PCT} % of {:.1} GB page-cache budget)",
+            "auto chose the {chosen} index: sparse store estimate {:.1} GB {rel} \
+             {AUTO_STORE_BUDGET_PCT} % of {:.1} GB page-cache budget",
             store as f64 / 1e9,
             budget as f64 / 1e9,
         );
@@ -751,8 +764,7 @@ fn auto_select_backend(
             host.diagnostics,
             Note,
             "altw.auto_select",
-            "auto-selected index type {chosen} (sorted=true, indexed=true; \
-             store estimate unavailable)"
+            "auto chose the {chosen} index: no estimate of the sparse store is available"
         );
     }
     Ok((

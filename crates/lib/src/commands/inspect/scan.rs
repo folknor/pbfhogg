@@ -91,10 +91,7 @@ fn read_source(
         return Ok(Source::Decoded(Box::new(scan)));
     }
     let pin = input.pin(host)?;
-    let options = SummarizeBlobIndexesOptions {
-        list_blobs,
-        direct_reads,
-    };
+    let options = SummarizeBlobIndexesOptions { list_blobs };
     match walk_claims(&pin, &options, host)? {
         Some(claims) => Ok(Source::Claims(Box::new(claims))),
         None => {
@@ -135,8 +132,18 @@ pub fn inspect_report<'a>(
     })
 }
 
-/// The value of one key, as the command line prints it. `None` if the file has no
-/// value for it. Collects only what the key needs, unless the request asks for
+/// What [`inspect_get`] found.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectValue {
+    /// The value as the command line prints it. `None` if the file has none.
+    pub text: Option<String>,
+    /// Whether it came from the walk over the headers of the blobs, which decodes no
+    /// data blob.
+    pub from_blob_indexes: bool,
+}
+
+/// The value of one key. Collects only what the key needs, unless the request asks for
 /// the extended scan, whose refusals then hold for every key.
 #[doc(hidden)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -145,7 +152,7 @@ pub fn inspect_get<'a>(
     key: InspectGetKey,
     request: &InspectRequest,
     host: &crate::host::Host,
-) -> Result<Option<String>> {
+) -> Result<InspectValue> {
     let host = &host.enter()?;
     let input = input.into();
     let file_name = file_name_of(input.path());
@@ -164,8 +171,14 @@ pub fn inspect_get<'a>(
             host,
         )?;
         Ok(match source {
-            Source::Claims(claims) => key.of_claims(&file_name, &claims),
-            Source::Decoded(scan) => key.of_scan(&file_name, &scan),
+            Source::Claims(claims) => InspectValue {
+                text: key.of_claims(&file_name, &claims),
+                from_blob_indexes: true,
+            },
+            Source::Decoded(scan) => InspectValue {
+                text: key.of_scan(&file_name, &scan),
+                from_blob_indexes: false,
+            },
         })
     })
 }

@@ -413,7 +413,7 @@ pub(super) fn run_workers(
                 // born leave their receive before this scope joins them.
                 failure.publish(
                     Error::from(e)
-                        .context(format!("spawn apply-changes streaming worker {worker_id}")),
+                        .context(format!("spawn worker {worker_id} that applies changes")),
                 );
                 return;
             }
@@ -1290,13 +1290,7 @@ fn single_kind_range(block: &crate::PrimitiveBlock) -> Result<Option<(ElementKin
             None => Some((kind, id, id)),
             Some((k, min_id, max_id)) if k == kind => Some((k, min_id.min(id), max_id.max(id))),
             Some((k, _, _)) => {
-                return Err(Error::invalid_data(format!(
-                    "the blob mixes {} and {} elements, which apply-changes cannot \
-                     place in type order. Re-encode the base so that each blob holds \
-                     one kind of element (a plain cat splits such blobs), and rerun",
-                    k.as_str(),
-                    kind.as_str()
-                )));
+                return Err(crate::error::new_mixed_base_blob(k, kind));
             }
         };
     }
@@ -1491,7 +1485,7 @@ pub(super) fn base_blob_err(
     frame_start: u64,
     e: Error,
 ) -> Error {
-    e.context("apply-changes: base blob")
+    e.context("applying changes: base blob")
         .locate(crate::error::Location::new(
             Some(source),
             Some(blob_index),

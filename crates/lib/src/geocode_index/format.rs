@@ -1402,8 +1402,8 @@ impl std::fmt::Display for FormatError {
                 write!(
                     f,
                     "unsupported geocode index version {v} (this build reads \
-                     version {FORMAT_VERSION}): rebuild the index with \
-                     build-geocode-index"
+                     version {FORMAT_VERSION}): rebuild the index from \
+                     its PBF with this version of pbfhogg (`build_geocode_index`)"
                 )
             }
             Self::InvalidMetadata(message) => {
@@ -1844,8 +1844,8 @@ mod tests {
             "v2 rejection must tell the user to rebuild, got: {message}"
         );
         assert!(
-            message.contains("build-geocode-index"),
-            "v2 rejection must name the command that rebuilds, got: {message}"
+            message.contains("`build_geocode_index`"),
+            "v2 rejection must name the operation that rebuilds, got: {message}"
         );
     }
 

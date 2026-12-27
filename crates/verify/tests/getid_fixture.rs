@@ -24,7 +24,7 @@ const LOW: &str = "LocationsOnWays";
 const ROOT: &str = "getid-fixture";
 /// The CLI's rendering of the library's `header.way_metadata_loss`.
 const LOSS_WARNING: &str = "Warning: the input declares LocationsOnWays, which the output does \
-                            not declare: this command does not keep it on every way it writes, \
+                            not declare: the operation does not keep it on every way it writes, \
                             or cannot vouch for it in the output";
 
 const OBJECTS: &str = "n1 v1 dV c1 t i1 u T x1 y1\nw1 v1 dV c1 t i1 u T Nn1x1y1\n";

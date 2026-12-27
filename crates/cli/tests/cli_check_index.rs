@@ -361,8 +361,8 @@ fn a_rotated_element_kind_is_detected() {
     );
 }
 
-/// `--corrupt-tagdata` replaces every blob's tag key set with a single key no
-/// real OSM tag can collide with. The keys the blob really carries therefore
+/// `--corrupt-tagdata` replaces every blob's tag key set with a single key that
+/// no blob of this fixture has. The keys the blob really carries therefore
 /// vanish from the index, which is the shape that makes `tags-filter` skip a
 /// blob holding matches.
 #[test]
@@ -390,6 +390,28 @@ fn a_replaced_tag_key_set_is_detected() {
         !stdout.contains("claims kind"),
         "--corrupt-tagdata does not touch indexdata: {stdout}"
     );
+}
+
+/// The key that `--corrupt-tagdata` writes is fixed and the payload is not
+/// looked at, so the index of a blob with that key and no other comes out true.
+/// That is documented, not a promise broken.
+#[test]
+fn a_tag_key_set_of_the_corrupting_key_alone_comes_out_true() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let node = TestNode {
+        id: 1,
+        lat: 0,
+        lon: 0,
+        tags: vec![("pbfhogg:degrade:no-such-key", "yes")],
+        meta: None,
+    };
+    write_multi_block_test_pbf(&input, &[node], &[], &[], 20);
+    let same = degrade_with(dir.path(), &input, "--corrupt-tagdata", "same.osm.pbf");
+    // No index at all would come out true as well.
+    assert_eq!(crate::common::count_tagdata_blobs(&same), 1);
+    let out = check_index(&same);
+    assert!(out.status.success(), "{}", out.stdout_str());
 }
 
 // ---------------------------------------------------------------------------

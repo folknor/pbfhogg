@@ -2056,7 +2056,7 @@ impl FaultPlan {
         self.wait_until(timed_out, || stopped() || cond());
         if timed_out.load(Ordering::SeqCst) {
             return Err(crate::Error::internal(format!(
-                "test-hooks: the merge-changes spill-first handshake did not happen within \
+                "test-hooks: the change merge's spill-first handshake did not happen within \
                  {HOOK_WAIT:?} (it needs two inputs and two readers)"
             )));
         }

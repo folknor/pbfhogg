@@ -141,5 +141,5 @@ impl GroupProjection for Records {
 }
 
 fn position_error() -> crate::Error {
-    crate::Error::internal("time-filter: winner position disagrees with validated block")
+    crate::Error::internal("snapshot: winner position disagrees with validated block")
 }

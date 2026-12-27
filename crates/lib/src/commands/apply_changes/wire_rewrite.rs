@@ -38,7 +38,7 @@ use super::stats::ElementCounts;
 use message::{FieldBuffers, WayFields};
 
 fn use_builder() -> Error {
-    Error::internal("apply-changes: wire rewrite needs the element writer")
+    Error::internal("applying changes: wire rewrite needs the element writer")
 }
 
 #[derive(Clone, Copy)]

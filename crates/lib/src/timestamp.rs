@@ -183,20 +183,31 @@ pub(crate) fn parse_rfc3339_utc(input: &str) -> std::result::Result<i64, Timesta
 
 /// Parse a timestamp a person gives as an argument, into Unix epoch seconds:
 /// any `i64`, or what [`parse_rfc3339_utc`] reads. The error says what is wrong
-/// with a date, and names both spellings for what is neither.
+/// with a date or an integer, and names both spellings for what is neither.
 ///
 /// The one rule for `time-filter`'s cutoff and for the replication timestamp of
 /// an output header.
 pub(crate) fn parse_seconds_or_rfc3339(input: &str) -> std::result::Result<i64, TimestampError> {
-    input.parse().or_else(|_| {
-        parse_rfc3339_utc(input).map_err(|error| {
-            if error == FORMAT_ERR {
-                TimestampError("timestamp must be UNIX seconds or YYYY-MM-DDTHH:MM:SSZ")
-            } else {
-                error
-            }
-        })
+    if is_integer(input) {
+        return input.parse().map_err(|_| {
+            TimestampError("timestamp in UNIX seconds does not fit a signed 64-bit integer")
+        });
+    }
+    parse_rfc3339_utc(input).map_err(|error| {
+        if error == FORMAT_ERR {
+            TimestampError("timestamp must be UNIX seconds or YYYY-MM-DDTHH:MM:SSZ")
+        } else {
+            error
+        }
     })
+}
+
+/// Whether `text` spells an integer of any size: ASCII digits after at most one
+/// sign. The error of `str::parse` does not tell: it finds a number too large
+/// before it gets to a letter behind the digits.
+pub(crate) fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]

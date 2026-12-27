@@ -54,7 +54,9 @@ pub(super) fn relation_r1_collect_ids(
         // Checked before the cancellation checkpoint, so an abandoned scan
         // runs no further cancellation hook.
         if stop.load(Relaxed) {
-            return Err(crate::Error::internal("renumber: relation scan abandoned"));
+            return Err(crate::Error::internal(
+                "renumbering: relation scan abandoned",
+            ));
         }
         // Once per relation blob, before it is read.
         cancel.check()?;

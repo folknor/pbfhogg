@@ -304,7 +304,7 @@ fn dedupe(fault: &str, root: &Path, inputs: [&Path; 2], output: &Path) {
     // rewritten ways with their coordinates, and warns when only some do.
     if declares.iter().any(|d| *d) && !declared && fault != "warning" {
         eprintln!(
-            "Warning: the input declares {LOW}, which the output does not declare: this command \
+            "Warning: the input declares {LOW}, which the output does not declare: the operation \
              does not keep it on every way it writes, or cannot vouch for it in the output"
         );
     }

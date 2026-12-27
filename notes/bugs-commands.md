@@ -84,30 +84,6 @@ borrowed decoded block per worker result, encoded by the batch), then
 a matched planet cell. The way phase (280 s at 7.8 cores) likely has the
 same shape and was not attributed.
 
-## CMD-128 - Library error messages and docs name commands or the wrong stream
-
-Reported by: the scouts of the feature gates and of the shared output options
-(2026-12-25); read from source. Whether any of these was meant to stay is not
-established.
-
-- Errors from `commands/apply_changes/rewrite.rs`, part of the documented
-  `changes` group, start with "apply-changes" or say "Run add-locations-to-ways
-  first" and "time-filter at the point the changes start from".
-- The refusals of cat and renumber, now reached through
-  `pbfhogg::transform`, name commands that are nowhere in that API: "cat holds
-  a file descriptor per distinct input" and "cat fewer files per call"
-  (`commands/cat/mod.rs`), "a deduplicating cat holds" and "Cat dedupe requires
-  sorted inputs" (`commands/cat/dedupe.rs`), "renumber:" and "renumber
-  requires" (`commands/renumber/`). `docs/cli/commands.md` says the library's
-  text names no command or flag. Command line tests may match the texts; that
-  was not looked up.
-- The diagnostics of `add_locations_to_ways` say "index type sparse", and its
-  refusals and stage errors say "force" or "even when forced"
-  (`commands/altw/external/mod.rs`), which are command line terms.
-- Refusals of `inspect::digest` name the commands `digest` and `diff`
-  (`commands/digest.rs`: the sort claim, a block of mixed kinds, and others).
-  The texts of the library have not been swept for more of the same.
-
 ## CMD-133 - A polygon ring of a few decimicrodegrees has no orientation
 
 Reported by: the spar on the extract entry points (2026-12-25); read from
@@ -122,39 +98,6 @@ opposite directions, and nodes on its edges can be decided differently.
 `require_area` measures from the first vertex and accepts the ring. The
 arithmetic is osmium's on purpose, and the docs of `Polygon` mention the case.
 Open: whether to keep the parity.
-
-## CMD-136 - Extract summaries and counters keep names that no longer fit
-
-Reported by: the implementers of the `subset` entry points (2026-12-25); read
-from source.
-
-- The extract summary says "in bbox" for a polygon region too; the statistic is
-  now `nodes_in_region`. It belongs with "CLI output contract" in
-  `notes/todo.md`.
-- The sidecar counters `extract_nodes_in_bbox` likewise.
-- `multi_extract_nodes_written` holds only the nodes in the regions, not all
-  nodes written. Benches may read it.
-- Other counters and markers follow the old operation names
-  (`timefilter_dropped_deleted`, `GETID_SCAN_START`, the `TAGSFILTER_` set).
-  They serve the benches and were left alone on purpose.
-- Likewise left alone on purpose: `altw_blobs_passthrough` and
-  `altw_blobs_decoded` for the counts now called copied and rewritten blobs;
-  the `TAGSCOUNT_*` markers and `tags_count_*` counters; `VERIFYIDS_*`,
-  `CHECKREFS_*`, `CHECKPAIR_*`, `checkloc_partitions` and
-  `checkloc_blob_decodes`; and the module names `verify_ids`, `refs`, `index`
-  and `locations`, `tests/tags_count.rs` and several test names.
-- Likewise the markers `NODESTATS_START` and `NODESTATS_END` and the module
-  `node_stats`, so that stored runs stay comparable.
-- In the paired check, `CHECKPAIR_SCAN_END` is written on more of the paths on
-  which the ID check fails than before, but still not on all.
-
-## CMD-144 - Should degrade guarantee a false tag index?
-
-Reported by: the scouts of the `transform` entry points (2026-12-25).
-
-`--corrupt-tagdata` writes a fixed singleton key set without inspecting the
-payload. A blob whose only key is `pbfhogg:degrade:no-such-key` still has an
-accurate index. Decide whether the flag should guarantee a mismatch.
 
 ## CMD-145 - Comments and pages that no longer match the code
 
@@ -209,34 +152,6 @@ consumer, which formats it without one (`FeatureConsumer::format_and_write` in
 `commands/export/mod.rs`). Only a hand-made file does this. A fix would hand
 the text of the tags on in pieces on that path, once everything that can still
 refuse the feature has been asked.
-
-## CMD-157 - inspect --show rounds coordinates that every other output cuts
-
-Reported by: the implementer of the `inspect` entry points (2026-12-26).
-Observed, not changed.
-
-`inspect --show` prints coordinates with `{:.7}` of the degree value
-(`commands/inspect/find_element.rs`), which rounds, while other outputs cut to
-7 decimals. A file with the usual granularity of 100 and no offsets shows no
-difference.
-
-## CMD-158 - The inspect report and its docs use words that do not fit
-
-Reported by: the implementers of the `inspect` entry points and their spar
-partner (2026-12-26); read from source.
-
-- The text report calls every blob of nodes `DenseNodes`, also one with plain
-  nodes, and calls the size of whole frames `compressed`, also for
-  uncompressed ones. In JSON the key `compressed_bytes` means frame bytes in
-  one place and body bytes in another.
-- The report says "blocks" and "segments" where the library says "blobs" and
-  "runs".
-- Decide whether `inspect --indexed --json` should carry a schema version.
-  The probe currently returns only the `indexed` boolean.
-- A library caller who sets the hidden `direct_reads` of
-  `summarize_blob_indexes` gets the diagnostic `inspect.direct_io_ignored`,
-  which speaks of a fallback to a decode that the library operation does not
-  have. The text would have to come from the command line.
 
 ## CMD-159 - inspect --extended can be slow on a block of many empty strings
 
@@ -298,19 +213,6 @@ Reported by: a newcomer's review of the 0.8.0 documents and its scout
   that supports them for any input.
 - `crates/cli/README.md` has performance figures that differ from the main
   README's, with no commit or host.
-
-## CMD-169 - Diagnostics of a time given as text
-
-Reported by: the implementer of making `commands` private (2026-12-26); read
-from source.
-
-- `--output-header osmosis_replication_timestamp=2026-13-01T00:00:00Z` is
-  refused as "expected UNIX seconds or ...", without saying the month is wrong,
-  where `time-filter` says so. Both use one parser; `header_overrides.rs` drops
-  its message.
-- A number of seconds beyond 64 bits is refused by `time-filter` as neither
-  spelling, though it is one: `parse_seconds_or_rfc3339`
-  (`crates/lib/src/timestamp.rs`) drops the integer parser's error.
 
 ## CMD-170 - Small risks found in passing, none reproduced
 
@@ -561,17 +463,6 @@ Reported by: the implementer of the cancellation and host method tests
 - The dedupe of `simplify_changes`, which sorts all changes in memory, has no
   checkpoint (ADR-0019), so a cancellation during it waits for the sort. Only a
   very large set of changes makes that felt.
-
-## CMD-204 - The auto index note says sorted where only the header declares it
-
-Reported by: the spar partner of refusing ways without declared locations
-(2026-12-27); read from source. A wording fault in a message.
-
-The `altw.auto_select` note of `add-locations-to-ways`
-(`commands/altw/mod.rs`) says "sorted=true, indexed=true" also where it goes on
-to say that admission of the external index was refused because the blobs are
-not in order. It means that the header declares the order. "header declares
-sorted" would be right.
 
 ## CMD-205 - Limits of the commands and file names that messages print
 

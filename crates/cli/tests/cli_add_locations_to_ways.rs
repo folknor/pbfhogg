@@ -1217,7 +1217,7 @@ fn auto_on_sorted_indexed_input_reports_its_choice() {
     );
     let stderr = out.stderr_str();
     assert!(
-        stderr.contains("auto-selected index type"),
+        stderr.contains("auto chose the "),
         "auto must report its choice; stderr:\n{stderr}",
     );
     assert!(
@@ -1258,7 +1258,7 @@ fn auto_routes_on_the_childs_supplied_memory() {
         let stderr = out.stderr_str();
         assert!(out.status.success(), "{memory:?}: {stderr}");
         assert!(
-            stderr.contains(&format!("auto-selected index type {backend} (")),
+            stderr.contains(&format!("auto chose the {backend} index: ")),
             "{memory:?} must route {backend}; stderr:\n{stderr}",
         );
     }
@@ -1282,37 +1282,51 @@ fn default_index_type_is_auto() {
     );
     let stderr = out.stderr_str();
     assert!(
-        stderr.contains("auto-selected index type sparse (sorted="),
+        stderr.contains("auto chose the sparse index: the external one needs sorted input with indexdata, and its "),
         "the default must be auto; stderr:\n{stderr}",
     );
 }
 
-/// Inputs external cannot handle (no indexdata) skip the scale estimate
-/// entirely and route to sparse via the eligibility check.
+/// Inputs external cannot handle skip the scale estimate entirely and route to
+/// sparse via the eligibility check, and the note says what they lack, no more.
 #[test]
-fn auto_routes_non_indexed_input_to_sparse_without_estimate() {
+fn auto_routes_ineligible_input_to_sparse_and_says_what_it_lacks() {
+    use crate::common::FixtureFraming;
     let dir = crate::common::test_scratch();
-    let input = dir.path().join("input.osm.pbf");
-    let output = dir.path().join("output.osm.pbf");
-
-    write_test_pbf(&input, &test_nodes(), &test_ways(), &[]);
-
-    let out = run_altw(&input, &output, false, IndexBackend::Auto, false);
-    assert!(
-        out.status.success(),
-        "auto backend failed; stderr:\n{}",
-        out.stderr_str(),
-    );
-    let stderr = out.stderr_str();
-    assert!(
-        stderr.contains("auto-selected index type sparse (sorted="),
-        "non-indexed input must route sparse via eligibility; stderr:\n{stderr}",
-    );
-    assert!(
-        !stderr.contains("store estimate"),
-        "no scale estimate should run when external is ineligible; \
-         stderr:\n{stderr}",
-    );
+    let blocks = crate::common::encode_fixture_blocks(&test_nodes(), &test_ways(), &[], None);
+    let order = "its header does not declare the order";
+    let index = "its first data blob has no readable indexdata";
+    for (name, framing, lacks) in [
+        (
+            "unsorted",
+            FixtureFraming::INDEXED.unsorted(),
+            order.to_owned(),
+        ),
+        ("unindexed", FixtureFraming::NON_INDEXED, index.to_owned()),
+        (
+            "neither",
+            FixtureFraming::NON_INDEXED.unsorted(),
+            format!("{order}, and {index}"),
+        ),
+    ] {
+        let input = dir.path().join(format!("{name}.osm.pbf"));
+        let output = dir.path().join(format!("{name}-out.osm.pbf"));
+        crate::common::frame_fixture_blocks(&input, &blocks, framing);
+        let out = run_altw(&input, &output, false, IndexBackend::Auto, false);
+        let stderr = out.stderr_str();
+        assert!(out.status.success(), "{name}: {stderr}");
+        assert!(
+            stderr.lines().any(|line| line.ends_with(&format!(
+                "auto chose the sparse index: the external one needs sorted input with \
+                 indexdata, and {lacks}"
+            ))),
+            "{name}: {stderr}",
+        );
+        assert!(
+            !stderr.contains("store estimate"),
+            "{name}: no scale estimate should run; {stderr}",
+        );
+    }
 }
 
 /// `--index-type external --force` can never take effect: external join
@@ -1745,8 +1759,8 @@ fn both_backends_join_node_ids_at_both_ends_of_i64() {
         assert_eq!(read_node_ids(&output), vec![i64::MIN], "{stderr}");
         if matches!(backend, IndexBackend::Auto) {
             assert!(
-                stderr.contains("auto-selected index type sparse (")
-                    && !stderr.contains("re-routed"),
+                stderr.contains("auto chose the sparse index: ")
+                    && !stderr.contains("auto changed"),
                 "{stderr}"
             );
         }

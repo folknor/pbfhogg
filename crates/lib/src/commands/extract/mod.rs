@@ -1035,7 +1035,7 @@ impl ExtractStats {
         if self.nodes_from_relations > 0 || self.ways_from_relations > 0 {
             writeln!(
                 w,
-                "Extract ({}): {} nodes ({} in bbox, {} from ways, {} from relations), \
+                "Extract ({}): {} nodes ({} in region, {} from ways, {} from relations), \
                  {} ways ({} from relations), {} relations",
                 strategy,
                 total_nodes,
@@ -1049,7 +1049,7 @@ impl ExtractStats {
         } else {
             writeln!(
                 w,
-                "Extract ({}): {} nodes ({} in bbox, {} from ways), {} ways, {} relations",
+                "Extract ({}): {} nodes ({} in region, {} from ways), {} ways, {} relations",
                 strategy,
                 total_nodes,
                 self.nodes_in_region,
@@ -1250,13 +1250,13 @@ fn extract_admitted(
     };
     let result = engine(input, output, region, options, frame_limits, host)?;
     host.invocation
-        .counter("extract_nodes_in_bbox", result.nodes_in_region);
+        .counter("extract_nodes_in_region", result.nodes_in_region);
     host.invocation
         .counter("extract_nodes_from_ways", result.nodes_from_ways);
     host.invocation
         .counter("extract_nodes_from_relations", result.nodes_from_relations);
     host.invocation
-        .counter("extract_ways_written", result.ways_matched);
+        .counter("extract_ways_matched", result.ways_matched);
     host.invocation
         .counter("extract_ways_from_relations", result.ways_from_relations);
     host.invocation

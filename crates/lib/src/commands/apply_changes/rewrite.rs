@@ -160,7 +160,7 @@ fn build_header_bytes(
     // input.
     if !header.is_sorted() {
         return Err(crate::error::new_unsorted(
-            "apply-changes requires a sorted base PBF (Sort.Type_then_ID). \
+            "applying changes requires a sorted base PBF (Sort.Type_then_ID). \
              All nodes must precede all ways, and elements within a kind \
              must be ordered by ID.",
         ));
@@ -298,6 +298,8 @@ fn wire_locations(
 ///   only some of its blobs have it.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob is not what its indexdata claims.
+/// - [`NotIndexable`](crate::ErrorKind::NotIndexable): a blob without indexdata
+///   mixes kinds of element.
 /// - [`VersionRegression`](crate::ErrorKind::VersionRegression): changes go
 ///   back in version, against each other or against the base, and
 ///   [`allow_version_regression`](ApplyChangesOptions::allow_version_regression)
@@ -314,8 +316,7 @@ fn wire_locations(
 ///   declares a file with history. Make a snapshot with
 ///   `pbfhogg::subset::snapshot_at`, at the time that the changes start from.
 /// - [`InvalidData`](crate::ErrorKind::InvalidData): the changes are
-///   malformed, or a blob without indexdata mixes kinds of element. Under
-///   `locations_on_ways` also: a node that a changed way needs lies
+///   malformed. Under `locations_on_ways` also: a node that a changed way needs lies
 ///   outside the world or is in the base at two locations. Or the copied
 ///   blobs claim more elements of one kind than fit a `u64`.
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output is
@@ -786,13 +787,13 @@ pub(crate) fn apply_changes_to(
                 // run_scanner has already dropped its own channels on return.
                 drop(scanner_sender_guard);
             })
-            .map_err(|e| crate::Error::from(e).context("spawn apply-changes scanner"))?;
+            .map_err(|e| crate::Error::from(e).context("spawn the scanner of the base"))?;
         let workers_counters_inner = Arc::clone(&worker_counters);
         let workers_handle = scope
             .spawn(move || {
                 streaming::run_workers(streaming_cfg, streaming_channels, &workers_counters_inner);
             })
-            .map_err(|e| crate::Error::from(e).context("spawn apply-changes worker pool"))?;
+            .map_err(|e| crate::Error::from(e).context("spawn the workers that apply changes"))?;
 
         let drain_stats = drain::run_drain(
             drain_cfg,

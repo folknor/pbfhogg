@@ -1680,19 +1680,48 @@ fn inspect_prints_the_replication_timestamp_as_utc_and_it_round_trips() {
         Some(2000)
     );
 
-    let invocation_scratch = pbfhogg_test_scratch::scratch();
-    let (args, _) = simple(
-        &fx,
-        "cat",
-        &[fx.path(Fixture::Plain)],
-        &[
-            "--output-header",
-            "osmosis_replication_timestamp=10000-01-01T00:00:00Z",
-        ],
-    );
-    CliInvoker::new(&invocation_scratch)
-        .args(&args)
-        .assert_usage("expected UNIX seconds");
+    // A refusal names the field and the value, and says what is wrong with it.
+    let neither = "timestamp must be UNIX seconds or YYYY-MM-DDTHH:MM:SSZ";
+    for (key, value, wrong) in [
+        ("timestamp", "10000-01-01T00:00:00Z", neither),
+        ("timestamp", "yesterday", neither),
+        ("timestamp", "92233720368547758080x", neither),
+        (
+            "timestamp",
+            "2026-13-01T00:00:00Z",
+            "invalid month in timestamp",
+        ),
+        (
+            "timestamp",
+            "9223372036854775808",
+            "timestamp in UNIX seconds does not fit a signed 64-bit integer",
+        ),
+        (
+            "sequence_number",
+            "-9223372036854775809",
+            "sequence number does not fit a signed 64-bit integer",
+        ),
+        (
+            "sequence_number",
+            "92233720368547758080x",
+            "sequence number must be an integer",
+        ),
+    ] {
+        let invocation_scratch = pbfhogg_test_scratch::scratch();
+        let entry = format!("osmosis_replication_{key}={value}");
+        let (args, _) = simple(
+            &fx,
+            "cat",
+            &[fx.path(Fixture::Plain)],
+            &["--output-header", &entry],
+        );
+        CliInvoker::new(&invocation_scratch)
+            .args(&args)
+            .assert_usage(&format!(
+                "invalid osmosis_replication_{key}: '{value}' (nothing after the = omits the \
+                 field): {wrong}"
+            ));
+    }
 }
 
 /// apply-changes drops the base's replication position, and a caller that

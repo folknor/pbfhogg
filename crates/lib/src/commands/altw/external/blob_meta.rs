@@ -62,8 +62,8 @@ impl BlobMeta {
 /// it writes blobs in input order under the input's sorted header, and its
 /// stage 2 merge walk needs each node blob ascending.
 pub(super) const EXTERNAL_ORDER: crate::blob_meta::Order = crate::blob_meta::Order::Required(
-    "altw external: refusing an input whose blob contradicts its Sort.Type_then_ID header, \
-     whose order the external join depends on",
+    "refusing an input whose blob contradicts its Sort.Type_then_ID header, whose order the \
+     external index depends on",
 );
 
 /// Scan all OsmData blob headers once and retain only the metadata ALTW
@@ -217,7 +217,7 @@ pub(super) fn check_range(
     // no index, which the walk's partial-index refusal reaches first.
     if idx.max_id < idx.min_id {
         return Err(crate::error::new_indexdata_mismatch(format!(
-            "altw external: {} blob has reversed indexdata range [min_id={}, max_id={}]",
+            "{} blob has reversed indexdata range [min_id={}, max_id={}]",
             idx.kind.as_str(),
             idx.min_id,
             idx.max_id,
@@ -233,10 +233,10 @@ pub(super) fn check_range(
     };
     if let Err(v) = observed {
         return Err(crate::error::new_unsorted(format!(
-            "altw external: the order check compared {} id {} for this blob with {} id {} \
+            "the order check compared {} id {} for this blob with {} id {} \
              for an earlier one, which has to come first. It goes by the indexdata of a blob \
              that it does not decode. The elements are not in the order that the header declares, or the \
-             indexdata of a blob is wrong, or both. The external join needs \
+             indexdata of a blob is wrong, or both. The external index needs \
              Sort.Type_then_ID input with exact indexdata.",
             idx.kind.as_str(),
             v.first_id,

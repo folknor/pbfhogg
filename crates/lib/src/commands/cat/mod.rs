@@ -353,8 +353,8 @@ fn cat_to<'a, S: Into<InputSource<'a>> + Copy>(
     let _reservation = admit_descriptors(
         new_pins,
         &format!(
-            "cat holds a file descriptor per distinct input for the whole run: {} input \
-             files ({new_pins} distinct paths to pin)",
+            "concatenating holds a file descriptor per distinct input for the whole run: {} \
+             input files ({new_pins} distinct paths to pin)",
             files.len()
         ),
         host,
@@ -438,7 +438,7 @@ pub(super) fn admit_descriptors(
             held,
             extra: crate::tunables::CAT_EXTRA_FDS,
             what: demand,
-            fewer: "cat fewer files per call",
+            fewer: "pass fewer files per call",
         },
         host,
     )

@@ -160,6 +160,6 @@ pub use crate::commands::tags_count::{
 // The report that the command line prints, its keys, and the header read.
 #[doc(hidden)]
 pub use crate::commands::inspect::{
-    BlockDetail, InspectGetKey, InspectHeader, InspectReport, InspectRequest, inspect_get,
-    inspect_header, inspect_report,
+    BlockDetail, InspectGetKey, InspectHeader, InspectReport, InspectRequest, InspectValue,
+    inspect_get, inspect_header, inspect_report,
 };

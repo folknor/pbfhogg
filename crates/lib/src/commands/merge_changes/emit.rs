@@ -71,7 +71,7 @@ pub(crate) struct ElementBuf {
 }
 
 impl ElementBuf {
-    /// `owner` names the command in the internal error for a child with no
+    /// `owner` names the operation in the internal error for a child with no
     /// open object.
     pub(crate) fn new(owner: &'static str) -> Self {
         Self {
@@ -277,12 +277,12 @@ impl<'w> ByteSink<'w> {
             count,
             index: None,
             keep: None,
-            element: ElementBuf::new("merge-changes"),
+            element: ElementBuf::new("merging changes"),
         }
     }
 
     /// A sink that writes only the changes `keep` admits, in input order;
-    /// every change is checked first. `owner` names the command in refusals.
+    /// every change is checked first. `owner` names the operation in refusals.
     pub(super) fn filtered(
         writer: &'w mut OscWriter,
         open_action: &'w mut Option<Action>,

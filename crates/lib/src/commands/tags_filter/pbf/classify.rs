@@ -211,7 +211,7 @@ fn classify_dense<'b>(
 
 fn dense_sid(value: u64) -> Result<u32> {
     u32::try_from(value)
-        .map_err(|_| Error::internal("tags-filter: a validated dense tag SID exceeds uint32"))
+        .map_err(|_| Error::internal("filtering by tags: a validated dense tag SID exceeds uint32"))
 }
 
 #[cfg(test)]

@@ -207,7 +207,6 @@ impl CompactDiffOverlay {
             return Ok(());
         };
         Err(crate::error::new_version_regression(
-            "OSC change overlay",
             kind,
             id,
             incoming_version,

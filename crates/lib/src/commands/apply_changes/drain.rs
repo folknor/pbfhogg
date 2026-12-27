@@ -657,7 +657,7 @@ fn check_output_order(
 #[cold]
 fn out_of_order(base: &Path, what: std::fmt::Arguments<'_>) -> Error {
     crate::error::new_unsorted(format!(
-        "apply-changes: refusing to write an unsorted PBF under a Sort.Type_then_ID \
+        "refusing to write an unsorted PBF under a Sort.Type_then_ID \
          header - {what}. The blobs of the base are not in the order its header \
          declares, or the indexdata of one is wrong."
     ))

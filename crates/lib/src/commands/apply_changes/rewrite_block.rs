@@ -633,7 +633,7 @@ impl<'a> Batch<'a> {
             > self.sure_payload
         {
             return Err(crate::Error::internal(
-                "apply-changes: original rewrite could exceed the blob limits",
+                "applying changes: original rewrite could exceed the blob limits",
             ));
         }
         self.previous_bytes = bytes;
@@ -647,7 +647,7 @@ impl<'a> Batch<'a> {
         for op in &self.ops {
             if bb.content_over_payload_limit() {
                 return Err(crate::Error::internal(
-                    "apply-changes: compact rewrite batch exceeded the payload limit",
+                    "applying changes: compact rewrite batch exceeded the payload limit",
                 ));
             }
             write_op(op, bb, &mut NoMidBatchFlush, cx)?;
@@ -728,7 +728,7 @@ struct NoMidBatchFlush;
 impl BlockSink for NoMidBatchFlush {
     fn flush(&mut self, _: &mut BlockBuilder) -> Result<()> {
         Err(crate::Error::internal(
-            "apply-changes: compact rewrite batch unexpectedly needed a split",
+            "applying changes: compact rewrite batch unexpectedly needed a split",
         ))
     }
 }

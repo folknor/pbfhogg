@@ -5,8 +5,9 @@
 A program can now say in `Cargo.toml` which part of the library it needs, and the
 operations behind nearly all commands are a documented library API. Who has to act:
 
-- Scripts that read the numbers of blobs from `inspect` or `check --index`, that
-  read the summary of `diff`, `apply-changes` or `add-locations-to-ways`, or
+- Scripts that read the numbers or sizes of blobs from `inspect` or `check --index`,
+  that read the summary of `diff`, `apply-changes`, `add-locations-to-ways` or
+  `extract`, or
   that check the `schema_version` of `inspect --json`, whoever keeps digests of
   `digest --form full` to compare with later, and config files of
   `extract --config` with keys that pbfhogg does not know. The command line has
@@ -30,6 +31,12 @@ Geocode indexes built with 0.7 can still be read.
 - `inspect --json` is `schema_version` 6: the block numbers in `blocks_detail` and
   `ordering.segments_head` are the place of the block in the file, the header being
   0. They counted only data blobs. The text report has the same numbers.
+  `compressed_bytes`, which was the size of whole frames in `blocks` and of the bodies
+  in `blocks_detail`, is `frame_bytes` in the first and `body_bytes` in the second.
+- The text report of `inspect` calls blobs with nodes `Nodes`, not `DenseNodes`, since
+  they need not be dense, and sizes `in the file` and `Body`, not compressed.
+- The summary of `extract` says `in region` where it said `in bbox`, also for a
+  polygon.
 - `check --index` numbers a blob in the same way, in its report and in `--json`,
   as `check --ids` and error messages do.
 - `extract --config` refuses a key that it does not know, in the config or in one of
@@ -181,6 +188,10 @@ Geocode indexes built with 0.7 can still be read.
   `MissingIndexdata`.
 - A way that has nodes and no locations in a file that declares them (`LocationsOnWays`) is the new
   `ErrorKind::UnlocatedWay` where an operation refuses it. It was `InvalidData`.
+- `apply_changes` refuses a blob of the base that mixes kinds of element as
+  `NotIndexable` too, and the command says how to go on. It was `InvalidData`.
+- `ErrorKind::VersionRegression` has no field `consumer`. A `match` that names it has
+  to drop it.
 - `ErrorKind::SparseExportOverBudget` has a field `history`, which says whether the
   input declares history. A `match` that takes the variant apart needs `..` or the field.
 - Converted to a `std::io::Error`, every fault of a file is `InvalidData`, but for a
@@ -523,8 +534,24 @@ In `geojson`:
   only some of them have. `check` could say that it had stopped for the second, and
   nothing of the first.
 
+- `inspect --show` prints the coordinates of a node exactly as the file holds them,
+  with nine decimals where seven are not enough. It rounded them to seven.
+- A wrong `--output-header osmosis_replication_timestamp=` is refused for what is wrong
+  with it, such as month 13, as `time-filter` does. A number of seconds, or a
+  sequence number, too large for 64 bits is refused as that. It was said not to be
+  a number.
+- `inspect --direct-io` says that the scan of the blob headers did not use direct
+  I/O only where that scan gave the report or the value. It said so also before it
+  read the file directly.
+
 ### Changed
 
+- Errors and notes of the library name no command and no flag of the command line,
+  and so read differently in many places. The commands add their advice as before.
+  The kinds of the errors are the same but for those under Breaking.
+- When `add-locations-to-ways` chooses the index by itself and the external one
+  is not possible, it says what the input lacks for it. It no longer says that a
+  file is sorted where only the header says so.
 - Indexdata that no blob can be right for counts as none: a claim of no elements, of
   one element with two IDs, or of more elements than a blob can have bytes. With
   such a claim a blob could be copied or skipped with no sign that its indexdata

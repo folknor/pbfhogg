@@ -226,7 +226,7 @@ impl Ledger {
             let mut state = self.sync.lock();
             if state.stopped {
                 return Err(crate::Error::internal(
-                    "merge-changes stopped after an earlier failure",
+                    "merging changes stopped after an earlier failure",
                 ));
             }
             if cancel.is_cancelled() {
@@ -409,13 +409,13 @@ where
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.ledger.halted() {
                 return Err(crate::Error::internal(
-                    "merge-changes stopped after an earlier failure",
+                    "merging changes stopped after an earlier failure",
                 ));
             }
             (self.encode)(&batch, path)
         }))
         .unwrap_or_else(|payload| {
-            Err(crate::error::panic_error("merge-changes worker", payload)
+            Err(crate::error::panic_error("change merge worker", payload)
                 .context(format!("while merging {}", path.display())))
         });
         drop(tx.send(Msg::Member {
@@ -516,7 +516,7 @@ where
                     })
                     .map(drop)
                     .map_err(|e| {
-                        crate::Error::from(e).context("failed to spawn a merge-changes reader")
+                        crate::Error::from(e).context("failed to spawn a change merge reader")
                     })
             };
             Coordinator::new(plan, scratch, ledger_ref, out).run(&rx, spawn_reader)
@@ -557,7 +557,7 @@ where
                     })
                     .map(drop)
                     .map_err(|e| {
-                        crate::Error::from(e).context("failed to spawn a merge-changes reader")
+                        crate::Error::from(e).context("failed to spawn a change merge reader")
                     })
             };
             collect_results(plan, ledger_ref, &rx, spawn_reader)
@@ -592,7 +592,7 @@ fn collect_results<T>(
     let mut batches_total = 0usize;
     let protocol = |input: usize| {
         crate::Error::internal(format!(
-            "merge-changes input {input} answered out of protocol"
+            "merging changes: input {input} answered out of protocol"
         ))
     };
     let mut failure: Option<Failure> = None;
@@ -662,7 +662,7 @@ fn collect_results<T>(
             } => Failure::note(&mut failure, input, sealed, error),
             Msg::Wake => {
                 return Err(crate::Error::internal(
-                    "merge-changes: recv returned a wake",
+                    "merging changes: recv returned a wake",
                 ));
             }
         }
@@ -770,7 +770,7 @@ fn read_input<'s, T, E>(
         Err(payload) => Msg::ReaderFailed {
             input,
             sealed,
-            error: crate::error::panic_error("merge-changes reader", payload)
+            error: crate::error::panic_error("change merge reader", payload)
                 .context(format!("while reading {}", path.display())),
         },
     };
@@ -900,7 +900,7 @@ impl<'a, 'p, T: Tally> Coordinator<'a, 'p, T> {
                     let beyond = state.batches.is_some_and(|b| seq >= b);
                     if seq < state.next || beyond || state.waiting.contains_key(&seq) {
                         return Err(crate::Error::internal(format!(
-                            "merge-changes received batch {seq} of input {input} out of protocol"
+                            "merging changes: received batch {seq} of input {input} out of protocol"
                         )));
                     }
                     state.waiting.insert(seq, (bytes, changes, credit));
@@ -929,7 +929,7 @@ impl<'a, 'p, T: Tally> Coordinator<'a, 'p, T> {
                             .is_some_and(|&s| s >= batches);
                     if inconsistent {
                         return Err(crate::Error::internal(format!(
-                            "merge-changes input {input} reported an inconsistent batch count"
+                            "merging changes: input {input} reported an inconsistent batch count"
                         )));
                     }
                     state.batches = Some(batches);
@@ -950,7 +950,7 @@ impl<'a, 'p, T: Tally> Coordinator<'a, 'p, T> {
                 } => Failure::note(&mut failure, input, sealed, error),
                 Msg::Wake => {
                     return Err(crate::Error::internal(
-                        "merge-changes: recv returned a wake",
+                        "merging changes: recv returned a wake",
                     ));
                 }
             }
@@ -998,7 +998,9 @@ impl<'a, 'p, T: Tally> Coordinator<'a, 'p, T> {
         }
         if let Sink::Spill(..) = state.sink {
             let Sink::Spill(path, file) = std::mem::replace(&mut state.sink, Sink::Pending) else {
-                return Err(crate::Error::internal("merge-changes spill state changed"));
+                return Err(crate::Error::internal(
+                    "merging changes: spill state changed",
+                ));
             };
             file.into_inner()
                 .map_err(|e| spill_err(&path, e.into_error()))?;
@@ -1041,7 +1043,7 @@ impl<'a, 'p, T: Tally> Coordinator<'a, 'p, T> {
                 }
                 Sink::Pending | Sink::Closed(_) => {
                     return Err(crate::Error::internal(
-                        "merge-changes member for an input with no open spill file",
+                        "merging changes: member for an input with no open spill file",
                     ));
                 }
             }
@@ -1153,7 +1155,7 @@ impl Failure {
 fn spill_scratch(scratch: Option<&RunScratch>, input: usize) -> crate::Result<&RunScratch> {
     scratch.ok_or_else(|| {
         crate::Error::internal(format!(
-            "merge-changes input {input} spilled on a run given no scratch directory"
+            "merging changes: input {input} spilled on a run given no scratch directory"
         ))
     })
 }
@@ -1162,7 +1164,7 @@ fn spill_scratch(scratch: Option<&RunScratch>, input: usize) -> crate::Result<&R
 const SPILL_CHUNK: usize = 1024 * 1024;
 
 fn spill_err(path: &ScratchPath, e: io::Error) -> crate::Error {
-    crate::Error::from(e).context(format!("merge-changes spill file {}", path.display()))
+    crate::Error::from(e).context(format!("merging changes: spill file {}", path.display()))
 }
 
 /// Receive one message, running queued pool jobs while waiting when the
@@ -1177,7 +1179,7 @@ fn spill_err(path: &ScratchPath, e: io::Error) -> crate::Error {
 /// `Wake` that ends the block, after which `yield_now` finds it. Results,
 /// reader messages and disconnect arrive on the channel themselves.
 fn recv<T>(rx: &Receiver<Msg<T>>, executor: crate::host::ExecutorRef<'_>) -> crate::Result<Msg<T>> {
-    let lost = || crate::Error::internal("merge-changes workers exited without a result");
+    let lost = || crate::Error::internal("merging changes: workers exited without a result");
     // loop-ends: runs pending pool jobs while empty, then blocks in recv;
     // every encode spawn is followed by a Wake, so the block always ends
     loop {

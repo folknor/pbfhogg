@@ -38,7 +38,7 @@ impl RawInput {
         let raw_header = self.frames.header_bytes();
         assert_eq!(raw_header.len(), header.header_len);
         let header_len = u32::try_from(header.header_len)
-            .map_err(|_| crate::Error::internal("cat frame header exceeds u32"))?;
+            .map_err(|_| crate::Error::internal("a concatenated frame header exceeds u32"))?;
         let mut frame = Vec::with_capacity(header.payload_offset() + header.data_size);
         frame.extend_from_slice(&header_len.to_be_bytes());
         frame.extend_from_slice(raw_header);

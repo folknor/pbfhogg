@@ -1094,8 +1094,8 @@ mod tests {
     fn the_loss_warning_names_locations_on_ways_exactly() {
         let line = |list: &str| {
             format!(
-                "Warning: the input declares {list}, which the output does not declare: this \
-                 command does not keep it on every way it writes, or cannot vouch for it in \
+                "Warning: the input declares {list}, which the output does not declare: the \
+                 operation does not keep it on every way it writes, or cannot vouch for it in \
                  the output"
             )
         };

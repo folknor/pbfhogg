@@ -65,7 +65,7 @@ use crate::read::wire::{NO_NODE_ID, NO_NODE_LAT, NO_NODE_LON, NO_REL_ID, NO_WAY_
 /// output that claims to be renumbered.
 fn unpacked_field_error(message: &str, field: &str) -> Error {
     Error::invalid_data(format!(
-        "renumber: {message}.{field} is written in the unpacked wire form \
+        "renumbering: {message}.{field} is written in the unpacked wire form \
          (individually tagged varints). That encoding is spec-legal but the \
          renumber wire-splice rewriter can only patch the length-delimited \
          packed form. Re-encoding the input through a full decode writes the \
@@ -94,7 +94,7 @@ fn unpacked_field_error(message: &str, field: &str) -> Error {
 /// concatenation.
 fn repeated_field_error(message: &str, field: &str) -> Error {
     Error::invalid_data(format!(
-        "renumber: {message}.{field} appears twice with data; packed field split \
+        "renumbering: {message}.{field} appears twice with data; packed field split \
          across segments. Protobuf concatenates such segments, which a byte-level \
          splice cannot express as one contiguous range - the earlier segment would \
          be copied through unrenumbered."
@@ -110,7 +110,7 @@ fn repeated_field_error(message: &str, field: &str) -> Error {
 /// (`read::wire::take_string_table`).
 fn repeated_message_field_error(message: &str, field: &str) -> Error {
     Error::invalid_data(format!(
-        "renumber: {message} carries {field} more than once. Protobuf merges or \
+        "renumbering: {message} carries {field} more than once. Protobuf merges or \
          overrides repeated occurrences, which the wire-splice rewriter does not \
          reproduce."
     ))
@@ -128,8 +128,8 @@ fn foreign_kind_error(rewriting: &str, field: u32) -> Error {
         _ => "Relation",
     };
     Error::invalid_data(format!(
-        "renumber: a {rewriting} blob's PrimitiveGroup also carries {found} \
-         elements. A group must hold one element kind; renumber cannot rewrite \
+        "renumbering: a {rewriting} blob's PrimitiveGroup also carries {found} \
+         elements. A group must hold one element kind; renumbering cannot rewrite \
          a mixed group without dropping or mis-numbering part of it."
     ))
 }
@@ -142,7 +142,7 @@ pub(super) fn order_error(kind: &str, prev: i64, id: i64) -> Error {
         "comes after a larger id"
     };
     let text = format!(
-        "renumber requires {kind} ids to strictly increase in file order, in \
+        "renumbering requires {kind} ids to strictly increase in file order, in \
          canonical id order (0, then -1, -2, ..., then 1, 2, ...), but {kind} {id} \
          {what} ({kind} {prev} precedes it). New ids are assigned by position and \
          references resolved by rank, which agree only on sorted, duplicate-free \
@@ -179,14 +179,14 @@ pub(super) fn offset_id(start: i64, rank: u64) -> crate::Result<i64> {
         })
         .ok_or_else(|| {
             Error::invalid_data(format!(
-                "renumber: new id {rank} past start {start} leaves the 64-bit id range"
+                "renumbering: new id {rank} past start {start} leaves the 64-bit id range"
             ))
         })
 }
 
 fn inc(n: u64) -> crate::Result<u64> {
     n.checked_add(1)
-        .ok_or_else(|| Error::invalid_data("renumber: element count overflow"))
+        .ok_or_else(|| Error::invalid_data("renumbering: element count overflow"))
 }
 
 /// One element kind's old-to-new ID mapping, for resolving references.
@@ -257,13 +257,13 @@ impl<'a> IdSpace<'a> {
     fn orphan(&self, old_id: i64) -> crate::Result<i64> {
         let absent_before = crate::osm_id::osm_id_ordinal(old_id)
             .checked_sub(self.set.canonical_rank(old_id))
-            .ok_or_else(|| Error::internal("renumber: a rank exceeds its id's ordinal"))?;
+            .ok_or_else(|| Error::internal("renumbering: a rank exceeds its id's ordinal"))?;
         let ordinal = if absent_before < self.live_first {
             Some(absent_before)
         } else {
             absent_before.checked_add(self.count)
         }
-        .ok_or_else(|| Error::internal("renumber: an orphan ordinal overflows"))?;
+        .ok_or_else(|| Error::internal("renumbering: an orphan ordinal overflows"))?;
         Ok(crate::osm_id::osm_id_from_ordinal(ordinal))
     }
 }
@@ -280,7 +280,7 @@ fn count_varints_strict(data: &[u8]) -> crate::Result<usize> {
         cursor.read_varint().map_err(wire_err)?;
         count = count
             .checked_add(1)
-            .ok_or_else(|| Error::invalid_data("renumber: varint count overflow"))?;
+            .ok_or_else(|| Error::invalid_data("renumbering: varint count overflow"))?;
     }
     Ok(count)
 }
@@ -454,10 +454,9 @@ fn node_group(group: &[u8]) -> crate::Result<NodeGroup<'_>> {
     }
     match (dense, plain) {
         (Some(_), true) => Err(Error::invalid_data(
-            "renumber: a node blob's PrimitiveGroup carries both plain Node and \
-             DenseNodes elements. A group must hold one node encoding; such a \
-             block carries no indexdata, and `cat` rebuilds it into single-kind \
-             groups.",
+            "renumbering: a node blob's PrimitiveGroup carries both plain Node and \
+             DenseNodes elements. A group must hold one node encoding; encoding \
+             the elements of the blob anew separates them.",
         )),
         (Some(d), false) => Ok(NodeGroup::Dense(d)),
         (None, true) => Ok(NodeGroup::Plain),
@@ -475,7 +474,7 @@ fn malformed_element_field(field: u32) -> Error {
         _ => "relations",
     };
     Error::invalid_data(format!(
-        "renumber: PrimitiveGroup.{name} is not a length-delimited message"
+        "renumbering: PrimitiveGroup.{name} is not a length-delimited message"
     ))
 }
 
@@ -562,7 +561,7 @@ fn reframe_plain_node(
                 }
             }
             (1, _) => {
-                return Err(Error::invalid_data("renumber: Node.id is not a varint"));
+                return Err(Error::invalid_data("renumbering: Node.id is not a varint"));
             }
             _ => {
                 cursor.read_raw_field(wire_type).map_err(wire_err)?;
@@ -699,7 +698,7 @@ pub(super) fn reframe_dense_with_new_ids(
         }
         *assigned = assigned
             .checked_add(group_count)
-            .ok_or_else(|| Error::invalid_data("renumber: node count overflow"))?;
+            .ok_or_else(|| Error::invalid_data("renumbering: node count overflow"))?;
 
         // On Germany the nested assembly costs about 61 ms at pass 1's
         // observed core rate, including the required final block copy.
@@ -780,7 +779,7 @@ pub(super) fn reframe_ways_with_new_ids(
                     )?;
                     orphans = orphans
                         .checked_add(way_orphans)
-                        .ok_or_else(|| Error::invalid_data("renumber: orphan count overflow"))?;
+                        .ok_or_else(|| Error::invalid_data("renumbering: orphan count overflow"))?;
                     protohoggr::encode_bytes_field_always(&mut s.group, 3, &s.element);
                     total = inc(total)?;
                 }
@@ -930,7 +929,7 @@ fn zero_refs_range(
     while let Some((field, wire_type)) = cursor.read_tag().map_err(wire_err)? {
         if field == 8 && wire_type != WIRE_LEN {
             return Err(Error::invalid_data(
-                "renumber: Way.refs is neither packed nor a varint",
+                "renumbering: Way.refs is neither packed nor a varint",
             ));
         }
         cursor.skip_field(wire_type).map_err(wire_err)?;
@@ -1035,7 +1034,7 @@ pub(super) fn reframe_relations_with_new_ids(
                         reframe_relation(rel_bytes, ids, &mut span, &mut s.packed, &mut s.element)?;
                     orphans = orphans
                         .checked_add(rel_orphans)
-                        .ok_or_else(|| Error::invalid_data("renumber: orphan count overflow"))?;
+                        .ok_or_else(|| Error::invalid_data("renumbering: orphan count overflow"))?;
                     new_range = Some(match new_range {
                         None => (new_id, new_id),
                         Some((lo, hi)) => (lo.min(new_id), hi.max(new_id)),
@@ -1135,7 +1134,7 @@ fn reframe_relation(
     // same field this loop does, so a miss is a bug rather than input.
     let new_rel_id = ids.relations.live(old_rel_id)?.ok_or_else(|| {
         Error::internal(format!(
-            "renumber: relation {old_rel_id} was not collected by the R1 pass"
+            "renumbering: relation {old_rel_id} was not collected by the R1 pass"
         ))
     })?;
 

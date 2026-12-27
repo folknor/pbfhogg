@@ -9,8 +9,11 @@
 //!
 //! Every string literal token under `crates/lib/src/`, outside comments,
 //! attributes and test-only code, is decoded and checked for `pbfhogg
-//! <word>` independently of the current command names, and for any
-//! long-flag shape `--word`.
+//! <word>` independently of the current command names, for any
+//! long-flag shape `--word`, and for the names of commands that are no
+//! ordinary words, whatever stands before them. A command named by a plain
+//! verb ("run cat first") is left to review: the library sorts and extracts
+//! as well.
 //!
 //! Test-only means gated by an attribute whose cfg predicate *requires*
 //! `test` (`#[test]`, `#[cfg(test)]`, `#[cfg(all(test, ..))]`; never
@@ -33,14 +36,34 @@ use crate::lex::{Kind, Source};
 
 const TREE: &str = "crates/lib/src/";
 
-/// Long-flag shapes in library literals that are not the CLI's flags. Each
-/// entry is (path suffix under `crates/lib/src/`, phrase containing the
-/// flag, why); an occurrence is allowed only where the phrase covers it.
-const ALLOWED: &[(&str, &str, &str)] = &[(
-    "commands/time_filter/mod.rs",
-    "osmium --drop-metadata",
-    "names a flag of osmium, another tool, as the provenance of stripped metadata",
-)];
+/// Flags and command names that library literals may have. Each
+/// entry is (path suffix under `crates/lib/src/`, phrase containing it,
+/// why); an occurrence is allowed only where the phrase covers it.
+const ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "commands/altw/mod.rs",
+        "add-locations-to-ways: counted ",
+        "the summary that the hidden write_summary prints for the command",
+    ),
+    (
+        "commands/time_filter/mod.rs",
+        "time-filter: {} versions scanned",
+        "the summary that the hidden write_summary prints for the command",
+    ),
+];
+
+/// Names that nothing but a command has, and words that only one says of itself.
+const COMMAND_WORDS: &[&str] = &[
+    "add-locations-to-ways",
+    "apply-changes",
+    "build-geocode-index",
+    "merge-changes",
+    "tags-count",
+    "tags-filter",
+    "time-filter",
+    "this command",
+    "This command",
+];
 
 /// Diagnostic prose naming the program, rather than an invocation. Keep
 /// the whole grammatical phrase here, never a bare word that could become a
@@ -82,7 +105,7 @@ pub fn errors(corpus: &Corpus) -> Vec<String> {
             if let Some(name) = names_subcommand(&text) {
                 problems.push(format!("{at}: names `pbfhogg {name}`"));
             }
-            for (range, flag) in long_flags(&text) {
+            for (range, flag) in long_flags(&text).into_iter().chain(command_words(&text)) {
                 match allowed_at(path, &text, &range) {
                     Some(i) => used[i] = true,
                     None => problems.push(format!("{at}: names `{flag}`")),
@@ -390,7 +413,21 @@ pub fn long_flags(text: &str) -> Vec<(Range<usize>, String)> {
     out
 }
 
-/// Whether the flag occurrence at `range` lies inside an allowed phrase.
+/// Every one of [`COMMAND_WORDS`] in `text` that is not part of a longer word,
+/// with its byte range.
+fn command_words(text: &str) -> Vec<(Range<usize>, String)> {
+    let part = |c: char| is_ident(c) || c == '-';
+    COMMAND_WORDS
+        .iter()
+        .flat_map(|word| text.match_indices(word))
+        .map(|(at, word)| (at..at + word.len(), word.to_owned()))
+        .filter(|(range, _)| {
+            !text[..range.start].ends_with(part) && !text[range.end..].starts_with(part)
+        })
+        .collect()
+}
+
+/// Whether the occurrence at `range` lies inside an allowed phrase.
 fn allowed_at(path: &str, text: &str, range: &Range<usize>) -> Option<usize> {
     ALLOWED.iter().position(|(suffix, phrase, _)| {
         path.ends_with(suffix)
@@ -402,7 +439,7 @@ fn allowed_at(path: &str, text: &str, range: &Range<usize>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_at, literals, long_flags, names_subcommand};
+    use super::{allowed_at, command_words, literals, long_flags, names_subcommand};
     use crate::lex::Source;
 
     fn texts(src: &str) -> Vec<String> {
@@ -484,13 +521,18 @@ mod tests {
         assert_eq!(names_subcommand("pbfhogg catalogue"), Some("catalogue"));
         // The allow-list covers its own occurrence, not the whole literal.
         let path = "crates/lib/src/commands/time_filter/mod.rs";
-        let text = "stripped (osmium --drop-metadata); pass --force";
+        let text = "time-filter: {} versions scanned; run time-filter with --force";
         let flagged: Vec<String> = long_flags(text)
             .into_iter()
+            .chain(command_words(text))
             .filter(|(range, _)| allowed_at(path, text, range).is_none())
             .map(|(_, f)| f)
             .collect();
-        assert_eq!(flagged, ["--force"]);
+        assert_eq!(flagged, ["--force", "time-filter"]);
+        let words = |text| command_words(text).len();
+        assert_eq!(words("apply-changes base merge: `merge-changes`"), 2);
+        assert_eq!(words("this command keeps it"), 1);
+        assert_eq!(words("time-filtered, run-time-filter, my_tags-filter"), 0);
     }
 
     #[test]

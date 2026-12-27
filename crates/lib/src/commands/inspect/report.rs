@@ -59,7 +59,7 @@ pub(super) type Sort = Option<BlobRunKind>;
 
 fn label(sort: Sort) -> &'static str {
     match sort {
-        Some(BlobRunKind::Nodes) => "DenseNodes:",
+        Some(BlobRunKind::Nodes) => "Nodes:",
         Some(BlobRunKind::Ways) => "Ways:",
         Some(BlobRunKind::Relations) => "Relations:",
         Some(BlobRunKind::Mixed) => "Mixed:",
@@ -154,6 +154,13 @@ impl InspectReport {
             request,
             answer: Answer::Decoded(Box::new(summary)),
         }
+    }
+
+    /// Whether the answer came from the walk over the headers of the blobs, which
+    /// decodes no data blob.
+    #[must_use]
+    pub fn from_blob_indexes(&self) -> bool {
+        matches!(self.answer, Answer::Claims(_))
     }
 
     pub(super) fn view(&self) -> View<'_> {
@@ -448,7 +455,7 @@ fn write_blocks_summary(out: &mut impl Write, view: &View<'_>) -> io::Result<()>
         if totals.blobs > 0 {
             writeln!(
                 out,
-                "  {:13}{:>6}  ({} compressed)",
+                "  {:13}{:>6}  ({} in the file)",
                 label(*sort),
                 totals.blobs,
                 format_size(totals.frame_bytes)
@@ -512,7 +519,7 @@ fn write_ordering(out: &mut impl Write, order: &BlobOrder) -> io::Result<()> {
 }
 
 /// Write per-type distribution stats (min/max/median/p99) for block
-/// element counts and compressed sizes.
+/// element counts and the sizes of the bodies.
 fn write_block_distribution(out: &mut impl Write, rows: &[Row]) -> io::Result<()> {
     writeln!(out, "Block distribution:")?;
     for sort in SORTS {
@@ -526,8 +533,8 @@ fn write_block_distribution(out: &mut impl Write, rows: &[Row]) -> io::Result<()
         sizes.sort_unstable();
 
         writeln!(out, "  {}", label(sort))?;
-        write_distribution_line(out, "    elements/block:", &elements, false)?;
-        write_distribution_line(out, "    bytes/block:   ", &sizes, true)?;
+        write_distribution_line(out, "    elements/block:  ", &elements, false)?;
+        write_distribution_line(out, "    body bytes/block:", &sizes, true)?;
     }
     Ok(())
 }
@@ -578,7 +585,7 @@ fn write_table_head(out: &mut impl Write, with_raw: bool, more: &str) -> io::Res
     write!(
         out,
         "{:>6}  {:12}{:>8}  {:>10}",
-        "Block", "Type", "Elements", "Compressed"
+        "Block", "Type", "Elements", "Body"
     )?;
     if with_raw {
         write!(out, "  {:>10}", "Raw")?;

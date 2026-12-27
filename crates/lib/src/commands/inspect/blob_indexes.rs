@@ -16,9 +16,6 @@ pub struct SummarizeBlobIndexesOptions {
     /// Give the claims of each blob, in [`BlobIndexSummary::blob_list`]. The list
     /// takes memory for every blob with data.
     pub list_blobs: bool,
-    /// Reads no element data, and the headers of the blobs are read buffered.
-    #[doc(hidden)]
-    pub direct_reads: bool,
 }
 
 /// The IDs that blobs claim to hold, for one kind of element.
@@ -254,7 +251,7 @@ impl Accum {
 /// cold-cache planet runs (21 s / 36 GB read before the migration on a
 /// half-cached planet).
 ///
-/// Direct reads are deliberately not used: the buffered walker has read-ahead
+/// There are deliberately no direct reads: the buffered walker has read-ahead
 /// advice off, and helpers that a direct walker does not have.
 ///
 /// Counts whose sum overflows refuse the file only once the walk has seen that
@@ -291,20 +288,6 @@ pub(super) fn walk_claims(
                     let block = decode_blob_to_headerblock(data)
                         .map_err(|e| walker.locate_meta(&header, e))?;
                     file_header = Some(block);
-                    // Only once the header has decoded, so the note never
-                    // precedes a refusal of the file itself.
-                    if options.direct_reads {
-                        crate::host::diag!(
-                            host.diagnostics,
-                            Note,
-                            "inspect.direct_io_ignored",
-                            "direct I/O is not used on the index-only fast path, \
-                         which reads blob headers buffered, with read-ahead advice \
-                         off and helper threads reading the next headers ahead. \
-                         If any blob lacks indexdata this scan falls back to full \
-                         decode and uses direct I/O there."
-                        );
-                    }
                 }
                 BlobKind::OsmData => {
                     let Some(index) = header.index else {

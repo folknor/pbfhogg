@@ -549,7 +549,7 @@ fn select_blob(
         (Some((_, false)), _) => Tail::Deleted,
         (Some((_, true)), ending) => Tail::Visible(ending.unwrap_or_else(|| {
             Err(crate::Error::internal(
-                "history time-filter: a visible candidate produced no ending",
+                "snapshot of a history: a visible candidate produced no ending",
             ))
         })),
     };
@@ -578,7 +578,7 @@ fn project_records(buffer: BlockBuffer<'_>) -> Result<(Records, ValidatedBlock<'
     let (records, validated) = buffer.project(|fields, _| Records::new(fields.date_granularity))?;
     if records.records.len() as u64 != validated.scan().element_count {
         return Err(crate::Error::internal(
-            "time-filter: projected record count disagrees with validated block",
+            "snapshot: projected record count disagrees with validated block",
         ));
     }
     Ok((records, validated))
@@ -749,7 +749,7 @@ impl Stitch<'_> {
             ) => ending.map_err(|e| locate_at(e, &self.source, at))?,
             (_, true) => {
                 return Err(crate::Error::internal(
-                    "time-filter: a visible candidate without its blob's ending",
+                    "snapshot: a visible candidate without its blob's ending",
                 ));
             }
         };
@@ -1298,9 +1298,8 @@ fn order_violation(kind: ElementKind, id: i64, previous: OrderKey) -> crate::Err
     let previous_kind =
         ElementKind::from_ordinal(previous.0).map_or("unknown", ElementKind::as_str);
     crate::error::new_unsorted(format!(
-        "time-filter: {kind} {id} follows {previous_kind} {}, out of the Sort.Type_then_ID \
-         order the input's header declares; time-filter groups each object's versions by \
-         that order",
+        "{kind} {id} follows {previous_kind} {}, out of the Sort.Type_then_ID order the \
+         input's header declares, by which each object's versions are grouped",
         crate::osm_id::osm_id_from_key(previous.1)
     ))
 }
@@ -1310,7 +1309,7 @@ fn order_violation(kind: ElementKind, id: i64, previous: OrderKey) -> crate::Err
 #[cold]
 fn snapshot_duplicate(kind: ElementKind, id: i64) -> crate::Error {
     crate::Error::invalid_data(format!(
-        "time-filter: {kind} {id} appears more than once in an input whose header does not \
+        "{kind} {id} appears more than once in an input whose header does not \
          declare HistoricalInformation; the snapshot path writes every occurrence, so it \
          cannot pick the version at the cutoff. A history file must declare the feature."
     ))
@@ -1329,7 +1328,7 @@ fn version_violation(
     let show =
         |v: Option<i32>| v.map_or_else(|| "no version".to_owned(), |v| format!("version {v}"));
     crate::Error::invalid_data(format!(
-        "time-filter: {kind} {id} has {} after {} in a history input; its versions must be \
+        "{kind} {id} has {} after {} in a history input; its versions must be \
          strictly ascending for the version at the cutoff to be the last one at or before it",
         show(next),
         show(previous)
@@ -1368,17 +1367,12 @@ fn claim_seconds(claim: Option<crate::Result<i64>>) -> Option<crate::Result<i64>
 fn require_timestamp(ts: Option<crate::Result<i64>>, kind: &str, id: i64) -> crate::Result<i64> {
     let ts = ts
         .transpose()
-        .map_err(|err| err.context(format!("time-filter: {kind} {id}")))?;
+        .map_err(|err| err.context(format!("{kind} {id}")))?;
     ts.ok_or_else(|| {
         crate::Error::invalid_data(format!(
-            "time-filter: {kind} {id} carries no timestamp. Filtering by time needs one, and \
-             treating an absent timestamp as the Unix epoch would place every such element at \
-             or below any cutoff - so the command would keep the entire input, write it out \
-             unchanged, and report success having filtered nothing. Either the input has had \
-             its metadata stripped (osmium --drop-metadata and several pbfhogg write paths do \
-             this), or the element is a dense node with no version and timestamp 0, which the \
-             format cannot tell apart from a node written without metadata; re-run \
-             time-filter against an input whose elements carry their timestamps."
+            "{kind} {id} carries no timestamp. A snapshot at a cutoff in time needs one on \
+             every element. It may have been left out or stripped by what wrote the input, \
+             and in a dense node without a version, timestamp 0 cannot be told from none"
         ))
     })
 }
@@ -1410,11 +1404,18 @@ mod tests {
             assert_eq!(parse_cutoff(text).unwrap(), seconds, "{text}");
         }
         let neither = "timestamp must be UNIX seconds or YYYY-MM-DDTHH:MM:SSZ";
+        let too_large = "timestamp in UNIX seconds does not fit a signed 64-bit integer";
         for (text, wrong) in [
             ("", neither),
             ("yesterday", neither),
-            ("9223372036854775808", neither),
-            ("-9223372036854775809", neither),
+            ("9223372036854775808", too_large),
+            ("-9223372036854775809", too_large),
+            ("+99999999999999999999999", too_large),
+            // An integer parser gives up on these for their size, before the letter.
+            ("92233720368547758080x", neither),
+            ("-9223372036854775809Z", neither),
+            ("+-1", neither),
+            ("-", neither),
             ("2026-13-01T00:00:00Z", "invalid month in timestamp"),
             (
                 "2026-01-01T-1:00:00Z",
@@ -1773,7 +1774,7 @@ mod tests {
             .expect_err("an unscalable timestamp is refused");
         let got = got.to_string();
         assert!(
-            got.contains("time-filter: node 7") && got.contains(&cause),
+            got.contains("node 7") && got.contains(&cause),
             "expected the scaling refusal under the element's context, got: {got}"
         );
     }
@@ -1958,7 +1959,7 @@ mod tests {
             ..SnapshotAtOptions::default()
         };
         let stats = snapshot_at(&input, staged, CUTOFF, &options, &host)
-            .unwrap_or_else(|e| panic!("time-filter: {}", e.report()));
+            .unwrap_or_else(|e| panic!("{}", e.report()));
         assert_eq!(stats.elements_written, 4);
 
         let mut blocks = Vec::new();

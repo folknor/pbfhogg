@@ -422,6 +422,7 @@ fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
         };
         let mut all_stats = Vec::new();
         for (input, suffix) in [(&in_idx, "idx"), (&in_non, "non")] {
+            let counters = std::sync::Arc::new(Counters::default());
             let stats = pbfhogg::subset::extract_many(
                 input,
                 &regions(),
@@ -437,9 +438,17 @@ fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
                     allow_unindexed: true,
                     ..pbfhogg::subset::ExtractManyOptions::default()
                 },
-                &crate::common::test_host(),
+                &counters.host(),
             )
             .expect("extract_many");
+            let sum = |f: fn(&pbfhogg::subset::ExtractStats) -> u64| stats.iter().map(f).sum();
+            counters.assert_all(
+                &[
+                    ("multi_extract_nodes_in_region", sum(|s| s.nodes_in_region)),
+                    ("multi_extract_ways_matched", sum(|s| s.ways_matched)),
+                ],
+                suffix,
+            );
             all_stats.push(stats);
         }
         // Each indexed region equals its single extract.
@@ -805,6 +814,12 @@ impl Counters {
             .unwrap_or_else(|| panic!("counter {name} was not emitted"))
     }
 
+    fn assert_all(&self, want: &[(&str, u64)], what: &str) {
+        for &(name, count) in want {
+            assert_eq!(self.get(name), count.cast_signed(), "{what}: {name}");
+        }
+    }
+
     /// A test host whose invocation reports its counters here.
     fn host(self: &std::sync::Arc<Self>) -> pbfhogg::host::Host {
         let mut host = crate::common::test_host();
@@ -826,20 +841,9 @@ fn assert_node_1_way_11_relation_20(path: &Path, what: &str) {
     assert_eq!(relation_ids_id_only(&contents), [20], "{what}");
 }
 
-/// Forced complete-ways and smart over unindexed blobs the node phase must
-/// observe before routing: a blob holding no element, a node blob, a blob
-/// mixing an outside node with an unmatched way, a way-only blob holding the
-/// matched way, and a blob mixing an unmatched way with the relations. Only
-/// the three blobs holding ways reach way classify and only the last reaches
-/// relation classify; the multi-region write schedule holds only the three
-/// blobs whose observed extents may hold a selected element (the node blob,
-/// the matched way's and the relations'), whether a retained frame or a
-/// read then fills each slot. Output is node 1, way 11 and relation 20,
-/// sorted and unsorted, single region and `--config` alike.
-#[test]
-fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
+/// The blobs of the test below, in sorted and in another order.
+fn blobs_of_several_kinds() -> [(&'static str, crate::common::FixtureFraming, Vec<Vec<u8>>); 2] {
     use crate::common::groups::{Field, block};
-    use pbfhogg::subset::ExtractStrategy;
     const OUT: i64 = 50_000_000;
     let empty = block(&[&[Field::Dense(&[])]]);
     let nodes = block(&[&[Field::NodesAt(&[(1, 0, 0), (2, OUT, OUT)])]]);
@@ -852,15 +856,7 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
         Field::WaysWithRefs(&[(12, &[2])]),
         Field::RelationsWithMembers(&[(20, &[('w', 11)]), (21, &[('w', 12)])]),
     ]]);
-    let region = || {
-        pbfhogg::subset::Region::Bbox(
-            "-1,-1,1,1"
-                .parse::<pbfhogg::geo::Bbox>()
-                .expect("parse bbox"),
-        )
-    };
-    let dir = crate::common::test_scratch();
-    for (name, framing, blocks) in [
+    [
         (
             "sorted",
             crate::common::FixtureFraming::NON_INDEXED,
@@ -877,7 +873,31 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
             crate::common::FixtureFraming::NON_INDEXED.unsorted(),
             vec![mixed_relations, ways, empty, mixed_nodes, nodes],
         ),
-    ] {
+    ]
+}
+
+/// Forced complete-ways and smart over unindexed blobs the node phase must
+/// observe before routing: a blob holding no element, a node blob, a blob
+/// mixing an outside node with an unmatched way, a way-only blob holding the
+/// matched way, and a blob mixing an unmatched way with the relations. Only
+/// the three blobs holding ways reach way classify and only the last reaches
+/// relation classify; the multi-region write schedule holds only the three
+/// blobs whose observed extents may hold a selected element (the node blob,
+/// the matched way's and the relations'), whether a retained frame or a
+/// read then fills each slot. Output is node 1, way 11 and relation 20,
+/// sorted and unsorted, single region and `--config` alike.
+#[test]
+fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
+    use pbfhogg::subset::ExtractStrategy;
+    let region = || {
+        pbfhogg::subset::Region::Bbox(
+            "-1,-1,1,1"
+                .parse::<pbfhogg::geo::Bbox>()
+                .expect("parse bbox"),
+        )
+    };
+    let dir = crate::common::test_scratch();
+    for (name, framing, blocks) in blobs_of_several_kinds() {
         let input = dir.path().join(format!("{name}.osm.pbf"));
         crate::common::frame_fixture_blocks(&input, &blocks, framing);
         for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
@@ -886,7 +906,7 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
                 .path()
                 .join(format!("{name}-{strategy:?}-single.osm.pbf"));
             let counters = std::sync::Arc::new(Counters::default());
-            pbfhogg::subset::extract(
+            let stats = pbfhogg::subset::extract(
                 &input,
                 crate::common::out(&single),
                 &region(),
@@ -899,9 +919,24 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
                 &counters.host(),
             )
             .expect("extract");
-            assert_eq!(counters.get("smart_pass1_node_blobs"), 5, "{what}");
-            assert_eq!(counters.get("smart_pass1_way_blobs"), 3, "{what}");
-            assert_eq!(counters.get("smart_pass1_relation_blobs"), 1, "{what}");
+            // Named for why the element was taken, not for all that was written.
+            counters.assert_all(
+                &[
+                    ("extract_nodes_in_region", stats.nodes_in_region),
+                    ("extract_nodes_from_ways", stats.nodes_from_ways),
+                    ("extract_ways_matched", stats.ways_matched),
+                    ("extract_ways_from_relations", stats.ways_from_relations),
+                ],
+                &what,
+            );
+            counters.assert_all(
+                &[
+                    ("smart_pass1_node_blobs", 5),
+                    ("smart_pass1_way_blobs", 3),
+                    ("smart_pass1_relation_blobs", 1),
+                ],
+                &what,
+            );
             assert_node_1_way_11_relation_20(&single, &format!("{what} single"));
 
             let multi = ["a", "b"].map(|r| {
@@ -927,9 +962,17 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
                 &counters.host(),
             )
             .expect("extract_many");
-            assert_eq!(counters.get("multi_extract_way_blobs"), 3, "{what}");
-            assert_eq!(counters.get("multi_extract_relation_blobs"), 1, "{what}");
-            assert_eq!(counters.get("multi_extract_write_blobs"), 3, "{what}");
+            // Two regions, each as the one above.
+            counters.assert_all(
+                &[
+                    ("multi_extract_nodes_in_region", 2 * stats.nodes_in_region),
+                    ("multi_extract_ways_matched", 2 * stats.ways_matched),
+                    ("multi_extract_way_blobs", 3),
+                    ("multi_extract_relation_blobs", 1),
+                    ("multi_extract_write_blobs", 3),
+                ],
+                &what,
+            );
             for path in &multi {
                 assert_node_1_way_11_relation_20(path, &format!("{what} multi"));
             }
@@ -1859,7 +1902,8 @@ fn extract_smart_non_indexed_parity() {
         &crate::common::test_host(),
     )
     .expect("extract indexed");
-    pbfhogg::subset::extract(
+    let counters = std::sync::Arc::new(Counters::default());
+    let stats = pbfhogg::subset::extract(
         &in_non,
         crate::common::out(&out_non),
         &region,
@@ -1869,9 +1913,21 @@ fn extract_smart_non_indexed_parity() {
             allow_unindexed: true,
             ..pbfhogg::subset::ExtractOptions::default()
         },
-        &crate::common::test_host(),
+        &counters.host(),
     )
     .expect("extract non-indexed");
+    // The counters are named for why an element was taken: node 2 and way 11 are
+    // written as well, and not among the first two.
+    counters.assert_all(
+        &[
+            ("extract_nodes_in_region", 2),
+            ("extract_ways_matched", 2),
+            ("extract_ways_from_relations", 1),
+            ("extract_nodes_from_ways", stats.nodes_from_ways),
+        ],
+        "smart",
+    );
+    assert!(stats.nodes_from_ways > 0);
 
     assert_elements_equivalent(&out_idx, &out_non);
 }

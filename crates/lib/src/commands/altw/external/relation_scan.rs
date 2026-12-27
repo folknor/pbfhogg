@@ -104,7 +104,7 @@ pub(super) fn collect_relation_member_ids_indexed(
             )
         {
             return Err(locate(crate::error::new_unsorted(format!(
-                "altw external: refusing an input whose blob contradicts its \
+                "refusing an input whose blob contradicts its \
                  Sort.Type_then_ID header - a relation blob starting at relation {} follows \
                  relation blobs already reaching relation {}",
                 v.first_id, v.previous_id

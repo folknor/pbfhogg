@@ -1348,15 +1348,15 @@ fn fixed_memory_routes_auto() {
         let base = input(dir.path());
         let allowance: u64 = 3 << 30;
         for (memory, backend, prefix) in [
-            (Some(8 << 30), "sparse", "(store estimate"),
-            (Some(allowance + 1), "external", "(store estimate"),
-            (Some(allowance), "sparse", "(sorted=true, indexed=true;"),
-            (Some(0), "sparse", "(sorted=true, indexed=true;"),
+            (Some(8 << 30), "sparse", "sparse store estimate"),
+            (Some(allowance + 1), "external", "sparse store estimate"),
             (
-                None,
+                Some(allowance),
                 "sparse",
-                "(sorted=true, indexed=true; available memory unknown",
+                "3.2 GB available does not exceed",
             ),
+            (Some(0), "sparse", "0.0 GB available does not exceed"),
+            (None, "sparse", "available memory unknown, so"),
         ] {
             let sink = Arc::new(Recording::default());
             let mut host = crate::common::heavy_host(ticket);
@@ -1382,7 +1382,7 @@ fn fixed_memory_routes_auto() {
                 &host,
             )
             .expect("auto");
-            let prefix = format!("auto-selected index type {backend} {prefix}");
+            let prefix = format!("auto chose the {backend} index: {prefix}");
             assert!(
                 sink.0
                     .lock()
@@ -1450,9 +1450,9 @@ fn auto_rechecks_the_exact_store_and_never_routes_to_a_refusal() {
                 &[
                     (
                         "altw.auto_select",
-                        "auto-selected index type sparse (store estimate",
+                        "auto chose the sparse index: sparse store estimate",
                     ),
-                    ("altw.auto_recheck", "auto re-routed to index type external"),
+                    ("altw.auto_recheck", "auto changed to the external index"),
                 ][..],
                 2,
             ),
@@ -1461,9 +1461,9 @@ fn auto_rechecks_the_exact_store_and_never_routes_to_a_refusal() {
                 &[
                     (
                         "altw.auto_select",
-                        "auto-selected index type sparse (store estimate",
+                        "auto chose the sparse index: sparse store estimate",
                     ),
-                    ("altw.auto_recheck", "auto re-routed to index type external"),
+                    ("altw.auto_recheck", "auto changed to the external index"),
                 ][..],
                 0,
             ),
@@ -1471,8 +1471,8 @@ fn auto_rechecks_the_exact_store_and_never_routes_to_a_refusal() {
                 &wide,
                 &[(
                     "altw.auto_select",
-                    "auto-selected index type sparse (sorted=true, indexed=true; auto does not \
-                 route this input to the external index: its node keys reach",
+                    "auto chose the sparse index: it does not route this input to the external \
+                 one: its node keys reach",
                 )][..],
                 0,
             ),
@@ -1511,6 +1511,9 @@ fn auto_rechecks_the_exact_store_and_never_routes_to_a_refusal() {
                     input.display()
                 );
             }
+            // That the blobs are in order is never said: only the header is
+            // known to declare it.
+            assert!(!seen.iter().any(|(_, text)| text.contains("sorted")));
             let rechecked = seen.iter().any(|(k, _)| k == "altw.auto_recheck");
             assert_eq!(rechecked, notes.len() == 2, "{seen:?}");
         }

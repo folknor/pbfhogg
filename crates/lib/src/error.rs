@@ -175,6 +175,20 @@ pub(crate) fn new_not_indexable(consequence: impl fmt::Display) -> Error {
     })
 }
 
+/// A blob of several kinds of element in the base of a change set; see
+/// [`ErrorKind::NotIndexable`].
+#[cfg(feature = "changes")]
+#[cold]
+pub(crate) fn new_mixed_base_blob(one: crate::ElementKind, other: crate::ElementKind) -> Error {
+    new_error(ErrorKind::NotIndexable {
+        reason: format!(
+            "the blob mixes {one} and {other} elements: changes can be put in type order only \
+             into a base in which each nonempty blob holds one kind of element"
+        )
+        .into(),
+    })
+}
+
 /// A way lacks the locations its file declares; see
 /// [`ErrorKind::UnlocatedWay`].
 #[cold]
@@ -255,14 +269,12 @@ pub(crate) fn new_blob_too_large(part: OversizePart, size: u64, limit: u64) -> E
 
 #[cold]
 pub(crate) fn new_version_regression(
-    consumer: &'static str,
     kind: crate::ElementKind,
     id: i64,
     version: i32,
     held: i32,
 ) -> Error {
     new_error(ErrorKind::VersionRegression {
-        consumer,
         kind,
         id,
         version,
@@ -281,7 +293,6 @@ pub(crate) fn new_base_version_regression(
     held: i32,
 ) -> Error {
     new_error(ErrorKind::VersionRegression {
-        consumer: "apply-changes base merge",
         kind,
         id,
         version,
@@ -303,7 +314,6 @@ pub(crate) fn new_stringtable_index_out_of_bounds(index: usize) -> Error {
 /// The text of a [`ErrorKind::VersionRegression`].
 fn fmt_version_regression(
     f: &mut fmt::Formatter<'_>,
-    consumer: &str,
     kind: crate::ElementKind,
     id: i64,
     (version, held): (i32, i32),
@@ -312,18 +322,18 @@ fn fmt_version_regression(
     if !in_base {
         return write!(
             f,
-            "{consumer}: {} {id} carries version {version}, which is lower than version \
+            "{} {id} carries version {version}, which is lower than version \
              {held} already claimed for it in the changes read so far (deletes included). \
              Accepting it would let an older version replace a newer one and report \
-             success. The OSC inputs may be listed out of sequence order, or come from \
-             inconsistent diff series. Check their order and provenance, or allow \
+             success. The changes may be out of sequence, or come from inconsistent diff \
+             series. Check their order and provenance, or allow \
              lower-version changes",
             kind.as_str()
         );
     }
     write!(
         f,
-        "{consumer}: {} {id} is at version {held} in the base, and the changes \
+        "{} {id} is at version {held} in the base, and the changes \
          claim at most version {version} for it (deletes included). Applying them \
          would let an older version replace a newer one and report success. The \
          changes may predate the base, or come from another diff series. Check \
@@ -891,8 +901,9 @@ pub enum ErrorKind {
     },
     /// A blob is one that no indexdata can describe, such as one with several
     /// kinds of element or none, and the operation does not encode its elements
-    /// anew: because it never does, or because the ways among them would lose
-    /// what the header of the output declares of them. `reason` says which.
+    /// anew: because it never does, because the ways among them would lose
+    /// what the header of the output declares of them, or because it needs the
+    /// one kind of a blob to put changes in their place. `reason` says which.
     /// Sorting without belief in the claims takes such a blob, if it has no
     /// other fault, such as an [`UnlocatedWay`](Self::UnlocatedWay): it encodes the elements
     /// anew, and declares only what is left.
@@ -975,13 +986,11 @@ pub enum ErrorKind {
     },
     /// A change claims `version` for an object already held at the higher
     /// version `held`, and lower-version changes were not allowed.
-    /// `consumer` names the operation that refused it. With `in_base`
-    /// false, `held` was claimed by a change read earlier in the same
+    /// With `in_base` false, `held` was claimed by a change read earlier in the same
     /// run; with `in_base` true, `held` is the base PBF element's version
     /// and `version` the highest version the run's changes claimed for
-    /// the object (apply-changes, against the base it rewrites).
+    /// the object.
     VersionRegression {
-        consumer: &'static str,
         kind: crate::ElementKind,
         id: i64,
         version: i32,
@@ -1733,13 +1742,12 @@ impl fmt::Display for Message<'_> {
             ),
             ErrorKind::BlobTooLarge { part, size, limit } => part.describe(f, size, limit),
             ErrorKind::VersionRegression {
-                consumer,
                 kind,
                 id,
                 version,
                 held,
                 in_base,
-            } => fmt_version_regression(f, consumer, kind, id, (version, held), in_base),
+            } => fmt_version_regression(f, kind, id, (version, held), in_base),
             ErrorKind::Output(ref output) => fmt::Display::fmt(output, f),
             ErrorKind::StringtableUtf8 { index, .. } => {
                 write!(f, "invalid UTF-8 at string table index {index}")

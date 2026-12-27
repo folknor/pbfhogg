@@ -200,6 +200,70 @@ fn cli_check_default_pair_takes_direct_io_without_a_note() {
     crate::invoker::assert_direct_opened(&markers, "read");
 }
 
+/// `inspect --direct-io` says that its flag had nothing to act on where the
+/// answer came from the indexdata, and only there: a decode reads directly, also
+/// one that the report falls back to.
+#[cfg(feature = "linux-direct-io")]
+#[test]
+fn cli_inspect_says_where_direct_io_had_no_use() {
+    let dir = crate::common::test_scratch();
+    let indexed = dir.path().join("indexed.osm.pbf");
+    write_minimal_pbf(&indexed);
+    let unindexed = dir.path().join("unindexed.osm.pbf");
+    let node = crate::common::TestNode {
+        id: 1,
+        lat: 0,
+        lon: 0,
+        tags: vec![],
+        meta: None,
+    };
+    crate::common::write_test_pbf_non_indexed(&unindexed, &[node], &[], &[]);
+    let empty = dir.path().join("empty.osm.pbf");
+    crate::common::write_test_pbf(&empty, &[], &[], &[]);
+    let note = "Note: the scan of the blob headers did not use direct I/O";
+    for (input, flags, noted) in [
+        (&empty, &[][..], true),
+        (&indexed, &["--nodes", "--id-ranges"], true),
+        (&indexed, &["--nodes"], false),
+        (&indexed, &[], true),
+        (&indexed, &["--json"], true),
+        (&indexed, &["--get", "elements.total"], true),
+        (&indexed, &["--extended"], false),
+        (&indexed, &["--distrust-metadata"], false),
+        (&indexed, &["--get", "data.bbox"], false),
+        (&unindexed, &[], false),
+        (&unindexed, &["--get", "elements.total"], false),
+    ] {
+        for direct in [false, true] {
+            let invocation_scratch = pbfhogg_test_scratch::scratch();
+            let mut run = CliInvoker::new(&invocation_scratch)
+                .arg("inspect")
+                .arg(input)
+                .args(flags);
+            if direct {
+                run = run.arg("--direct-io");
+            }
+            let result = run.run();
+            if result.is_o_direct_unsupported() {
+                crate::common::skip("O_DIRECT not supported on this filesystem");
+                return;
+            }
+            let stderr = result.stderr_str();
+            assert!(result.status.success(), "{stderr}");
+            assert_eq!(
+                stderr.contains(note),
+                noted && direct,
+                "{flags:?}, direct {direct}: {stderr}"
+            );
+            assert_eq!(
+                stderr.matches("direct I/O").count(),
+                usize::from(noted && direct),
+                "said once and in one way: {stderr}"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Renumber CLI
 // ---------------------------------------------------------------------------

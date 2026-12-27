@@ -528,7 +528,7 @@ mod tests {
 
     fn advice(word: &str) -> String {
         format!(
-            "Error: apply-changes requires a sorted base PBF (Sort.Type_then_ID). (in x)\n\nSort \
+            "Error: applying changes requires a sorted base PBF (Sort.Type_then_ID). (in x)\n\nSort \
              the input first, decoding every blob rather than believing the header's sort claim \
              and the blobs' indexdata:\n\n  pbfhogg sort --distrust-metadata {word} -o \
              sorted.osm.pbf\n"

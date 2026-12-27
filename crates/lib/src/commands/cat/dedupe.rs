@@ -246,8 +246,8 @@ fn merge_pbf_to<'a, S: Into<InputSource<'a>> + Copy>(
     let _reservation = super::admit_descriptors(
         sources.len(),
         &format!(
-            "a deduplicating cat holds a file descriptor per input argument through its second pass: {} \
-             input files",
+            "merging holds a file descriptor per input argument through its second pass: {} input \
+             files",
             sources.len()
         ),
         host,
@@ -311,7 +311,7 @@ fn plan_merge(
         &pins,
         &IndexPolicy {
             require_sorted: Some(
-                "Cat dedupe requires sorted inputs so it can merge them in type-then-ID order.",
+                "Merging requires sorted inputs: it goes through them in type-then-ID order.",
             ),
             accept_partial_index: true,
             distrust_metadata: false,

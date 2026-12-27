@@ -502,8 +502,8 @@ impl NodeSpans {
         for (ordinal, m) in nodes.enumerate() {
             let blob = u32::try_from(ordinal).map_err(|_| {
                 crate::Error::invalid_data(format!(
-                    "add-locations-to-ways, external index: the input has more than {} node \
-                     blobs, more than this backend can number. The sparse index has no such \
+                    "the input has more than {} node blobs, more than the external index \
+                     can number. The sparse index has no such \
                      limit.",
                     1u64 << 32
                 ))

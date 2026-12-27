@@ -130,7 +130,7 @@ impl crate::ordered_pool::OrderedConsumer<(u64, Vec<u32>, Option<i64>)> for Stag
                 crate::osm_id::blob_osm_last_key(claim.min_id, claim.max_id),
             ) {
                 return Err(crate::error::new_unsorted(format!(
-                    "altw external: refusing an input whose blob contradicts its \
+                    "refusing an input whose blob contradicts its \
                      Sort.Type_then_ID header - a way blob starting at way {} follows way \
                      blobs already reaching way {}",
                     v.first_id, v.previous_id
@@ -338,8 +338,8 @@ pub(super) fn build_way_schedule(
 pub(super) fn way_blob_ordinal(position: usize) -> Result<u32> {
     u32::try_from(position).map_err(|_| {
         Error::invalid_data(format!(
-            "add-locations-to-ways, external index: the input has more than {} way \
-             blobs, more than this backend can number. The sparse index has no such \
+            "the input has more than {} way blobs, more than the external index can \
+             number. The sparse index has no such \
              limit.",
             1u64 << 32,
         ))
@@ -784,7 +784,7 @@ fn fd_allowance_too_low(allowance: &crate::process::FdAllowance, need: u64) -> S
     let available = allowance.descriptors;
     let Some(probe) = allowance.probe else {
         return format!(
-            "altw external: the host granted {available} file descriptors, \
+            "the external index: the host granted {available} file descriptors, \
              need >= {need} for even a single shard worker"
         );
     };
@@ -802,28 +802,28 @@ fn fd_allowance_too_low(allowance: &crate::process::FdAllowance, need: u64) -> S
     };
     match probe.open {
         FdCount::Counted(open) => format!(
-            "altw external: file descriptor limit too low ({limit}, {open} already \
+            "the external index: file descriptor limit too low ({limit}, {open} already \
              open, {available} available; need >= {need} free for even a single \
              shard worker). Raise with `ulimit -n {}`{estimate} (or higher) and retry.",
             open + need
         ),
         FdCount::Uncounted => format!(
-            "altw external: file descriptor limit too low ({limit}, need >= {need} \
+            "the external index: file descriptor limit too low ({limit}, need >= {need} \
              for even a single shard worker). Raise with `ulimit -n {need}`{estimate} \
              (or higher) and retry."
         ),
         FdCount::Failed(errno) => format!(
-            "altw external: counting the process's open file descriptors failed \
+            "the external index: counting the process's open file descriptors failed \
              ({}), so no descriptor budget can be granted ({limit})",
             std::io::Error::from_raw_os_error(errno)
         ),
         FdCount::Exhausted(errno) if errno == libc::ENFILE => format!(
-            "altw external: no file descriptor free ({}): the system-wide file table \
+            "the external index: no file descriptor free ({}): the system-wide file table \
              is full; raising {limit} will not help",
             std::io::Error::from_raw_os_error(errno)
         ),
         FdCount::Exhausted(errno) => format!(
-            "altw external: no file descriptor free ({}): the process already holds \
+            "the external index: no file descriptor free ({}): the process already holds \
              every descriptor {limit} allows; close descriptors or raise the limit",
             std::io::Error::from_raw_os_error(errno)
         ),

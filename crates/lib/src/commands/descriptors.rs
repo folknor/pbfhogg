@@ -13,9 +13,10 @@ pub(crate) struct Demand<'a> {
     pub(crate) held: usize,
     /// The command's fixed allowance on top of `held`, a tunable.
     pub(crate) extra: u64,
-    /// What is held, for the refusal ("cat holds ...: 1100 input files").
+    /// What is held, for the refusal ("concatenating holds ...: 1100
+    /// input files").
     pub(crate) what: &'a str,
-    /// The argument-side remedy, last in the refusal ("cat fewer files per
+    /// The argument-side remedy, last in the refusal ("pass fewer files per
     /// call").
     pub(crate) fewer: &'a str,
 }

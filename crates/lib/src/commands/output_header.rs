@@ -439,7 +439,7 @@ fn warn_undeclared(inputs: &[HeaderBlock], declared: Declared, host: &crate::hos
         host.diagnostics,
         Warning,
         "header.way_metadata_loss",
-        "the input declares {list}, which the output does not declare: this command \
+        "the input declares {list}, which the output does not declare: the operation \
          does not keep it on every way it writes, or cannot vouch for it in the output"
     );
 }

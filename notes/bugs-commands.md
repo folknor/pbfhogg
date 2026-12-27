@@ -123,17 +123,6 @@ opposite directions, and nodes on its edges can be decided differently.
 arithmetic is osmium's on purpose, and the docs of `Polygon` mention the case.
 Open: whether to keep the parity.
 
-## CMD-134 - Which node coordinate spatial selection uses is not documented
-
-Reported by: the implementer of the extract entry points (2026-12-25);
-unverified.
-
-`Element::lat` and `lon` convert the nanodegree value to degrees, while
-`decimicro_lat` and `decimicro_lon` scale to 10^-7 degree, truncating. For a
-PBF finer than 10^-7 degree the two can name different places. Extract uses the
-second. `Region::contains_decimicro` says which to feed it, but no reference
-document says which one spatial selection uses.
-
 ## CMD-136 - Extract summaries and counters keep names that no longer fit
 
 Reported by: the implementers of the `subset` entry points (2026-12-25); read
@@ -159,67 +148,19 @@ from source.
 - In the paired check, `CHECKPAIR_SCAN_END` is written on more of the paths on
   which the ID check fails than before, but still not on all.
 
-## CMD-140 - time-filter takes one timestamp, osmium up to two
+## CMD-144 - Should degrade guarantee a false tag index?
 
-Reported by: the scouts of the `subset` filter entry points (2026-12-25); read
-from source.
+Reported by: the scouts of the `transform` entry points (2026-12-25).
 
-`osmium time-filter` takes no timestamp (now), one, or two (a range). pbfhogg
-takes exactly one. Neither DEVIATIONS.md nor the parity pages say so.
-
-## CMD-141 - Renumber's dropped replication state has no deviation entry
-
-Reported by: the scout of the `transform` entry points (2026-12-25);
-unverified, osmium was read and not run.
-
-osmium renumber copies the input header (`command_renumber.cpp`) and libosmium
-reads and writes the replication fields, so it keeps the replication state.
-pbfhogg drops it. DEVIATIONS.md has no entry for the difference.
-
-## CMD-142 - repack and the range merge create scratch late
-
-Reported by: the scout of the `transform` entry points (2026-12-25); read from
-source.
-
-ADR-0018 turns down scratch that an operation creates by itself, late. `sort`
-and `merge` do that inside the range merge
-(`commands/blob_merge/sweep/ranges.rs`), and repack does it on its first
-non-node frame without indexdata (`commands/repack/`, under the staging
-parent), which can need room for the encoded ways and relations beside the
-staging file. The command reference names all three. The ADR should name them as
-exceptions.
-
-## CMD-144 - degrade's corruption flags are described inexactly
-
-Reported by: the scouts of the `transform` entry points (2026-12-25); read
-from source.
-
-- A comment in `commands/degrade/mod.rs` calls the emitted index v2; the
-  encoder writes a later version.
-- `docs/cli/commands.md` says `--corrupt-indexdata` inflates `count` and
-  `max_id` by 1,000,000. Both saturate, so an ID at the maximum does not
-  widen.
-- The "Proceeding without indexdata" row for header-only degrade does not say
-  that the indexdata corruptions refuse a blob without a readable index.
-- Unverified edge case: the text and code assume the key written by
-  `--corrupt-tagdata` never appears in the input. An input that uses it would
-  have a blob whose tag index is not contradicted.
+`--corrupt-tagdata` writes a fixed singleton key set without inspecting the
+payload. A blob whose only key is `pbfhogg:degrade:no-such-key` still has an
+accurate index. Decide whether the flag should guarantee a mismatch.
 
 ## CMD-145 - Comments and pages that no longer match the code
 
 Reported by: the scouts and implementers of the `subset` and `transform` entry
 points (2026-12-25); read from source.
 
-- The I/O matrix (`io_reach.rs` and `docs/cli/commands.md`) says `getid
-  --add-referenced` reads buffered. With only nodes named nothing is followed
-  and the plain scan reads directly.
-- `docs/cli/commands.md`, "Output header" and "time-filter", says the output's
-  replication timestamp is the earlier of the input's and the cutoff. For an
-  input without one, the output has none, and no sequence number. The library
-  docs say it right.
-- `docs/cli/commands.md`, "time-filter", says no indexdata is read and in the
-  same sentence that a partially indexed file is refused, which takes a look at
-  whether it is there.
 - ADR-0012: "a type that several groups share is at the crate root" does not hold
   for `host::Host`, `geo::Bbox`, `InputSource` and `RunScratch`; "one shape"
   leaves out `check_ids_and_references` with its two options structs; "its type
@@ -233,13 +174,6 @@ points (2026-12-25); read from source.
   `geocode_index/reader.rs` and a devkit fixture
   (`crates/devkit/fixtures/brokkr-host/data-paths.toml`) still name the
   maintainer's other projects, which were taken out of `reference/pipeline.md`.
-- `reference/osmium-parity.md` and `docs/cli/osmium-parity.md`, under "Flags
-  pbfhogg doesn't have", say there is no history file support, though
-  time-filter reads history, and no per-command verbosity, though `getid -v`
-  exists. The second page also still spells `--verbose-ids`.
-- `docs/guide/advanced.md` says that without `--type`, `cat` adds indexdata
-  without compressing blobs again. That leaves out `--clean`, `--repair` and
-  blobs that mix kinds.
 - Unverified: the doc of `enforce_missing_locations_policy`
   (`way_locations/mod.rs`) links `add_locations_to_ways`, which that module
   does not import and which a build with `geojson` alone does not compile. The
@@ -247,21 +181,6 @@ points (2026-12-25); read from source.
 - "Direct sparse ALTW sink" in `reference/performance/export.md` says the
   staged output publishes the GeoJSON only if join and export succeed. That is
   the command's doing now, not the library's. It is a dated record.
-- `docs/cli/commands.md`, on `extract --config`, says simple opens every output
-  before it reads the input. The input's header is read first.
-- `DEVIATIONS.md` disagrees with itself on the indexed text diff. "diff PBF:
-  full validation for decoded indexed text blocks" says every decoded block is
-  fully validated; "diff text: indexed metadata is checked when a version is
-  printed" describes a narrower check, which is the later change.
-- `docs/cli/commands.md`, "digest", does not list among the refusals of the
-  full form a claimed timestamp whose milliseconds do not fit 64 bits. The
-  library docs do.
-- `CHANGELOG.md` does not say that `cat` now refuses a blob whose header has no
-  room for indexdata beside a field pbfhogg does not know, where plain `cat`
-  dropped the field before. It takes a blob header close to 64 KiB;
-  `docs/cli/commands.md` says it. Not checked: whether the changelog also covers
-  what `cat` now does with a file without indexdata that declares way members
-  and has a blob of several kinds with ways.
 
 ## CMD-146 - Which missing references check describes can differ between runs
 
@@ -276,20 +195,6 @@ Missing members that are relations come last, so a limit can leave all of them
 out. The other checks choose the same ones every time. Matching them needs the
 blob's number through three merge paths, the judgements an unindexed file makes
 again, and the relation members kept apart by blob.
-
-## CMD-147 - Docs say re-encoding rounds coordinates, and it truncates them
-
-Reported by: the spar on the `transform` entry points (2026-12-25); read from
-source. It takes input finer than 10^-7 degree or a second.
-
-The public docs of `sort` (`commands/sort/mod.rs`) and of deduplication
-(`commands/cat/dedupe.rs`) say that encoding an element anew "rounds
-coordinates to 10^-7 degree and times to the second". Coordinates are truncated
-toward zero (`decimicro` in `scan/node.rs`) and times rounded down
-(`output_timestamp_seconds` in `read/owned.rs`), so a negative coordinate and a
-negative time go different ways. The docs of `repack` and
-`add_locations_to_ways` already say "cut" and "rounded down". Other operations
-may say the same in other words.
 
 ## CMD-156 - One feature with many long tags can fill the memory of an export
 
@@ -326,19 +231,12 @@ partner (2026-12-26); read from source.
   one place and body bytes in another.
 - The report says "blocks" and "segments" where the library says "blobs" and
   "runs".
-- `inspect --indexed --json` prints an object without `schema_version`, though
-  the CLI reference speaks of the schema of `inspect --json`.
+- Decide whether `inspect --indexed --json` should carry a schema version.
+  The probe currently returns only the `indexed` boolean.
 - A library caller who sets the hidden `direct_reads` of
   `summarize_blob_indexes` gets the diagnostic `inspect.direct_io_ignored`,
   which speaks of a fallback to a decode that the library operation does not
   have. The text would have to come from the command line.
-- The docs of `parallelism` in `CountTagsOptions`, and perhaps in other
-  options, say the result does not depend on it. Which error is returned can,
-  when several blobs are damaged.
-- A file whose first data blob has no indexdata and a later one has is refused
-  by the probe with `partial: false`. The docs of
-  `ErrorKind::MissingIndexdata` say what that means; the public docs of the
-  `inspect` operations do not.
 
 ## CMD-159 - inspect --extended can be slow on a block of many empty strings
 
@@ -377,56 +275,20 @@ be wrong.
 
 Kind: not verified.
 
-## CMD-165 - README statements that are false
+## CMD-165 - README claim about bounded memory
 
 Reported by: a newcomer's review of the 0.8.0 documents (2026-12-26); each
 point checked against the sources.
 
-- The planet table names `extract --complete` (no such flag),
-  `multi-extract ... -c` (no such command; the flag is now `--config`) and
-  `tags-filter -i` (now `--invert-match`). These are old measurements under
-  old spellings. `docs/cli/commands.md` also still lists `multi-extract` among
-  the commands.
 - "Every command, bounded memory, no compromises" stands against the README's
   own goal for 1.0 further down.
-- "All write commands accept `--compression`": `merge-changes`, `export`,
-  `build-geocode-index` and `diff --format osc` have none.
-- "Pass `--force` for the slower fallback": `renumber` has no `--force`, and
-  for `build-geocode-index` it also grants overwrite, where
-  `--allow-unindexed` is the flag meant.
-- `--simplify` is said to refuse an out-of-order list of diffs. It refuses only
-  where an object's version goes backwards.
-- `inspect --indexed` is described as checking whether a PBF has indexdata. It
-  looks at the first data blob, so a partially indexed file passes.
-- `digest` with `--form content` stands beside a description that covers header
-  and elements. That form leaves the header out.
 
 ## CMD-166 - Guide and library pages that say false or unbacked things
 
 Reported by: a newcomer's review of the 0.8.0 documents and its scout
 (2026-12-26). Checked against the sources unless said.
 
-- `README.md`, `LIBRARY.md` ("BlobHeader extensions" too),
-  `docs/guide/index.md`, `docs/guide/advanced.md` and `crates/cli/README.md`
-  say every blob gets type, ID range, bounding box and tag keys. Only node
-  blobs get a box, empty and mixed blobs get no index, and oversized tag data
-  is dropped.
-- `docs/index.md` and `docs/guide/index.md` advertise "25+ CLI commands" (there
-  are far fewer), the second lists `merge`, which is no command, and says all
-  commands are cross-validated against osmium, which `degrade`, `digest` and
-  the geocode commands are not.
 - `docs/index.md` gives Denmark timings with no commit or host.
-- `docs/guide/advanced.md`: every memlock shortfall gives exit 3 (kernels before
-  5.12 and a second writer can give 2; `configuration.md` has it right);
-  `sparse` works on any PBF (an unindexed input needs `--force`); every region
-  of an extract config has a name (none is read); the default of `tags-filter`
-  gives complete output (references the input lacks stay missing); the
-  `build-geocode-index` example on a download needs `--allow-unindexed`.
-  `PageCachePolicy::Keep` "leaves the page cache alone" is worded more broadly
-  than the paragraph further down, which says scratch is still evicted.
-- `docs/guide/advanced.md` names `Frames` and `map_frames_ordered`, which a
-  consumer cannot reach, and writes `Parallelism::Fixed(1)`, which takes a
-  `NonZeroUsize`.
 - Unverified: "O_DIRECT requires a real filesystem (not tmpfs)", in
   `advanced.md`, `install.md`, `configuration.md`, `writing.md` and
   `docs/cli/commands.md`. No reason is given and it was not tried.
@@ -434,28 +296,8 @@ Reported by: a newcomer's review of the 0.8.0 documents and its scout
   "better ratio" and convergence to a serialization floor as general truths,
   and `for_each_pipelined` as the fastest ordered read, without a measurement
   that supports them for any input.
-- `docs/guide/index.md` extracts from and updates `denmark.osm.pbf` without
-  saying it must be indexed; a plain download is refused.
 - `crates/cli/README.md` has performance figures that differ from the main
   README's, with no commit or host.
-
-## CMD-167 - Library docs that leave out what a caller trips over
-
-Reported by: a newcomer's review of the 0.8.0 documents (2026-12-26); checked
-against the sources.
-
-- The example on `subset::extract` uses `Smart`, and the one on `extract_many`
-  the default complete ways, both without `allow_unindexed`, so both are
-  refused on an ordinary download. The module's example sets it.
-- `inspect.rs`: the table row for reference checks suggests ways and relations,
-  and relations are off by default. "Calling an operation" leaves out the
-  `ElementId` of `find_element` and the two options structs of
-  `check_ids_and_references`.
-- `changes.rs`, "keep only the changes with certain tags": every delete is kept.
-- `geojson.rs`: the table does not say that `locate_and_export_ways` needs a
-  sorted, indexed input.
-- The examples of the crate root read `tests/test.osm.pbf`, which an
-  application using the library does not have.
 
 ## CMD-169 - Diagnostics of a time given as text
 
@@ -502,16 +344,6 @@ with a location table of 8 MB (worked out from the source, not measured). The
 set of positive IDs is also not charged when the table is judged
 (`way_locations/mod.rs` charges the negative ones). A fix charges
 `IdSet::footprint_bytes` while the sets grow.
-
-## CMD-176 - DEVIATIONS.md says more than osmium does about duplicate node IDs
-
-Reported by: the scout and the implementer of the located export (2026-12-26);
-read from the vendored libosmium source, not run.
-
-"add-locations-to-ways and apply-changes: a node at two coordinates is refused"
-says osmium's sparse index returns whichever record an unstable sort leaves
-first. `flex_mem` sorts only if IDs descend. On ordered input it returns the
-first record, and after a switch to its dense form the last.
 
 ## CMD-179 - Limits in how a defect or a panic reaches the caller
 
@@ -729,3 +561,66 @@ Reported by: the implementer of the cancellation and host method tests
 - The dedupe of `simplify_changes`, which sorts all changes in memory, has no
   checkpoint (ADR-0019), so a cancellation during it waits for the sort. Only a
   very large set of changes makes that felt.
+
+## CMD-204 - The auto index note says sorted where only the header declares it
+
+Reported by: the spar partner of refusing ways without declared locations
+(2026-12-27); read from source. A wording fault in a message.
+
+The `altw.auto_select` note of `add-locations-to-ways`
+(`commands/altw/mod.rs`) says "sorted=true, indexed=true" also where it goes on
+to say that admission of the external index was refused because the blobs are
+not in order. It means that the header declares the order. "header declares
+sorted" would be right.
+
+## CMD-205 - Limits of the commands and file names that messages print
+
+Reported by: the implementer of the advice item and its spar partner
+(2026-12-27). Limits, read from source and not run unless said.
+
+- The advice about false indexdata and about blobs that no indexdata can
+  describe (`repair_advice`, `undescribable_advice` and part of
+  `not_indexable_advice` in `crates/cli/src/exit_code.rs`) puts commands in
+  backticks inside prose. A file name with a backtick breaks how that reads,
+  though the word is quoted right. Commands on lines of their own, as in the
+  advice for an unsorted file, would settle it.
+- By design: a name that is not UTF-8 or has control characters is printed as
+  `$'...'`, which bash, zsh and ksh read and dash and older shells do not. A
+  command substitution with a sentinel would work in all, but not as one word.
+- The commands in advice write to fixed names such as `sorted.osm.pbf`. If the
+  input has that name the command is refused for writing onto its input, and if
+  the file is there, for want of `--overwrite`.
+- Error messages show a file name with `Path::display()` (the location text in
+  `crates/lib/src/error.rs`), so newlines and terminal control characters reach
+  the terminal as they are, and a name that is not UTF-8 is shown changed. Only
+  the commands in advice spell it out. It takes a hostile or odd file name.
+
+## CMD-206 - A way without its declared locations still passes some commands
+
+Reported by: the implementer of refusing such ways in cat and repack
+(2026-12-27). Accepted behaviour and one open question; it takes a base that
+declares `LocationsOnWays` falsely.
+
+- `apply-changes` keeps such a way of the base as it is, also in a blob it
+  encodes anew, with and without `--locations-on-ways`, and without a warning.
+  That is documented. Whether it should refuse, like every other command that
+  encodes a way anew under the declaration, is open.
+- `renumber` copies the location fields of a way without reading them
+  (`commands/renumber/wire_rewrite.rs`). It was not looked at for this.
+- `sort`, `cat --dedupe` and plain `cat` copy a blob without looking at its
+  ways. Accepted by ruling; `check --locations` finds the way.
+
+## CMD-207 - Two statements about LocationsOnWays that are wider than the code
+
+Reported by: the scout of refusing ways without declared locations
+(2026-12-27); read from source. Documentation faults.
+
+- `DEVIATIONS.md`, on the header of a `cat` over several inputs, says the output
+  declares `LocationsOnWays` when every input does and that this holds for every
+  cat path. `cat --clean`, and `--type` for one or two kinds where the first
+  blob of an input has no indexdata, encode ways without locations and do not
+  declare it (`Ways::Reencoded`).
+- The comment on the way validator in `read/block.rs` says a way written without
+  the `LocationsOnWays` feature carries neither coordinate array. A file may
+  carry the arrays undeclared (`docs/cli/commands.md`, "Output header"), and the
+  validator checks them whatever the header says.

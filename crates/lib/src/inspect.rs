@@ -9,7 +9,7 @@
 //! | measure the coordinates of the nodes | [`measure_node_coordinates`] | `inspect --nodes` |
 //! | compute a digest, to compare what files hold | [`digest`] | `digest` |
 //! | check that the elements are in order and no ID occurs twice | [`check_ids`] | `check --ids` |
-//! | check that what ways and relations refer to is there | [`check_references`] | `check --refs` |
+//! | check way references and, with `relations: true`, relation members | [`check_references`] | `check --refs` |
 //! | make both of these checks at once | [`check_ids_and_references`] | `check` |
 //! | check what the blobs claim about themselves | [`check_blob_indexes`] | `check --index` |
 //! | check the locations that ways carry | [`check_way_locations`] | `check --locations` |
@@ -20,8 +20,10 @@
 //!
 //! # Calling an operation
 //!
-//! An operation takes its input, its options, and a
-//! [`Host`](crate::host::Host). Everything with a sensible default is in the
+//! Pass the input, options and a [`Host`](crate::host::Host). [`find_element`]
+//! also takes an `ElementId`. [`check_ids_and_references`] takes both
+//! `CheckIdsOptions` and `CheckReferencesOptions`.
+//! Everything with a sensible default is in the
 //! options, so a struct literal names what it changes and ends in
 //! `..Default::default()`. The result is what was found. No operation
 //! here writes a file.

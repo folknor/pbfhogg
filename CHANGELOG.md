@@ -497,6 +497,10 @@ In `geojson`:
 - `cat` keeps `pbfhogg.WayMembers-v1`, and blob header fields that it does not know, when
   it adds indexdata to a blob. It dropped them, and refused a file that declares the
   first and lacks indexdata only on a later blob with ways.
+  If the indexdata cannot fit beside the other fields even after dropping the tag
+  index, `cat` now refuses the blob. It also refuses a file with no indexdata that
+  declares `pbfhogg.WayMembers-v1` if a blob mixes ways with another kind of element.
+  Splitting that blob would lose the way membership bits.
 - The advice of `export --resolve-way-locations` for a file too large for the memory
   gives the command to run first. It left out `--keep-untagged-nodes`, without which
   `add-locations-to-ways` refuses a file with history.

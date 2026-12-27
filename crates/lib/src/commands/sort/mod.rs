@@ -148,9 +148,10 @@ impl SortStats {
 /// Blobs whose range of IDs overlaps no other, and whose elements are in order,
 /// are copied; one without indexdata gets some. The elements of the others, and
 /// of blobs that [indexdata cannot describe](crate::transform#indexdata), are
-/// encoded anew, which rounds coordinates to 10^-7 degree and times to the
-/// second, and drops fields that pbfhogg does not know. Blobs that hold
-/// something other than a header or elements are not written.
+/// encoded anew. Coordinates are cut to 7 decimals
+/// of a degree (toward zero) and times rounded down to the second. Fields
+/// that pbfhogg does not know are dropped. Blobs that hold something other
+/// than a header or elements are not written.
 ///
 /// Where blobs with very many elements in all overlap, the sort writes temporary
 /// files to the directory of the unfinished output. They can take more space

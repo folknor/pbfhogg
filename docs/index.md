@@ -4,7 +4,7 @@ layout: home
 hero:
   name: "pbfhogg"
   text: "Fast OpenStreetMap PBF toolkit for Rust"
-  tagline: "Read, write, and transform .osm.pbf files at planet scale. Pipelined parallel decoding, blob passthrough, and 25+ CLI commands."
+  tagline: "Read, write, and transform .osm.pbf files at planet scale. Pipelined parallel decoding, blob passthrough, and command-line tools."
   image:
     src: /pbfhogg-logo.svg
     alt: Pbfhogg logo
@@ -26,8 +26,8 @@ features:
     details: "Read Denmark's 59M elements in 0.31s (parallel) or 1.3s (pipelined). Apply a daily diff to the full planet in under 100 seconds at under 2 GiB peak memory."
   - icon:
       src: /icons/wrench.svg
-    title: 25+ CLI Commands
-    details: "inspect, sort, extract, apply-changes, add-locations-to-ways, tags-filter, diff, getid, and more. Cross-validated against osmium."
+    title: Command-line tools
+    details: "inspect, sort, extract, apply-changes, add-locations-to-ways, tags-filter, diff, getid, and more."
   - icon:
       src: /icons/globe.svg
     title: No Protobuf Toolchain

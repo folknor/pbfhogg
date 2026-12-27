@@ -160,10 +160,10 @@ impl MergeStats {
 /// output, and its ways keep their locations. [`header`](MergeOptions::header)
 /// comes last.
 ///
-/// Elements of blobs that are not copied are encoded anew, which rounds
-/// coordinates to 10^-7 degree and times to the second, and drops fields that
-/// pbfhogg does not know. Blobs that hold something other than a header or
-/// elements are not written.
+/// Elements of blobs that are not copied are encoded anew. Coordinates are cut to 7 decimals
+/// of a degree (toward zero) and times rounded down to the second. Fields
+/// that pbfhogg does not know are dropped. Blobs that hold something other
+/// than a header or elements are not written.
 ///
 /// Where two large inputs overlap a lot, the merge can write temporary files of
 /// up to 4 GiB for each stretch that overlaps, to the directory of the

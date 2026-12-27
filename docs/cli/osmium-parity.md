@@ -23,7 +23,7 @@ recorded in [DEVIATIONS.md](https://github.com/folknor/pbfhogg/blob/main/DEVIATI
 | `getparents` | `getparents` | Bare IDs need `--default-type` in pbfhogg |
 | `renumber` | `renumber` | |
 | `add-locations-to-ways` | `add-locations-to-ways` | |
-| `time-filter` | `time-filter` | |
+| `time-filter` | `time-filter` | One cutoff required. Osmium also accepts no timestamp (now) or two (a range) |
 | `diff` | `diff` | Content equality instead of version ordering, and `-s` has the elements of blobs skipped under `-c` on a line of their own (see [DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#diff-content-equality-vs-version-ordering)) |
 | `apply-changes` | `apply-changes` | |
 | `merge-changes` | `merge-changes` | Delete locations ([DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#merge-changes-and-tags-filter-osc-a-deleted-nodes-location-is-both-coordinates-or-neither)) and empty metadata attributes ([DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#merge-changes-and-tags-filter-osc-an-explicit-empty-metadata-attribute-is-written-back)) are written differently; OSC input is read more strictly ([OSC input entries](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#osc-input-the-root-level-is-stricter-than-libosmium) and the other "OSC input" entries) |
@@ -76,7 +76,7 @@ pbfhogg getid --invert -o out.pbf input.pbf n123 w456
 ```
 
 All ID source flags (`-i`, `-I`, `--default-type`) work in both normal and
-inverted mode. The getid-only flags (`-r`, `-t`, `--verbose-ids`) are not
+inverted mode. The getid-only flags (`-r`, `-t`, `-v, --verbose`) are not
 available with `--invert`.
 
 ### getid and getparents ID syntax
@@ -258,10 +258,10 @@ These osmium flags have no pbfhogg equivalent:
 |------|--------|
 | `-F, --input-format` | pbfhogg is PBF-only by design |
 | `-f, --output-format` | PBF output only (except `diff --format osc` and `merge-changes`) |
-| `-v, --verbose` | No per-command verbosity control |
+| `-v, --verbose` | No general verbose flag. `getid -v` reports IDs and `diff -v` shows change details |
 | `--progress` / `--no-progress` | No progress bars |
 | `--fsync` | Always enabled (no flag needed) |
-| `-H, --with-history` | Current-snapshot tool, no history file support |
+| `-H, --with-history` | No such switch. `time-filter` reads history files |
 | `--buffer-data` | Pipelined writer handles buffering internally |
 | `extract -S, --option` | Strategy options are fixed: complete-ways always includes parent relations (osmium's `relations=true`), smart completes `multipolygon` and `boundary` (osmium's `types=multipolygon,boundary`), with no `complete-partial-relations` or `tags` filter. See [DEVIATIONS.md](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#extract-per-strategy-membership-against-osmium) |
 | `--index-type` | `auto` (default; runtime routing between the other two, see [reference/pipeline.md](https://github.com/folknor/pbfhogg/blob/main/reference/pipeline.md)), `sparse`, `external` (bounded-memory join with sequential I/O). Different valid values from osmium's `-i, --index-type`. |

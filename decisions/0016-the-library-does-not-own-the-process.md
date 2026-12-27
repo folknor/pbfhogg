@@ -6,7 +6,8 @@ Status: Accepted
 ## Decision
 
 Leave process state and shared-host policy to the caller so concurrent runs
-can coexist. The caller controls allocator settings, descriptor limits,
+can coexist. The caller controls signals (including handler installation),
+allocator settings, descriptor limits,
 input page-cache eviction, the global Rayon pool, framing panic handling,
 environment access, warnings and stderr. Each invocation gets an explicit
 `Host` for resources, diagnostics, execution, page-cache policy and process

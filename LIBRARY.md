@@ -172,10 +172,10 @@ The first two return an error for a level that does not exist. Zlib uses `zlib-r
 
 ## BlobHeader extensions
 
-`PbfWriter` automatically embeds additional metadata in BlobHeader fields that standard PBF readers silently skip (per protobuf wire format rules for unknown fields):
+`PbfWriter` can include two indexes in a blob header:
 
-- **Indexdata** (field 2): element type, ID range, and spatial bounding box per blob. Enables O(1) blob classification for merge, sort, and spatial filtering without decompression.
-- **Tagdata** (field 4): set of unique tag key strings per blob. Enables skipping decompression of blobs that provably lack required tag keys.
+- **Indexdata** (field 2): element type and ID range. Empty blobs and blobs mixing element types have no such index. Only node blobs can also have a bounding box. Enables O(1) blob classification for merge, sort, and spatial filtering without decompression.
+- **Tagdata** (field 4): the set of tag keys in the blob. The writer drops the set if it would overflow the header. Enables skipping decompression of blobs that provably lack required tag keys.
 
 ## Correctness
 

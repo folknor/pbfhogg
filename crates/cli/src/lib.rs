@@ -1670,23 +1670,15 @@ enum Command {
         #[arg(long)]
         strip_tagdata: bool,
         /// Replace `BlobHeader.tagdata` on every OsmData blob with a
-        /// well-formed tag key index naming one key the blob does not carry.
-        /// The result parses cleanly and lies, so `tags-filter` skips blobs
-        /// whose elements match - the adversarial case `--strip-tagdata`
-        /// cannot produce, since a missing index is decoded rather than
-        /// trusted. Header-only, so it cannot be combined with a
-        /// blob-re-encoding flag.
+        /// tag index naming only pbfhogg:degrade:no-such-key. The payload
+        /// is not checked, so this can match the actual key set. Header-only.
         #[arg(
             long = "corrupt-tagdata",
             conflicts_with_all = ["strip_tagdata", "degrade_decode"]
         )]
         corrupt_tagdata: bool,
-        /// Replace `BlobHeader.indexdata` on every OsmData blob with a
-        /// well-formed index that is false: same element kind,
-        /// inflated count (lowered where more would be no index to a
-        /// reader), widened max ID. Produces the file `inspect`
-        /// reports from without decoding anything, which is what
-        /// `inspect --distrust-metadata` exists to see through.
+        /// Change the count and raise the maximum ID up to the signed
+        /// 64-bit limit. Requires readable indexdata on every data blob.
         #[arg(
             long = "corrupt-indexdata",
             conflicts_with_all = ["strip_indexdata", "degrade_decode"]
@@ -1694,7 +1686,8 @@ enum Command {
         corrupt_indexdata: bool,
         /// Rotate the element *kind* in every OsmData blob's
         /// `BlobHeader.indexdata` - node to way to relation to node - leaving
-        /// count and ID range honest. The kind is what per-kind blob
+        /// count and ID range alone. Requires readable indexdata on every
+        /// data blob. The kind is what per-kind blob
         /// schedules select on, so this is the corruption that makes a
         /// consumer skip a blob entirely rather than misreport it. Header-only.
         #[arg(
@@ -1728,8 +1721,7 @@ enum Command {
         /// Proceed on input without blob-level indexdata, which the decode
         /// path (--unsort, --unsort-intra, --strip-locations, --drop-ids)
         /// would otherwise refuse; it falls back to scanning every blob for
-        /// every kind. The header-only flags never refuse, so --force needs
-        /// a decode-path flag
+        /// every kind. --force requires a decode-path flag
         #[arg(long, requires = "degrade_decode")]
         force: bool,
         #[command(flatten)]

@@ -134,6 +134,10 @@ another fault than its own. What is left was not looked at:
 - The rule sees patterns. A test that binds the message and never compares it,
   or compares two errors by `std::mem::discriminant`, passes it. The three such
   comparisons there were are gone.
+- The experiment that made the refusal of a missing required field panic, to see
+  which tests meet it, was run over the `full` profile and found nothing wrong.
+  It left out `full_registered_pool_instrument` and the tests that only other
+  feature sets build.
 
 Kind: weak tests.
 
@@ -246,3 +250,71 @@ A cancellation scenario that claimed to run the two-pass route of a simple
 multi-extract ran the fused one, because its fixture had too few blobs that
 share IDs. A marker holds that scenario now. Other test files describe the route
 their fixtures take in comments only.
+
+## VER-207 - What the tests of a refused direct open do not reach
+
+Reported by: the implementer of the direct refusal arm (2026-12-27); read from
+source.
+
+- No whole operation runs with an output backend (`OutputBackend::Direct` or
+  io_uring) refused `O_DIRECT` at the staging file. `direct_io::create_for_write`
+  has no such fault; `refuse_output_backend` stands in for the whole backend.
+- The refusal arm of the pinned cells refuses direct opens of the input alone.
+  `apply-changes` on its owned route and the entries without a pinned cell with a
+  direct open have none; the splice route has one.
+- No CLI test was found that shows what a user sees when the file system refuses
+  `--direct-io`: exit status 3 and the text. The library error is tested. A FIFO
+  will not do as an input, since it is refused earlier as not a regular file, and
+  a file under `/proc` would be refused by the kernel. Not checked: whether a
+  test covers the status through a hook.
+- On a file system that refuses direct I/O a direct pinned cell ends at its
+  reference, so the opens, error text and untouched destination of a real
+  refusal are not checked there. The injected arm checks them elsewhere.
+- Idea, unverified: no test looks at what `diff` wrote to the caller's writer
+  when a direct open is refused. It opens both inputs before it writes, so
+  nothing should be there, but the test drops the buffer on an error (`run` in
+  `fault_diff_input.rs`) and no document promises an untouched writer.
+
+Kind: coverage gap.
+
+## VER-208 - Complete-ways and smart pinned cells do not check which phases ran
+
+Reported by: the implementer of the direct refusal arm (2026-12-27). An idea.
+
+The complete-ways and smart cells of `fault_extract_input.rs` check that each
+output has elements of every kind, but not which phases ran. Their engines emit
+markers that a cell could declare, as the simple routes do.
+
+Kind: coverage gap.
+
+## VER-209 - Two fixtures that can carry a second fault
+
+Reported by: the implementers of the direct refusal arm and of the wording pass
+(2026-12-27); read from source.
+
+- `guard_cases` in `read/frame_conformance_tests.rs` has a second `OSMHeader`
+  whose datasize is 0 and pins that the size is what is refused. Which of two
+  faults is reported is not promised, so the case holds an order nobody promised.
+- `mutate_blob_payload` (`crates/lib/tests/common/adversarial.rs`) rebuilds the
+  BlobHeader with fields 1 to 4 only, and its doc does not say that the
+  way-member bitmap (field 5) is dropped. On a way blob of a file that declares
+  `pbfhogg.WayMembers-v1`, a test that means to change the payload would add a
+  second fault. Unverified: no test was found or ruled out that does so.
+
+Kind: weak tests.
+
+## VER-210 - Printed commands are compared as text and never run through a shell
+
+Reported by: the scout and implementer of the advice item (2026-12-27); read
+from source.
+
+- No test runs a `$'...'` word through a shell; it was tried once by hand in bash
+  and zsh. The tests hold the printed text, and a decoder in `pbfhogg-verify`
+  reads the form.
+- That decoder (`advice_operands`, `verify_input_order.rs`) compares the word to
+  the operand and never hands it to the command line parser, so two spellings of
+  one path can be judged differently there. `printed_recipe` in
+  `cli_flag_contract.rs` runs the command but splits one line on whitespace, so
+  it cannot read a quoted word.
+
+Kind: coverage gap.

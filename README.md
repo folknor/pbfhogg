@@ -25,14 +25,16 @@ Built with LLMs. See [LLM.md](LLM.md).
 - **Read** `.osm.pbf` files sequentially, in parallel (`par_map_reduce`), or with a 3-stage pipelined decoder
 - **Write** valid `.osm.pbf` files with `HeaderBuilder`, `BlockBuilder`, and `PbfWriter` - dense node packing, delta encoding, configurable compression (none, zlib, zstd)
 - **Blob passthrough** for copying unmodified blobs during merge/cat - kernel-space copy eliminates userspace buffer overhead
-- **Blob indexdata** - embeds element type + ID range + spatial bbox in BlobHeader for O(1) blob classification without decompression
-- **Blob tag index** - per-blob tag key metadata enables skipping decompression of blobs that provably lack required tag keys
+- **Blob indexdata** - records kind and ID range for nonempty, single-kind blobs. Node blobs can also carry a bounding box
+- **Blob tag index** - a key list can rule out matches without decompression. The writer omits it if it would overflow the header
 - **O_DIRECT I/O** - optional `linux-direct-io` feature bypasses the page cache for planet-scale reads and writes
 - **io_uring writes** - optional `linux-io-uring` feature for maximum throughput when I/O-bound
 
 ## Planet scale
 
 Every command listed below runs on the full planet on normal hardware, within 28 GB of RAM. Measured on the developer's host `bygg`: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements).
+
+The extract and inverted tag filter rows use current CLI spellings for the historical measurements.
 
 | Command | Wall | Peak anon RSS |
 |---------|------|---------------|
@@ -49,7 +51,7 @@ Every command listed below runs on the full planet on normal hardware, within 28
 | `check --refs` | 18.9 s | 2.08 GiB |
 | `diff -j 16` (two independent 47-day-apart planets, text) | 113 s | 1.36 GiB |
 | `diff --format osc -j 16` (two independent 47-day-apart planets) | 127 s | 1.29 GiB |
-| `extract --complete` (Europe bbox) | 113 s | 2.64 GiB |
+| `extract` (default complete ways, Europe bbox) | 113 s | 2.64 GiB |
 | `extract --simple` (Europe bbox) | 104 s | 2.45 GiB |
 | `extract --smart` (Europe bbox) | 118 s | 2.74 GiB |
 | `getid` | 0.10 s | not sampled |
@@ -61,12 +63,12 @@ Every command listed below runs on the full planet on normal hardware, within 28
 | `inspect tags` (key counts, as `osmium tags-count`) | 19.2 s | 460 MiB |
 | `merge-changes` (1-OSC daily) | 0.85 s | 48 MiB |
 | `merge-changes` (7-OSC, ~1 week of dailies) | 3.1 s | 204 MiB |
-| `multi-extract --simple -c` (5 regions, Europe bbox) | 125 s | 3.71 GiB |
-| `multi-extract --smart -c` (5 regions, Europe bbox) | 140 s | 4.22 GiB |
+| `extract --simple --config` (5 regions, Europe bbox) | 125 s | 3.71 GiB |
+| `extract --smart --config` (5 regions, Europe bbox) | 140 s | 4.22 GiB |
 | `renumber` | 90.0 s | 4.14 GiB |
 | `sort` (already-sorted input) | 48.3 s | 14 MiB |
 | `tags-filter` (default two-pass, `w/highway=primary`) | 34.2 s | 2.16 GiB |
-| `tags-filter -i w/highway=primary` (invert-match) | 180 s | 6.90 GiB |
+| `tags-filter --invert-match w/highway=primary` (invert-match) | 180 s | 6.90 GiB |
 | `tags-filter -R highway=primary` | 32.2 s | 424 MiB |
 | `time-filter` (snapshot, cutoff 2024-01-01) | 116 s | 650 MiB |
 
@@ -143,7 +145,7 @@ writer.flush()?;
 
 ```
 pbfhogg inspect <file>                    File inspection (blocks, ordering, counts)
-pbfhogg inspect --indexed <file>          Check if PBF has indexdata (exit code 0/1)
+pbfhogg inspect --indexed <file>          Probe the first data blob for indexdata (header alone counts as indexed)
 pbfhogg inspect tags <file>               Tag key frequencies (key=value with an expression)
 pbfhogg check <file> --ids                Validate ID uniqueness and ordering
 pbfhogg check <file> --refs               Validate referential integrity
@@ -160,7 +162,7 @@ pbfhogg add-locations-to-ways <f> -o <o>  Embed node coordinates in ways
 pbfhogg apply-changes <base> <osc> -o <o> Apply OSC diff (--locations-on-ways)
 pbfhogg merge-changes <oscs...> -o <out>  Merge multiple OSC files (--simplify)
 pbfhogg diff <old> <new>                  Compare two PBFs (-v verbose, --format osc)
-pbfhogg digest <file>                     Encoding-independent digest of header and elements (--form content)
+pbfhogg digest <file>                     Digest header and elements by default (--form content omits header and metadata)
 pbfhogg tags-filter <file> -o <out> <exp> Filter by tag expressions (PBF or OSC input)
 pbfhogg getid <file> -o <out> <ids>       Extract elements by ID (--invert to remove)
 pbfhogg getparents <file> -o <out> <ids>  Find ways/relations referencing given IDs
@@ -170,9 +172,9 @@ pbfhogg build-geocode-index <f> -o <dir>  Build reverse geocoding index
 pbfhogg geocode-query <dir> <points>      Reverse geocode LAT LON lines, JSON per line
 ```
 
-All write commands accept `--compression` (`none`, `zlib`, `zstd`, or with level: `zlib:9`). Default is `zlib:6` for osmium interop (`renumber`: `zlib:1`). For internal pipelines that don't need osmium/JOSM compatibility, `zstd:1` can be a substantial wall-time win where output compression is what limits the pipeline.
+For PBF output, `--compression` selects the codec for newly encoded blobs (`none`, `zlib`, `zstd`, or with level: `zlib:9`). Default is `zlib:6` for osmium interop (`renumber`: `zlib:1`). For internal pipelines that don't need osmium/JOSM compatibility, `zstd:1` can be a substantial wall-time win where output compression is what limits the pipeline.
 
-Commands that need indexdata refuse a PBF without it. Pass `--force` for the slower fallback, or index the file once with `pbfhogg cat input.osm.pbf -o indexed.osm.pbf`.
+Commands that need indexdata refuse a PBF without it. Index the file once with `pbfhogg cat input.osm.pbf -o indexed.osm.pbf`. Where offered, `--force` permits a slower fallback. `renumber` has no fallback. For `build-geocode-index` use `--allow-unindexed`, since `--force` also permits overwrite.
 
 **Applying several diffs:** merge them first, then apply once. Each `apply-changes` rewrites the whole base; the merge is cheap.
 
@@ -181,7 +183,7 @@ pbfhogg merge-changes --simplify day1.osc.gz ... day7.osc.gz -o week.osc.gz
 pbfhogg apply-changes planet.osm.pbf week.osc.gz -o updated.osm.pbf
 ```
 
-`--simplify` keeps only the last change per object, which also cuts the memory `apply-changes` holds the OSC in. List the diffs in sequence order; out of order, it refuses.
+`--simplify` keeps only the last change per object, which also cuts the memory `apply-changes` holds the OSC in. List the diffs oldest first. By default it refuses a version below the highest already seen for that object, including deletes. Equal versions are allowed. This does not check the order of the files.
 
 See [docs/cli/commands.md](docs/cli/commands.md) for detailed command documentation, [docs/guide/advanced.md](docs/guide/advanced.md) for O_DIRECT, io_uring, index types and embedding the library (`Host`, scratch).
 

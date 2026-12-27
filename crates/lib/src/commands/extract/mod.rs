@@ -754,7 +754,10 @@ fn parse_extract_geometry(
 ///     Path::new("denmark.osm.pbf"),
 ///     &regions,
 ///     outputs,
-///     &ExtractManyOptions::default(),
+///     &ExtractManyOptions {
+///         allow_unindexed: true,
+///         ..ExtractManyOptions::default()
+///     },
 ///     host,
 /// )?;
 /// for ((name, _), stats) in cities.iter().zip(&stats) {
@@ -1175,6 +1178,7 @@ fn output_facts(
 /// )?;
 /// let options = ExtractOptions {
 ///     strategy: ExtractStrategy::Smart,
+///     allow_unindexed: true,
 ///     ..ExtractOptions::default()
 /// };
 /// let stats = extract(

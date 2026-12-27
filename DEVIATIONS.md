@@ -92,8 +92,10 @@ is well-formed and nothing in it tells.
 
 **osmium behavior:** No policy. `add-locations-to-ways` stores every node
 record in its location index; a duplicate ID at a different coordinate is
-resolved by the index type (the dense index keeps the last record in stream
-order, the sparse one returns whichever the unstable sort leaves first).
+resolved by the index type. With the default `flex_mem` and node IDs
+in nondecreasing order, sparse lookup finds the first record and dense
+storage keeps the last. If IDs go backwards, the handler requests a sort
+before lookup and the sparse sort need not preserve equal IDs' order.
 `apply-changes --locations-on-ways` keeps the first base record it meets.
 
 **pbfhogg behavior:** A node ID the command uses to resolve a way location
@@ -804,6 +806,12 @@ When `-d` is supplied, all configured outputs stay under the requested output
 root, while paths already below the configured root retain their useful
 subdirectory structure.
 
+## renumber: replication state
+
+For PBF input and output, `osmium renumber` starts with the input header
+and carries its replication timestamp, sequence number and base URL.
+`pbfhogg renumber` drops all three before applying output header overrides.
+
 ## renumber: orphan-reference handling
 
 **osmium behavior:** When a way ref or relation member points to an object not
@@ -1085,6 +1093,12 @@ its import properties) then stay on the base's feed instead of switching a
 regional extract to their planet-feed default. An explicit
 `--output-header osmosis_replication_base_url=` drops it as osmium would.
 
+## time-filter: snapshot cutoff
+
+`pbfhogg time-filter` requires one timestamp and selects a snapshot.
+`osmium time-filter` also accepts no timestamp (the current time) or
+two timestamps (a range).
+
 ## time-filter: the sequence number does not outlive the replication state
 
 `osmium time-filter` (`command_time_filter.cpp`) lowers the output's
@@ -1149,12 +1163,6 @@ or with `--distrust-metadata`, that schedule includes every data blob, so
 closure can refuse malformed fields on records the output would discard.
 The one-pass `--omit-referenced` route and public block construction use full
 validation.
-
-## diff PBF: full validation for decoded indexed text blocks
-
-Indexed text diff fully validates each block it decodes before comparing
-or displaying its rows. This includes structural checks on fields that
-the selected equality or display options may leave unused.
 
 ## extract PBF: validation follows classification and retained output
 

@@ -3,7 +3,7 @@
 //! | To | Call | Command |
 //! |---|---|---|
 //! | export nodes, and ways that have locations in the file | [`export`] | `export` |
-//! | export ways, taking the locations from the nodes in the file | [`locate_and_export_ways`] | `export --resolve-way-locations` |
+//! | export ways, taking node locations from a sorted, indexed PBF | [`locate_and_export_ways`] | `export --resolve-way-locations` |
 //!
 //! In OpenStreetMap a way has no coordinates of its own, only the IDs of its
 //! nodes. Some files have the locations stored with the ways as well, and declare

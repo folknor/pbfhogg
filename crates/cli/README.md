@@ -45,7 +45,7 @@ any input is opened), the exit codes and the output contract are in the
 
 ## Indexdata
 
-pbfhogg embeds blob-level index metadata (element type, ID range, spatial bbox, tag keys) in BlobHeader fields. Commands like `apply-changes`, `sort`, `tags-filter`, and `extract` use this to skip decompression of irrelevant blobs. Generate an indexed PBF with:
+A blob header can record the element type and ID range of a nonempty blob holding a single kind of element. Only node blobs can also carry a bounding box. The writer omits the tag key list if it would overflow the header. Commands like `apply-changes`, `sort`, `tags-filter`, and `extract` use this to skip decompression of irrelevant blobs. Generate an indexed PBF with:
 
 ```
 pbfhogg cat input.osm.pbf -o indexed.osm.pbf

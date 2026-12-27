@@ -8,7 +8,7 @@
 //! | bring a PBF up to date | [`apply_changes`] | `apply-changes` |
 //! | put change files together | [`merge_changes`] | `merge-changes` |
 //! | the same, keeping only the last change of each object | [`simplify_changes`] | `merge-changes --simplify` |
-//! | keep only the changes with certain tags | [`filter_changes`] | `tags-filter` |
+//! | filter by tag, keeping all deletes and all creates and modifies marked `visible="false"` | [`filter_changes`] | `tags-filter` |
 //! | get the changes between two PBFs | [`derive_changes`] | `diff --format osc` |
 //! | read the differences between two PBFs | [`diff`] | `diff` |
 //! | count them | [`diff_stats`] | `diff --quiet` |

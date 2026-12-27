@@ -34,11 +34,14 @@ cargo install pbfhogg-cli
 # Inspect a PBF file
 pbfhogg inspect denmark.osm.pbf
 
+# Add indexdata to a download for the next two commands
+pbfhogg cat denmark.osm.pbf -o indexed.osm.pbf
+
 # Extract a region
-pbfhogg extract denmark.osm.pbf -o copenhagen.osm.pbf -b 12.4,55.6,12.7,55.8
+pbfhogg extract indexed.osm.pbf -o copenhagen.osm.pbf -b 12.4,55.6,12.7,55.8
 
 # Apply a daily diff
-pbfhogg apply-changes denmark.osm.pbf changes.osc.gz -o updated.osm.pbf
+pbfhogg apply-changes indexed.osm.pbf changes.osc.gz -o updated.osm.pbf
 ```
 
 ## Features
@@ -46,9 +49,9 @@ pbfhogg apply-changes denmark.osm.pbf changes.osc.gz -o updated.osm.pbf
 - **Read** PBF files sequentially, in parallel, or with a 3-stage pipelined decoder
 - **Write** valid PBF files with dense node packing, delta encoding, and configurable compression
 - **Blob passthrough** - unmodified blobs are copied as raw bytes, no decompression needed
-- **Blob indexdata** - element type, ID range, and spatial bbox embedded per blob for fast filtering
-- **25+ CLI commands** - inspect, sort, extract, merge, diff, tags-filter, getid, and more
-- **Cross-validated** against osmium on all commands
+- **Blob indexdata** - element type and ID range for nonempty, single-kind blobs, with an optional bounding box for nodes
+- **CLI commands** include `extract`, `merge-changes` and `diff`
+- **Cross-validation** against osmium covers operations such as `extract` and `diff`
 
 ## Next Steps
 

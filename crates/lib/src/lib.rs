@@ -68,8 +68,8 @@ Building needs a C compiler, for libzstd, and no `protoc`.
 
 ## Example: Count ways
 
-Here's a simple example that counts all the OpenStreetMap way elements in a
-file:
+Both examples read the test file shipped in the source tree. Replace
+`tests/test.osm.pbf` with the path to your own PBF in an application.
 
 ```rust
 use pbfhogg::{ElementReader, Element};

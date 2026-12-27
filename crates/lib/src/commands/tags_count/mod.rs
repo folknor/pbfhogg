@@ -154,8 +154,8 @@ pub struct CountTagsOptions {
     /// The order of the rows. The default is the most frequent first.
     pub order: TagCountOrder,
     /// How many threads decode and count. `Auto` derives it from
-    /// [`Host::resources`](crate::host::Host::resources). The result does not
-    /// depend on it.
+    /// [`Host::resources`](crate::host::Host::resources). The counts do not
+    /// depend on it. If several blobs fail, which error you get can vary.
     pub parallelism: crate::Parallelism,
     /// Decode every blob, instead of trusting what its indexdata and its list
     /// of tag keys say it holds.
@@ -255,11 +255,13 @@ impl CountTagsOptions {
 ///
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
 ///   a regular file.
-/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has
-///   no indexdata, the count
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the first data
+///   blob lacks indexdata, the count
 ///   [requires it](CountTagsOptions::requires_indexdata) and
-///   [`allow_unindexed`](CountTagsOptions::allow_unindexed) is off, or only
-///   some of the blobs have it, whatever the options.
+///   [`allow_unindexed`](CountTagsOptions::allow_unindexed) is off. This can
+///   fail before any later indexed blob is seen (`partial: false`). Seeing
+///   both indexed and unindexed data blobs fails with `partial: true`
+///   whatever the options.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob holds another kind of element than its indexdata claims, and
 ///   [`distrust_blob_indexes`](CountTagsOptions::distrust_blob_indexes) is off.

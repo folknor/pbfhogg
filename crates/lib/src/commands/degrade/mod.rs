@@ -342,40 +342,17 @@ pub struct DegradeFlags {
     /// `--strip-indexdata` it is a header-only change, so it composes with
     /// the passthrough path and leaves `indexdata` alone.
     pub strip_tagdata: bool,
-    /// Replace every blob's `BlobHeader.tagdata` (field 4) with a *valid but
-    /// wrong* tag key index: a well-formed index naming one key no OSM file
-    /// uses, so it parses cleanly and claims the blob carries none of the keys
-    /// it actually carries.
-    ///
-    /// This is the adversarial case `--strip-tagdata` cannot produce.
-    /// Stripping removes the hint, and a blob with no hint is decoded rather
-    /// than skipped, so a stripped file only exercises the slow path and can
-    /// never produce a wrong answer. A *lying* hint makes `tags-filter` skip
-    /// blobs whose elements match, emit fewer elements than it should, and
-    /// report a cheerful "N blobs skipped by tag index" while doing it. That
-    /// is the failure mode blob-level tag-index skipping risks, and until this
-    /// flag existed there was no way to write a test that produced it.
-    ///
-    /// Header-only, so it runs on the passthrough path only: a re-encode
-    /// would rebuild the hint correctly. Mutually exclusive with
-    /// `--strip-tagdata`: both target field 4.
+    /// Replace the tag index with one naming only
+    /// `pbfhogg:degrade:no-such-key`. This can hide matches from a tag
+    /// filter. A blob with exactly that key set still has an accurate index.
+    /// Header-only and mutually exclusive with `strip_tagdata`.
     pub corrupt_tagdata: bool,
-    /// Replace every blob's `BlobHeader.indexdata` (field 2) with a *valid but
-    /// wrong* index: same element kind, inflated `count` (lowered where more
-    /// would be no index to a reader), widened `max_id`.
-    ///
-    /// The counterpart of `corrupt_tagdata` for the other sidecar hint, and
-    /// the fixture `inspect --distrust-metadata` exists for. `inspect`
-    /// answers counts and ID ranges straight out of indexdata whenever every
-    /// blob has some, so on a file with a lying index it reports the lie as a
-    /// measurement. The kind is preserved deliberately: mislabelling it would
-    /// derail the per-kind classify schedules everywhere and obscure the one
-    /// property under test.
-    ///
-    /// Header-only, and mutually exclusive with `--strip-indexdata`.
+    /// Change the count and raise the maximum ID up to `i64::MAX`.
+    /// Requires readable indexdata on every data blob.
+    /// Header-only and mutually exclusive with `strip_indexdata`.
     pub corrupt_indexdata: bool,
     /// Rotate every blob's `BlobHeader.indexdata` element *kind* - node ->
-    /// way -> relation -> node - leaving count, ID range and bbox honest.
+    /// way -> relation -> node. Requires readable indexdata on every data blob.
     ///
     /// The kind is the field the per-kind classify schedules select blobs on
     /// (`build_classify_schedule`), so mislabelling it is the corruption that
@@ -829,16 +806,15 @@ fn degrade_passthrough(
     })
 }
 
-/// The key a `--corrupt-tagdata` index claims the blob carries. Chosen so no
-/// real OSM tag can collide with it: any expression naming it would have to be
-/// written on purpose.
+/// The key a `--corrupt-tagdata` index claims the blob carries. The rewrite
+/// does not inspect the payload for a collision.
 const CORRUPT_TAGDATA_KEY: &[u8] = b"pbfhogg:degrade:no-such-key";
 
 /// The lying `BlobIndex` to write for one blob, or `None` when no
 /// index-corrupting flag is active.
 ///
 /// Both corruptions go through `BlobIndex::serialize`, the same encoder the
-/// honest path uses, so what lands on the wire is a structurally valid v2
+/// honest path uses, so what lands on the wire is an
 /// index that deserializes to exactly the values set here. That is the whole
 /// point: a malformed index would be rejected by the reader's own validation
 /// and every test built on it would be proving that validation works rather
@@ -906,7 +882,7 @@ fn reframe_raw(
     }
     if corrupt_tagdata {
         // Field 4 was just removed above; re-emit it carrying an index that
-        // parses cleanly and describes a blob other than this one.
+        // names a fixed key regardless of the payload.
         let bogus = crate::blob_meta::encode_tag_index(std::iter::once(CORRUPT_TAGDATA_KEY))
             .ok_or_else(|| Error::internal("could not encode the corrupt tag index"))?;
         protohoggr::encode_bytes_field(&mut header_buf, 4, &bogus);

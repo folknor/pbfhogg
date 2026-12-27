@@ -101,7 +101,7 @@ platform refusals and interruptions keep their own statuses.
 A command that re-encodes elements can build an output block too large for
 one blob (the 32 MiB payload limit, or an encoded body past the 32 MiB
 blob size) although every input blob fits: a rebuilt string table, or a
-codec change, can make it larger. `cat`, `extract`, `multi-extract`,
+codec change, can make it larger. `cat`, `extract` (including `--config`),
 `tags-filter`, `getid`, `getparents` and `time-filter` cut such a block as
 `sort` does (see [sort](#sort)), with the same remaining refusals (exit
 `2`). `repack` and `degrade` refuse it instead (their layouts are count
@@ -371,7 +371,7 @@ expressions check rather than clap's.
 | sort | every path but `--distrust-metadata`, which decodes every blob whatever it carries | - |
 | repack, getid (with or without `--invert`) | every path | - |
 | inspect tags | `--type`, or expressions that together leave some element type out (`w/highway`, not `highway` or `w/highway highway`) | any other run, which skips no blob on indexdata |
-| degrade | the decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`) | only header-only flags |
+| degrade | the decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`) | header-only runs. Both `--corrupt-indexdata` and `--corrupt-indexdata-kind` require readable indexdata on every data blob even then |
 | tags-filter | PBF input, except `-R` with expressions that name every element type | `--invert-match`, `--distrust-metadata` (neither refuses), `-R` whose expressions name every element type, OSC input |
 | extract | complete-ways and `--smart` | `--simple` |
 | inspect | `--nodes` | anything but `--nodes` |
@@ -466,7 +466,8 @@ header follows from them.
   them), and they are only as true as the input headers they come from. The
   base URL is kept when every input names the same one; the timestamp and
   sequence number only when every input carries the same timestamp, sequence
-  number and base URL. time-filter writes `min(input timestamp, cutoff)` and
+  number and base URL. time-filter leaves a missing timestamp absent,
+  caps a present one at the cutoff and
   keeps the sequence number only when the input's timestamp is known and not
   after the cutoff. apply-changes keeps the base URL only: its output is past
   the base's position, at one it cannot name (an OSC has no sequence number,
@@ -942,7 +943,7 @@ pbfhogg inspect tags [OPTIONS] <FILE> [EXPRESSIONS]...
 | `--anomalies` | Show blocks outside inspect's per-type median thresholds, plus mixed and empty blocks |
 | `--extended` | Extended scan: timestamp range, data bbox, metadata coverage, ordering. Coverage counts objects whose field carries an available value, as `osmium fileinfo -e`: version 1 or more, non-zero timestamp, positive changeset and uid, a user name resolving to a non-empty string; each field is judged on its own value whatever the version, so a present uid 0 or empty user is no uid or user, and a user index past the string table counts as no user. The timestamp range covers non-zero timestamps only, and prints as `YYYY-MM-DDTHH:MM:SSZ`, with the exact `.SSS` milliseconds after the second holding the instant only when an extreme is not a whole second; a year outside 0000 to 9999 prints with more digits or a sign rather than refusing the file. A timestamp whose millisecond scaling by the block's `date_granularity` overflows refuses the blob as invalid data, and so does a node coordinate that does not fit a 32-bit integer of 10^-7 degrees. With no objects, "All objects have" and "Some objects have" are both `(none)`. It also reports whether any decoded element ID is negative (`Negative IDs:`, `data.has_negative_ids` in `--json` and as a `--get` key), a property of the input, not a fault. `Ordered:` (`data.objects_ordered`) says whether the decoded elements strictly ascend by type (nodes, ways, relations) and then by ID in canonical OSM order (0, then negative IDs by magnitude, then positive IDs), the order `sort` writes and `check --ids` judges; a repeated ID within a type is not ordered. It reads the element stream, not the block layout, so a block holding a node group followed by a way group is ordered although the ordering analysis counts it as a mixed segment. CORRECTNESS.md "Metadata coverage in inspect --extended" lists the boundaries against fileinfo. (`-e` used to be its short; `-e` now refuses here, naming `--extended`.) |
 | `-g, --get <KEY>` | Get a single value by key path (e.g. `header.bbox`, `data.timestamp.first`). Data and metadata paths decode the file by themselves and collect only what the key needs; each also refuses a timestamp whose scaling overflows, and `data.bbox` a coordinate that does not fit, as `--extended` does. The output is that one value and nothing else, so it is not combinable with `--json`, `--indexed`, `--nodes`, `--blocks`, `--anomalies` or `--id-ranges` (the last three only shape the full report). `--extended`, `--locations` and `--distrust-metadata` are accepted: each makes the scan decode payloads, so an `elements.*` count is counted rather than read from indexdata. A `file.*` or `header.*` key refuses `--distrust-metadata` whatever else is given, since no blob metadata can change its value. An unknown key is refused before the input is opened. For a header field that the file does not have, the command fails (exit 2) and says that the key has no value in this file; without any timestamp or node, `data.timestamp.*` or `data.bbox` prints an empty line. |
-| `--json` | Machine-readable JSON output (`schema_version` 6; 4 made `id_ranges.<type>.monotonic` nullable, 5 made `header.replication.timestamp` a UTC timestamp string instead of an integer of seconds, 6 made the block numbers in `blocks_detail` and `ordering.segments_head` the place of the block in the file, which differs only behind a frame of a type pbfhogg does not know). Not combinable with `--nodes` (node stats have no JSON form) or `--get`. `elements.tagged_nodes` is `null` when the scan did not measure it: indexdata carries no tag count, so the index-only fast path leaves it unmeasured (`--distrust-metadata` or any decoding flag measures it); a number is always a decoded count, or the 0 of a file without data blobs. The text report prints `(N tagged)` only for a measured positive count. |
+| `--json` | Machine-readable JSON output. With `--indexed` the only key is `indexed` (boolean). The full report is versioned (`schema_version` 6; 4 made `id_ranges.<type>.monotonic` nullable, 5 made `header.replication.timestamp` a UTC timestamp string instead of an integer of seconds, 6 made the block numbers in `blocks_detail` and `ordering.segments_head` the place of the block in the file, which differs only behind a frame of a type pbfhogg does not know). Not combinable with `--nodes` (node stats have no JSON form) or `--get`. `elements.tagged_nodes` is `null` when the scan did not measure it: indexdata carries no tag count, so the index-only fast path leaves it unmeasured (`--distrust-metadata` or any decoding flag measures it); a number is always a decoded count, or the 0 of a file without data blobs. The text report prints `(N tagged)` only for a measured positive count. |
 | `--show <TYPE_ID>` | Display a single element by ID (e.g. `n123` or `node/123`). Also accepts `w456` / `way/456` and `r789` / `relation/789`, including signed IDs. Uses indexdata to pass over non-matching blobs without decoding them; stops at the element, so a miss walks the whole file (the header's sort claim is not trusted to end it early). In a history file it is the first version found, deleted or not. A blob whose indexdata falsely excludes the element is passed over, so the answer can then be a later version or "not in the file"; `--distrust-metadata` looks in every blob instead, and `check --index` finds such a blob. A blob that is decoded and holds another kind of element than its indexdata claims is refused (exit 2) unless `--distrust-metadata` is given; its range and count are not compared. **A mode of its own**: mutually exclusive with every other `inspect` flag (`--indexed`, `--nodes`, `-j`, `--blocks`, `--id-ranges`, `--locations`, `--anomalies`, `--extended`, `--get`, `--json`, `--force`); only `--distrust-metadata` and `--direct-io` go with it. |
 | `--distrust-metadata` | Decode every blob instead of reporting counts, ID ranges and per-block stats out of the blobs' own `indexdata`. Nothing validates indexdata against the payload it describes, so on a file you are inspecting *because* you suspect it, the default fast path reports the file's claims rather than its contents. Applies to the scanning report and to `--show`, which then decodes every blob up to the one with the element: rejected alongside `--indexed`, `--nodes` on its own, and a `file.*` or `header.*` `--get` key (even when `--extended` or `--locations` sends that key through the full scan). `--nodes` does go by the indexdata, and there is no flag to stop it. Beside `--nodes` with a report flag such as `--id-ranges` it is accepted and applies to that report alone, so where a blob falsely claims a kind the two can give different numbers of nodes. |
 | `--direct-io` | Use O_DIRECT on the paths listed in the [I/O capability matrix](#io-capability-matrix) |
@@ -1000,8 +1001,8 @@ recover the original strings. Raw JSON is therefore not a terminal-safe
 display of untrusted strings; use a viewer that escapes display controls
 when reading it interactively.
 
-`schema_version` names the shape a reader of `inspect --json` can rely on.
-It increases when a change could make a reader written for the previous
+The `--indexed --json` probe has no schema version. For the full
+`inspect --json` report, `schema_version` increases when a change could make a reader written for the previous
 version misread the output: a key removed, renamed or made conditional; a
 value whose JSON type changes, a number that can now be `null` included; or
 an existing key whose meaning or accepted values change (its unit, the
@@ -1748,13 +1749,13 @@ pbfhogg degrade [OPTIONS] --output <OUTPUT> <FILE>
 | `--strip-locations` | Drop the `LocationsOnWays` header feature. Inline way-node coordinates are not preserved; downstream `add-locations-to-ways` runs see a redundancy-free starting point. |
 | `--strip-indexdata` | Clear `BlobHeader.indexdata` on every OsmData blob. Forces commands into their `--force` / non-indexed fallback paths (`sort`, `getid`, `tags-filter`). Blob payloads are not decompressed. |
 | `--strip-tagdata` | Clear `BlobHeader.tagdata` (the per-blob tag key index) on every OsmData blob, forcing `tags-filter`'s no-hint fallback path. Leaves `indexdata` intact - a tagdata-stripped file is still indexed. |
-| `--corrupt-tagdata` | Replace `BlobHeader.tagdata` on every OsmData blob with a well-formed tag key index naming one key (`pbfhogg:degrade:no-such-key`) the blob does not carry. The result parses cleanly and lies, so `tags-filter` skips blobs whose elements match and emits a short answer. This is the adversarial case `--strip-tagdata` cannot produce: a *missing* index is decoded rather than trusted, so stripping only exercises the slow path. Mutually exclusive with `--strip-tagdata`, and with every blob-re-encoding flag (which would rebuild the index correctly). `tags-filter --distrust-metadata` is what reads such a file correctly. |
-| `--corrupt-indexdata` | Replace `BlobHeader.indexdata` on every OsmData blob with a well-formed index that is false: same element kind, `count` and `max_id` inflated by 1,000,000 (`count` lowered by as much where it would pass what a reader takes for a claim). The kind is preserved deliberately, so per-kind classify schedules still route correctly and the lie is confined to the count and the highest ID. Produces the file `inspect` reports from without decoding anything - see `inspect --distrust-metadata`. Mutually exclusive with `--strip-indexdata` and with every blob-re-encoding flag. |
-| `--corrupt-indexdata-kind` | Rotate the element *kind* declared by `BlobHeader.indexdata` on every OsmData blob - node to way to relation to node - leaving `min_id`, `max_id`, `count` and the bbox honest. The kind is what per-kind blob schedules (`build_classify_schedule`) select on, so unlike `--corrupt-indexdata` this is the corruption that makes a consumer skip a blob *outright* rather than misreport it, which is why the two are separate flags. It is what makes `tags-filter --distrust-metadata` testable through relation closure and way-dependency collection rather than only through the direct-match pass. Mutually exclusive with `--strip-indexdata`, combinable with `--corrupt-indexdata`, and rejected alongside every blob-re-encoding flag. |
+| `--corrupt-tagdata` | Replace `BlobHeader.tagdata` on every OsmData blob with a well-formed tag key index naming only `pbfhogg:degrade:no-such-key`. The payload is not checked. If that is the blob's only key, the index is accurate. Otherwise the replacement can make `tags-filter` skip matching elements. This is the adversarial case `--strip-tagdata` cannot produce: a *missing* index is decoded rather than trusted, so stripping only exercises the slow path. Mutually exclusive with `--strip-tagdata`, and with every blob-re-encoding flag (which would rebuild the index correctly). `tags-filter --distrust-metadata` is what reads such a file correctly. |
+| `--corrupt-indexdata` | Replace `BlobHeader.indexdata` on every OsmData blob by adding 1,000,000 to `count` (subtracting it instead if the result would exceed the reader's limit) and adding 1,000,000 to `max_id` up to the signed 64-bit maximum. Produces the file `inspect` reports from without decoding anything - see `inspect --distrust-metadata`. Mutually exclusive with `--strip-indexdata` and with every blob-re-encoding flag. |
+| `--corrupt-indexdata-kind` | Rotate the element *kind* declared by `BlobHeader.indexdata` on every OsmData blob - node to way to relation to node - without itself changing the count or ID range. The kind is what per-kind blob schedules (`build_classify_schedule`) select on, so unlike `--corrupt-indexdata` this is the corruption that makes a consumer skip a blob *outright* rather than misreport it, which is why the two are separate flags. It is what makes `tags-filter --distrust-metadata` testable through relation closure and way-dependency collection rather than only through the direct-match pass. Mutually exclusive with `--strip-indexdata`, combinable with `--corrupt-indexdata`, and rejected alongside every blob-re-encoding flag. |
 | `--strip-bbox` | Clear `HeaderBlock.bbox` (field 1). Header-only change; no OsmData blob is touched. Exercises `inspect`'s bbox handling (`extract_header_metadata`, the `inspect --get header.bbox` fast path) and downstream/external-consumer tolerance of a file with no declared extent. Does not affect `extract --bbox`, which derives its region from the CLI argument and prunes via per-blob `indexdata` bboxes rather than reading the header. |
 | `--drop-ids <N:SEED>` | Deterministically remove exactly N distinct IDs selected globally by kind, ID, and seed, every record of each: on unique-ID input that is N elements, on input repeating an ID (one record per version) more. The summary's `dropped M elements` is the measured number of records removed. N above the input's distinct-ID count is refused before any output is written. Surviving references to removed elements intentionally dangle. |
 | `--elements-per-blob <N>` | Most elements in any output data blob on the decode path [default: 8000]. Output blobs follow the input's blob boundaries, except under `--unsort`, which packs each kind continuously to the cap, so the cap also places the `--unsort` swap. Must be > 0, and at least 2 with `--unsort` or `--unsort-intra`. Requires `--unsort`, `--unsort-intra`, `--strip-locations` or `--drop-ids`; the header-only flags encode no data blob (a usage error otherwise, exit 64). |
-| `--force` | Proceed on unindexed input on the decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`), which reads every blob in its first phase (the node phase, or the `--drop-ids` selection) to learn the kinds it holds, and then reads each blob again only in the later phases of the kinds it holds; slower. The header-only flags never refuse, so `--force` without a decode-path flag is an error. |
+| `--force` | Proceed on unindexed input on the decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`), which reads every blob in its first phase (the node phase, or the `--drop-ids` selection) to learn the kinds it holds, and then reads each blob again only in the later phases of the kinds it holds; slower. `--force` requires a decode-path flag. It cannot supply a missing index for either indexdata corruption. |
 | `--compression` | Compression of the blobs the run encodes [default: zlib]. The header-only flags encode only the OSMHeader blob; every data blob is copied with the compression it has |
 | `--direct-io` | Use O_DIRECT on the paths listed in the [I/O capability matrix](#io-capability-matrix) |
 | `--io-uring` | Use io_uring for output I/O |
@@ -1846,7 +1847,8 @@ Three strategies: `--simple` (single pass, fast, may have dangling refs), comple
 Which elements each strategy writes:
 
 - **Inside the region.** A visible node record is inside a bbox when its
-  stored decimicrodegree coordinates lie within the four edges, inclusive. A
+  coordinates lie within the four edges, inclusive. For spatial selection,
+  extract truncates node coordinates toward zero to 10^-7 degree. A
   deleted node record (`visible` false) is never inside any region,
   whatever coordinates its writer stored: it has no location, as libosmium
   reads it. Its ID can still be selected through another record of it.
@@ -1983,7 +1985,8 @@ the I/O matrix), and asks for one descriptor per region
 up front. Where a run meets several faults, which one a `--config` run
 reports can differ from the one the first region's single extract would
 report: every region is classified before any is written, and simple opens
-every output, header included, before it reads the input.
+every output and writes its header after reading the input header but
+before scanning the data blobs.
 Relative `directory` and `polygon_file` values resolve from the config file's
 directory. Relative `output` paths resolve from `directory`, or from the config
 file's directory when it is omitted. `-d` rebases configured outputs under its
@@ -2295,7 +2298,7 @@ The command refuses, in every form, exiting non-zero and printing no digest line
 - a tag, role or metadata user name whose string-table index does not resolve;
 - a node coordinate whose exact value does not fit the form's coordinate field (an `i32` decimicrodegree in `content`, an `i64` nanodegree in `full`), or an inline way location that does not fit an `i64` nanodegree (`full` and `content-locations`). A digest of such a file would hash a wrapped value; every record that still serializes has the bytes it had before this check, so the form versions are unchanged.
 
-The full form also refuses malformed prepass fields its header declares: under `pbfhogg.WayMembers-v1`, a way blob without a well-formed field-5 payload, or whose payload counts other than the block's ways or sets a bit past the last; under `pbfhogg.SharedNodePins-v1`, a way pin bitmap that is not one bit per ref rounded up to whole bytes, or that pins a position past the last ref. Where a header or a way holds one of these fields more than once, the last one counts, even if it is empty.
+The full form also refuses a claimed timestamp that does not fit in signed 64-bit milliseconds. It refuses malformed prepass fields its header declares: under `pbfhogg.WayMembers-v1`, a way blob without a well-formed field-5 payload, or whose payload counts other than the block's ways or sets a bit past the last; under `pbfhogg.SharedNodePins-v1`, a way pin bitmap that is not one bit per ref rounded up to whole bytes, or that pins a position past the last ref. Where a header or a way holds one of these fields more than once, the last one counts, even if it is empty.
 
 A refusal is the safe answer for a cache keyed on the digest: fall back to the real comparison. The promise is "refuses input failing these checks", not "refuses every corrupt file": a file cut off exactly at a blob boundary is a valid shorter file.
 
@@ -2486,10 +2489,10 @@ after). An element timestamp whose scaling by the block's
 `date_granularity` overflows 64-bit milliseconds is refused as invalid
 data, naming the element.
 
-The output's replication timestamp is the earlier of the input's and the
-cutoff; the input's sequence number is kept only when the input's timestamp
-is known and not after the cutoff, since it names the input's replication
-state, which the snapshot no longer is (see [Output header](#output-header)).
+Before [output header overrides](#output-header), an absent replication
+timestamp stays absent and a later one is lowered to the cutoff. The input
+sequence number survives only if the input timestamp is present and no
+later than the cutoff.
 
 The input must declare `Sort.Type_then_ID`, and time-filter holds it to that
 as it reads: an element sorting below the one before it is refused as
@@ -2498,10 +2501,9 @@ unsorted (exit 2; the advice is `sort --distrust-metadata`). A history input
 ascending, and an input without that feature must hold each object once;
 either broken is refused as invalid data. `sort --distrust-metadata` puts
 descending versions in order; a repeated version or object survives `sort`,
-which keeps every record. No
-indexdata is read, so a wholly unindexed input is filtered as an indexed one
-is; a partially indexed input (indexdata on some data blobs and not others)
-is refused once a read has met both kinds of data blob.
+which keeps every record. The filter checks for the presence of indexdata
+but selects records without using its claims. It refuses a partially indexed
+input once it has seen data blobs both with and without indexdata.
 
 The output holds at most one version of each object and never declares
 `HistoricalInformation`, so it can serve as an apply-changes base.
@@ -3123,7 +3125,7 @@ Where commands use `--direct-io` (O_DIRECT bypass of page cache) and `--io-uring
 | extract | Front reads direct; pread passes buffered | Single output direct; config single-pass outputs buffered | - |
 | tags-filter | Front read and -R read direct (-R by position on a regular file); two-pass preads and dependency scans buffered | All PBF writes direct; OSC refuses flag | - |
 | export | No direct I/O flag | No PBF output | - |
-| getid | Front reads and single-pass scan direct; indexed --invert, --add-referenced and ID-file preads buffered | All PBF writes direct | - |
+| getid | Front reads and single-pass scan direct (including --add-referenced for nodes alone); indexed --invert, reference traversal and ID-file preads buffered | All PBF writes direct | - |
 | getparents | Single-pass scan direct; ID-file preads buffered | All PBF writes direct | - |
 | time-filter | Header and history stream direct; snapshot classify preads buffered | All PBF writes direct | - |
 | add-locations-to-ways | Front reads and unindexed fallback stream direct; index, dependency and external-stage preads buffered | All PBF writes direct | - |

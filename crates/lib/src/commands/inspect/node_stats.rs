@@ -474,11 +474,13 @@ impl Default for MeasureNodeCoordinatesOptions {
 ///
 /// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
 ///   a regular file.
-/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has no
-///   indexdata, and both
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the first data
+///   blob lacks indexdata and both
 ///   [`allow_unindexed`](MeasureNodeCoordinatesOptions::allow_unindexed) and
 ///   [`distrust_blob_indexes`](MeasureNodeCoordinatesOptions::distrust_blob_indexes)
-///   are off, or only some of the blobs have it, whatever the options.
+///   are off. This can fail before any later indexed blob is seen
+///   (`partial: false`). Seeing both indexed and unindexed data blobs
+///   fails with `partial: true` whatever the options.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a blob that by
 ///   its indexdata holds nodes holds another kind of element, and
 ///   [`distrust_blob_indexes`](MeasureNodeCoordinatesOptions::distrust_blob_indexes)

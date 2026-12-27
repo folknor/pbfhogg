@@ -125,7 +125,11 @@ directory.
 - **A `Host` field for the scratch location, or creating the directory lazily
   inside the library.** Rejected: a cloneable `Host` hides ownership (two
   invocations could share one directory and its fixed names), and laziness
-  moves the validation to the middle of a run.
+  moves the validation to the middle of a run. There are exceptions.
+  The range merge in `sort` and `merge` (`cat --dedupe`) creates scratch
+  when it spills overlap ranges. On unindexed input `repack` creates
+  scratch beside the staging file on the first encoded way or relation
+  frame. Allow room there for the spooled ways and relations as well.
 - **Reaping stale scratch automatically.** Rejected: liveness cannot be proven
   across containers and network filesystems, and a backup may be the only copy
   of an output.

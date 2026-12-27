@@ -3673,8 +3673,8 @@ fn validate_dense_info_arrays<'a>(
 /// which for a closed way turns a ring into an open line and changes what
 /// point-in-polygon answers.
 ///
-/// The coordinate arrays are optional as a pair: a way written without the
-/// `LocationsOnWays` optional feature carries neither. When either is present
+/// The coordinate arrays are optional as a pair, whatever the header says of
+/// `LocationsOnWays`: a file may carry them undeclared. When either is present
 /// both must be, and both must run parallel to `refs` - libosmium and this
 /// crate's own writer emit one coordinate per node reference in a single loop,
 /// so a partial coordinate run is not a shape any writer produces.

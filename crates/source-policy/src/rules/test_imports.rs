@@ -274,6 +274,9 @@ mod tests {
     use super::violations;
     use crate::lex::Source;
 
+    // The sources below are input to the reader of tokens. The paths in them
+    // need not exist in the library, and some never did.
+
     fn refused(src: &str) -> Vec<String> {
         violations(&Source::new(src.to_owned()))
             .expect("supported syntax")

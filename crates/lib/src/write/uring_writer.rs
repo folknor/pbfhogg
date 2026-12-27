@@ -4,8 +4,7 @@
 //! (`super::pipeline::deliver_in_order`) into an io_uring sink instead of
 //! the buffered one. Uses
 //! `O_DIRECT` + `WriteFixed` with pre-registered
-//! aligned buffers for maximum throughput when the pipeline is I/O-bound
-//! (e.g. `Compression::None` on erofs).
+//! aligned buffers.
 //!
 //! Data is accumulated into 256 KB registered buffers (same strategy as
 //! `super::direct_writer::DirectWriter`, which only `linux-direct-io`

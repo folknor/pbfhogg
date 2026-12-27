@@ -585,7 +585,7 @@ fn roundtrip_uncompressed() {
 }
 
 /// Write a PBF with O_DIRECT, read it back, verify data integrity.
-/// Skips gracefully if O_DIRECT is not supported on the current filesystem (e.g. tmpfs).
+/// Skips if the scratch filesystem refuses O_DIRECT.
 #[cfg(feature = "linux-direct-io")]
 #[test]
 fn roundtrip_direct_io() {

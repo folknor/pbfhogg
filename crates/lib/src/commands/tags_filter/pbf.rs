@@ -2120,7 +2120,8 @@ mod tests {
 
     /// A fixed count sizes the decode pool of the single pass too: a second
     /// worker in it fails to start here, so only a run that wants one
-    /// succeeds. (The other route's workers are not in such a pool.)
+    /// succeeds. (The other route's workers are not in such a pool; the test
+    /// after this one counts them.)
     #[cfg(pbfhogg_test_hooks)]
     #[test]
     fn a_fixed_parallelism_sizes_the_single_pass() {
@@ -2146,6 +2147,43 @@ mod tests {
         let stats =
             filter_by_tags(&input, output, &parse(&["w/highway"]), &options, &host).unwrap();
         assert_eq!((stats.total_nodes(), stats.total_ways()), (0, 1));
+    }
+
+    /// A fixed count is the number of workers in every pool of the route that
+    /// follows references: pass 1, the two reads of relations, the way
+    /// dependencies and pass 2.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_fixed_parallelism_sizes_every_pool_of_the_reference_route() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        write_partial_fixture(&input, [true; 3]);
+        for jobs in 1..=3 {
+            let host = crate::host::Host::for_tests();
+            let output = crate::output::Output::new(
+                dir.path().join(format!("{jobs}.pbf")),
+                crate::output::Overwrite::Refuse,
+                &crate::host::Diagnostics::discard(),
+            )
+            .unwrap();
+            let options = FilterByTagsOptions {
+                parallelism: crate::Parallelism::from_jobs(jobs),
+                ..FilterByTagsOptions::default()
+            };
+            let stats =
+                filter_by_tags(&input, output, &parse(&["r/type=route"]), &options, &host).unwrap();
+            assert_eq!(
+                (stats.relations_from_relations, stats.ways_from_relations),
+                (1, 1),
+                "the closure ran"
+            );
+            assert_eq!(
+                stats.nodes_from_relations, 2,
+                "one is a member, the other only a node of the way"
+            );
+            let started = host.invocation.faults().pool_workers.lock().unwrap();
+            assert_eq!(*started, [jobs; 5], "{jobs} jobs");
+        }
     }
 
     type Tags<'a> = &'a [(&'a str, &'a str)];

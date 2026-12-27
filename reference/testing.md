@@ -80,8 +80,8 @@ Tests go where they couple least.
   accepts `O_DIRECT` with an alignment the transfer buffers keep, and
   an x86_64 or aarch64 kernel that lets the promise guard install its
   seccomp filter, `SECCOMP_RET_KILL_PROCESS` included. A standard Linux
-  box need not provide either (tmpfs or an overlay scratch, another
-  architecture, a kernel or an enclosing sandbox that refuses the
+  box need not provide either (a scratch filesystem that refuses
+  `O_DIRECT`, another architecture, a kernel or an enclosing sandbox that refuses the
   filter); there the gate fails on the refusal, which is its claim,
   while every other profile skips as before.
 
@@ -100,7 +100,10 @@ Tests go where they couple least.
   the pinned-cell driver (the `fault_*_input` cells, which
   also hold a direct cell whose route owes no direct open to recording
   none); the CLI cells through
-  `invoker::assert_direct_opened` on the marker stream. Cells that
+  `invoker::assert_direct_opened` on the marker stream. The
+  `output_backend` cells, which run operations on every backend (the
+  file's module doc names the exceptions), assert instead which
+  backend counted writes, and that no other did. Cells that
   open a direct file themselves (`direct_io::open_for_read`, a
   test-only wrapper) need none: the unit test
   `opens_carry_o_direct_and_count_once` in `direct_io.rs` holds that
@@ -182,7 +185,8 @@ Tests go where they couple least.
   reach row, which also carries the flag exactly when it claims a
   direction. The per-command backend cells keep their content
   assertions under the flag. The io_uring cells that write
-  also assert `writer_uring_registered_buffers` (the call's metrics in
+  also assert the ring's submissions (`output_backend`) or
+  `writer_uring_registered_buffers` (the call's metrics in
   unit and library tests, the marker stream in CLI cells), which
   proves the ring was set up; the fault plan's dispatch count, in hook
   builds only, proves a block went through it. The locked-memory allowance is per user and a writer takes
@@ -307,15 +311,17 @@ NAME` list each harness in turn to find one test.
   compiles it with its own features, which carry the same names
   (`linux-direct-io`, `linux-io-uring`), and the hook cfg
   `pbfhogg_test_hooks` reaches every package of a sweep alike, so a `cfg`
-  gate on those means the same thing in all three packages. `commands` does not: in
+  gate on those means the same thing in each of them. `commands` does not: in
   `pbfhogg` it is on by default, in `pbfhogg-cli` it is a no-op feature
   that a sweep may leave off while the library has it on. A
   `cfg(feature = "commands")` gate in a shared helper, or one on a library
   feature pbfhogg-cli does not declare (a command group such as `subset`, `osc`,
   `geocode-reader`, `geocode-builder`), would therefore silently drop CLI tests out of those
-  sweeps, so the `no-library-feature-gates-in-tests-common` textlint rule in
-  `brokkr.toml` bans every one of them under `crates/lib/tests/common/`; gate the `mod`
-  line in `crates/lib/tests/all.rs` instead. A helper crate would see only its
+  sweeps, so the `features` rule in `crates/source-policy` lets a gate under
+  `crates/lib/tests/common/` name only a build feature, holds the packages that
+  mount the directory to declaring each of those and forwarding it to the
+  library, and allows no feature gate at all in `skip.rs`, which a package without
+  the library mounts too; gate the `mod` line in `crates/lib/tests/all.rs` instead. A helper crate would see only its
   own features, and its dependency on the library would have to keep
   `commands` off for the `minimal` sweep. `crates/lib/tests/common/` holds fixtures
   only; nothing in it spawns the binary. Some files there are not modules of

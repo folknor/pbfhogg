@@ -11,7 +11,8 @@
 //! that the global pool was never used.
 //!
 //! Call `b` is `cat --type node,way --force` on the raw variant (no
-//! indexdata), which must hold nodes or ways. Every blob is decoded on the
+//! indexdata), which must hold nodes or ways: with neither, nothing is framed
+//! and the assertion fails, so such an input certifies nothing. Every blob is decoded on the
 //! calling thread and its nodes and ways are re-encoded
 //! through the pipelined writer, whose framing is dispatched to the
 //! executor. The writer counts each successfully framed payload

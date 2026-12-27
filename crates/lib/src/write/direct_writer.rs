@@ -3,9 +3,9 @@
 //! [`DirectWriter`] maintains an aligned internal buffer and flushes in
 //! aligned chunks via `write(2)`, at the alignment `crate::direct_io`
 //! discovered for the file. On final flush, writes the padded
-//! tail and calls `ftruncate` to trim to the actual byte count. This bypasses
-//! the kernel page cache entirely, preventing cache pollution during
-//! planet-scale (80 GB+) PBF writes.
+//! tail and calls `ftruncate` to trim to the actual byte count. The aim is
+//! that a planet-scale output does not fill the page cache; whether the
+//! filesystem goes around the cache is its own affair (`crate::direct_io`).
 
 use std::alloc::{self, Layout};
 use std::fs::File;

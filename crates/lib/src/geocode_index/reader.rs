@@ -1358,9 +1358,8 @@ impl Reader {
 
     /// XXH3-128 (seed zero) of every byte of the input PBF this index was
     /// built from. `format!("{:032x}", ..)` gives the same 32-digit hex as
-    /// any whole-file XXH3-128 of that file (brokkr's dataset pins,
-    /// elivagar's `input.xxh3_128`), so a consumer that hashed its PBF can
-    /// tell whether this index was built from those bytes. It identifies
+    /// any whole-file XXH3-128 of that file, so a consumer that hashed its
+    /// PBF can tell whether this index was built from those bytes. It identifies
     /// the input, under the builder's contract that the input is not
     /// changed while it is built; it says nothing about whether the index
     /// files are intact.

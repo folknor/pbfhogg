@@ -471,7 +471,7 @@ pub struct BlobReader<R: Read + Send> {
     /// Borrowed-reader callback for fadvise(DONTNEED) after each blob read. When set,
     /// the reader evicts page cache pages behind the read head, preventing
     /// sequential reads from accumulating the entire file in the page cache.
-    /// Only set for buffered FileReader - O_DIRECT has no pages to evict - and
+    /// Only set for buffered FileReader - O_DIRECT readers issue no advice - and
     /// only when the caller opted in (`evict_page_cache(true)` or a host with
     /// `PageCachePolicy::Evict`).
     #[cfg(target_os = "linux")]
@@ -838,7 +838,7 @@ impl BlobReader<FileReader> {
     /// reads of files larger than RAM.
     ///
     /// Passing `true` enables eviction, `false` disables it again. Enabling has
-    /// no effect on an O_DIRECT reader, which has no cached pages to drop, and
+    /// no effect on an O_DIRECT reader, which issues no such advice, and
     /// the whole method is a no-op off Linux.
     ///
     /// ```
@@ -913,11 +913,12 @@ impl BlobReader<FileReader> {
 
     /// Open a file for reading with O_DIRECT (bypasses page cache).
     ///
-    /// Requires the `linux-direct-io` feature. Returns an error if the
-    /// filesystem does not support O_DIRECT (e.g. tmpfs).
+    /// Requires the `linux-direct-io` feature. A filesystem that refuses
+    /// O_DIRECT gives
+    /// [`PlatformUnsupported`](crate::ErrorKind::PlatformUnsupported).
     #[cfg(feature = "linux-direct-io")]
     pub fn from_path_direct<P: AsRef<Path>>(path: P) -> Result<Self> {
-        // O_DIRECT: no pages to evict, and `evict_page_cache` keeps it so.
+        // O_DIRECT: no eviction advice, and `evict_page_cache` keeps it so.
         Self::open(path, true)
     }
 

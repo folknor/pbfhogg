@@ -12,7 +12,7 @@ pbfhogg repack input.osm.pbf -o output.osm.pbf --compression zlib:9
 pbfhogg apply-changes base.osm.pbf changes.osc.gz -o updated.osm.pbf --compression none
 ```
 
-The default, `zlib`, produces standard PBF files every tool reads. Use `none` for intermediate files or when the filesystem handles compression (erofs). Use `zstd` for a better compression ratio and faster decompression, where the tools that read the file support it. The accepted values and levels, each command's default, and which blobs the flag reaches are in the CLI reference's [Common flags](../cli/commands.md#common-flags).
+The default is `zlib`, which osmium writes by default too. Use `none` for intermediate files or when the filesystem handles compression (erofs), and `zstd` only where the tools that read the file support it: libosmium 2.23 does not. The accepted values and levels, each command's default, and which blobs the flag reaches are in the CLI reference's [Common flags](../cli/commands.md#common-flags).
 
 ## Index type for add-locations-to-ways
 
@@ -61,7 +61,7 @@ Bypass the page cache for reads and writes. Useful at planet scale to prevent ca
 pbfhogg apply-changes base.osm.pbf changes.osc.gz -o output.osm.pbf --direct-io
 ```
 
-Requires the `linux-direct-io` feature at compile time and a real filesystem (not tmpfs).
+Requires the `linux-direct-io` feature at compile time and a filesystem that [accepts `O_DIRECT`](./advanced.md).
 
 ### io_uring
 

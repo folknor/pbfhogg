@@ -279,7 +279,7 @@ However the writer ends - `flush()`, a write that reports the writer thread's fa
 
 ### to_path_direct - O_DIRECT writes
 
-Bypasses the page cache. Prevents cache pollution at planet scale (80 GB+ output). Requires the `linux-direct-io` feature and a real filesystem (not tmpfs). The path must be a regular file or absent: a FIFO, socket, device or directory is refused with `OutputError::NotAFile` before it is opened (the same holds for `to_path_uring`).
+Writes with `O_DIRECT`, so that a large output does not fill the page cache. Requires the `linux-direct-io` feature and a filesystem that [accepts `O_DIRECT`](./advanced.md). The path must be a regular file or absent: a FIFO, socket, device or directory is refused with `OutputError::NotAFile` before it is opened (the same holds for `to_path_uring`).
 
 ```rust
 use pbfhogg::Compression;
@@ -370,15 +370,15 @@ The `Compression` enum controls blob compression:
 
 | Mode | Description |
 |------|-------------|
-| `Compression::Zlib(ZlibLevel)` | Standard PBF compression. Level 6 is the default, matching osmium. Level 0-9. |
-| `Compression::Zstd(ZstdLevel)` | Better ratio and faster decompression than zlib. Not all PBF consumers support zstd yet. |
-| `Compression::None` | No compression. Fastest writes, largest files. Ideal for intermediate files or erofs storage. |
+| `Compression::Zlib(ZlibLevel)` | Zlib, which osmium writes by default too. Level 0-9, 6 is the default. |
+| `Compression::Zstd(ZstdLevel)` | Zstd. Check that whatever reads the file supports it: libosmium 2.23 refuses it. |
+| `Compression::None` | No compression, for intermediate files or a filesystem that compresses. |
 
 The levels are checked types: `Compression::zlib(level)` and `Compression::zstd(level)` (or `ZlibLevel::new` / `ZstdLevel::new`) return an error for a level the backend does not support, zlib outside 0-9 and zstd outside the linked zstd library's own range, so a writer is never handed a level that fails while encoding. Parsing a spec string (`"zlib:9"`, `"zstd:19"`) goes through the same checks.
 
 `Compression::default()` is zlib level 6 (`Compression::Zlib(ZlibLevel::DEFAULT)`).
 
-With pipelined writes (`to_path`), compression is dispatched to rayon and all modes converge to the decode + serialization floor. The choice mainly affects file size and downstream read speed.
+The pipelined constructors compress the blocks on the workers of their `Executor`, beside the thread that writes, so what a mode costs in time depends on whether these keep up. The synchronous ones compress on the calling thread. [Performance](./performance.md#write-throughput) has a comparison.
 
 Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg needs a C compiler, whichever mode you use.
 
@@ -393,7 +393,7 @@ Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg 
 
 ### Raw passthrough
 
-`write_raw` accepts pre-framed blob bytes (header + compressed data) and passes them through without decompression or re-compression. This is how commands like `apply-changes` and `sort` achieve near-zero overhead for unmodified blobs - they copy the raw bytes from the input file directly into the output.
+`write_raw` accepts pre-framed blob bytes (header + compressed data) and passes them through without decompression or re-compression. Commands like `apply-changes` and `sort` can copy unmodified blobs in the same way, and need not decode them where the input's order and indexes allow it.
 
 ## Complete example
 

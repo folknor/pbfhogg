@@ -20,13 +20,18 @@ modules that implement the commands are private to the crate, and so is
 caller does, through the group's module. Where the library has the parser
 of an argument that one command takes, it is hidden there too: `snapshot_at`
 takes seconds, and `parse_cutoff` beside it reads the argument of
-`time-filter`. Every documented operation has one shape:
+`time-filter`. The documented operations of these groups have one shape:
 
 - the inputs, the output, what else the call cannot do without (a scratch
   directory, tag expressions), `&XOptions`, `&Host`;
 - whatever has a sensible default is in the options, which implement
   `Default`, and the default options are a valid request;
 - the result is a typed value that fits the job.
+
+Two checks that share a read, `check_ids_and_references`, take the options of
+each. The geocode index is not such a group: its reader and its builder are
+modules of `pbfhogg::geocode_index`, and `build_geocode_index` takes a
+`BuildConfig` before the output.
 
 An operation that writes nothing has no output, and its result is the answer.
 What a person would type can still be an option: `count_tags` takes its tag
@@ -106,11 +111,14 @@ has the field when some valid request gives it its documented effect:
 - `header`: the header fields to write instead of the derived ones.
 
 A field can have another default in another operation, where the job calls for
-it; the docs of the field say which. Its type then has no `Default` of its
-own.
+it; the docs of the field say which. A type made for that field, as
+`References` is, then has no `Default` of its own. This says nothing of types
+with a wider use, such as `bool` or `Compression`.
 
 Operations have plain verbs for names, not the command's spelling; the table
-gives the command. A type that several groups share is at the crate root.
+gives the command. A type that several groups share is in none of their modules:
+it is at the crate root, or in the public module it belongs to, as `host::Host`,
+`geo::Bbox` and `scratch::RunScratch` are.
 
 Not every command becomes a documented operation. `degrade` is a hidden
 re-export of `transform`, and the module's docs say that the command has no
@@ -124,10 +132,11 @@ nothing else, or to remove a number of IDs picked by a seed.
 Every public item has one public path, hidden ones included. The crate root has
 what a reader of PBFs needs and what several jobs share: elements, blocks,
 blobs, inputs, outputs, errors, how output is compressed. `write` has what only
-somebody who writes a PBF needs. The other public modules are each one job, or,
-as `host`, `process`, `scratch` and `debug`, what a program says to the library
-about the process it runs in. How the source is cut into files is not to be seen:
-the modules that hold it are private. The source-policy rule `public_surface`
+somebody who writes a PBF needs. The other public modules are each one job, or a
+subject of their own as `geo` is, or, as `host`, `process`, `scratch` and
+`debug`, what a program says to the library about the process it runs in. How
+the source is cut into files is not to be seen: the modules that hold it are
+private. The source-policy rule `public_surface`
 refuses a second path to an item, and the shapes that would hide one from it, such
 as a public glob.
 

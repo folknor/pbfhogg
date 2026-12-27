@@ -115,7 +115,11 @@ impl Inputs {
         .unwrap();
         write_change_files(dir.path());
         crate::common::write_base_pbf_non_indexed(&dir.path().join("base-raw.osm.pbf"));
-        std::fs::write(dir.path().join("split-info.osm.pbf"), split_info_pbf()).unwrap();
+        std::fs::write(
+            dir.path().join("split-info.osm.pbf"),
+            crate::common::groups::split_info_pbf(),
+        )
+        .unwrap();
         Self { dir, ticket }
     }
 
@@ -147,28 +151,6 @@ fn write_change_files(dir: &Path) {
         )
         .unwrap();
     }
-}
-
-/// Node 1 at (0, 0), whose metadata is stored in two parts, its version and its
-/// changeset. No operation reads it but `concatenate` with repair.
-fn split_info_pbf() -> Vec<u8> {
-    let mut file = Vec::new();
-    let mut writer = pbfhogg::write::PbfWriter::new(&mut file, pbfhogg::Compression::None);
-    writer
-        .write_header(&pbfhogg::write::HeaderBuilder::new().build().unwrap())
-        .unwrap();
-    writer.flush().unwrap();
-    drop(writer);
-    let node = [
-        0x08, 0x02, 0x22, 0x02, 0x08, 0x01, 0x22, 0x02, 0x18, 0x05, 0x40, 0x00, 0x48, 0x00,
-    ];
-    // An empty string table, and a group with the node.
-    let mut block = vec![0x0A, 0x02, 0x0A, 0x00, 0x12, 0x10, 0x0A, 0x0E];
-    block.extend_from_slice(&node);
-    let mut blob = vec![0x0A, u8::try_from(block.len()).unwrap()];
-    blob.extend_from_slice(&block);
-    file.extend_from_slice(&crate::common::adversarial::raw_frame("OSMData", &blob));
-    file
 }
 
 /// The cutoff of the history time-filter scenario: between the second and

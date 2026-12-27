@@ -24,7 +24,7 @@ Planet-scale operations read and write 80 GB+, polluting the entire page cache a
 pbfhogg apply-changes base.osm.pbf changes.osc.gz -o output.osm.pbf --direct-io
 ```
 
-O_DIRECT requires a real filesystem (not tmpfs). The intended benefit is cache hygiene at planet scale, not wall time; whether it is faster or slower than buffered I/O depends on the command and the host, so measure on yours.
+The filesystem must accept O_DIRECT. If it refuses the open as unsupported, or reports an alignment that pbfhogg's buffers cannot keep, the command fails with exit code 3, and the library with `ErrorKind::PlatformUnsupported`. A filesystem can also accept it and still go through the page cache, as tmpfs does since Linux 6.6; before, it refused. The intended benefit is cache hygiene at planet scale, not wall time; whether it is faster or slower than buffered I/O depends on the command and the host, so measure on yours.
 
 ## io_uring writes
 
@@ -89,7 +89,7 @@ Neither the library nor the CLI changes allocator settings, and the library rais
 
 ## Compression modes
 
-The values `--compression` accepts, and which blobs it reaches, are in the CLI reference's [Common flags](../cli/commands.md#common-flags). `none` gives the fastest writes and the largest files, `zlib` the format's standard compression, and `zstd` a better ratio and faster decompression; a higher level is smaller and slower. Compression runs on the parallel pool alongside encoding, so the choice affects file size and downstream read speed as well as write time.
+The values `--compression` accepts, and which blobs it reaches, are in the CLI reference's [Common flags](../cli/commands.md#common-flags). `zlib` is the default, and what osmium writes by default. `none` is for intermediate files, or a filesystem that compresses. `zstd` is for files whose readers support it: libosmium 2.23 refuses it. How they compare in size and time depends on the data, the level and the host.
 
 Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg needs a C compiler, whichever mode you use.
 

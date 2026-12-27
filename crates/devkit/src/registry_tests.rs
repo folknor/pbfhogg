@@ -108,6 +108,32 @@ fn typed_view_refuses_ambiguous_osc_keys_and_retired_pins() {
     );
 }
 
+/// The benches judge the OSC keys they select in Lua. Both judge the same
+/// cases, which are JSON inside the Lua test.
+#[test]
+fn osc_keys_match_the_benches() {
+    let lua = include_str!("../../../benches/tests/osc-keys.lua");
+    let (_, rest) = lua.split_once("json.decode('").expect("cases begin");
+    let (json, rest) = rest.split_once("')").expect("cases end");
+    assert!(!rest.contains("json.decode("), "one list of cases");
+    let cases: serde_json::Value = serde_json::from_str(json).unwrap();
+    let keys = |list: &str| -> Vec<&str> {
+        let keys = cases[list].as_array().unwrap();
+        assert!(!keys.is_empty(), "{list}");
+        keys.iter().map(|key| key.as_str().unwrap()).collect()
+    };
+    for key in keys("valid") {
+        let sequence = crate::registry::osc_sequence(key).unwrap();
+        assert_eq!(sequence.to_string(), key);
+    }
+    for key in keys("invalid") {
+        pbfhogg_test_scratch::refused(
+            crate::registry::osc_sequence(key),
+            "(unsigned 64-bit decimal, no leading zero)",
+        );
+    }
+}
+
 #[test]
 fn edits_preserve_comments_and_escape_names() {
     let before =

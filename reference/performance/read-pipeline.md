@@ -2320,9 +2320,11 @@ Per-caller wall deltas (`--bench 1` single-shot, plantasjen, 2026-04-18):
 The 3-stage pipelined reader's stage-2 dispatcher used to `rayon::spawn`
 per blob without backpressure, and the reorder buffer admitted far-ahead
 blocks unboundedly - so decoded-block memory grew with file size, not
-with the nominal `read_ahead`/`decode_ahead` caps (elivagar measured a
-reorder high-water of 660 and a 21.5 GB RSS peak on a 19 GB North
-America run; the same unfiltered-full-scan shape was live in pbfhogg's
+with the nominal `read_ahead`/`decode_ahead` caps (another program
+reading through the library had a reorder window high-water of 660 and
+a 21.5 GB RSS peak on a 19 GB North America run: plantasjen, at that
+program's commit `899f436`, brokkr run `6a13f306`, the pbfhogg revision
+not recorded; the same unfiltered-full-scan shape was live in pbfhogg's
 own `time-filter` and `altw` sparse residual paths). Fix: an
 `AdmissionGate` with release-after-deliver permits - a permit rides each
 decoded item through the channel and reorder slot, so
@@ -2335,7 +2337,7 @@ blocks. Landed `a0a2e3b`; validated same day, all gates kept:
 | read europe pipelined | 110.2 s | 95.9 s | <= x1.05 | PASS (−13%) |
 | getid europe `--add-referenced` | ~73 s | 74.3 s | <= x1.03 | PASS (+1.8%) |
 | tags-filter europe `-R` | 19.59 s | 19.8 s | <= x1.03 | PASS (+1.1%) |
-| memory: reorder filled high-water | unbounded (660 observed) | 32 | <= 64 | PASS |
+| memory: reorder filled high-water | unbounded, filled slots not recorded | 32 | <= 64 | PASS |
 | backpressure engaged | - | `decode_admit_blocked=10216` | > 0 | PASS |
 | denmark smokes | fast | fast | no blowup | PASS |
 
@@ -2360,8 +2362,7 @@ Deliberately deferred alternative: exporting the
 `scan::classify::parallel_classify_phase` machinery as `pub` API (so
 external consumers could adopt the bounded-by-construction pread-worker
 shape) was weighed and postponed - the classify surface is still moving
-in-tree, and `pub` is a hard-to-walk-back contract. Revisit only if
-elivagar proves classify is its long-term primary read path.
+in-tree, and `pub` is a hard-to-walk-back contract.
 
 ---
 

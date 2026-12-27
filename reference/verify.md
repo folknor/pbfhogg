@@ -1747,8 +1747,8 @@ except these, each kept because nothing independent covers it:
 
 ## Migration evidence and ownership
 
-The verifier owns pbfhogg cross-validation; elivagar and nidhogg verification
-remain in brokkr. Retirement is tracked by brokkr#183. Legacy `merge` is
+The verifier owns pbfhogg cross-validation. Retirement of the legacy suite is
+tracked by brokkr#183. Legacy `merge` is
 `apply-changes`, `tags-filter-osc` is `tags-filter --input-kind osc`, and
 `derive-changes` is `diff --format osc`. There is no verification in a bench.
 Devkit supplies selection primitives; the verifier alone owns snapshot OSC

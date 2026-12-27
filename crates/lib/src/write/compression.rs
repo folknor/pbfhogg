@@ -89,15 +89,8 @@ pub enum Compression {
     Zlib(ZlibLevel),
     /// Zstd compression at the given level, default 3.
     ///
-    /// Zstd decompresses 3-5x faster than zlib at equivalent compression ratios,
-    /// making it ideal for read-heavy workflows (planet imports, tile generation).
-    /// Level 3 (zstd's default) provides a good balance of compression ratio and
-    /// speed. Higher levels (e.g. 19) compress ~10-15% better but are much slower
-    /// to write - use for archival PBFs that will be read many times.
-    ///
-    /// **Compatibility warning:** Not all PBF consumers support zstd yet. As of
-    /// 2025, osmium, osm2pgsql, and most tools only read zlib-compressed PBFs.
-    /// Use zstd for internal pipelines where you control both writer and reader.
+    /// Check that whatever reads the file supports it. libosmium 2.23, for one,
+    /// refuses zstd blobs.
     Zstd(ZstdLevel),
 }
 
@@ -115,8 +108,9 @@ impl Compression {
 
 impl Default for Compression {
     fn default() -> Self {
-        // The parser's bare "zlib" resolves to this value, and every CLI
-        // compression default is spelled "zlib". OSC gzip uses a separate
+        // The parser's bare "zlib" resolves to this value, and the CLI's
+        // default is spelled "zlib", except for renumber, which takes level 1.
+        // OSC gzip uses a separate
         // level-1 policy; it does not consume this setting.
         Compression::Zlib(ZlibLevel::DEFAULT)
     }

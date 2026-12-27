@@ -437,7 +437,9 @@ pub(crate) fn osc_entries(
     Ok(Some(out))
 }
 
-fn osc_sequence(key: &str) -> Result<u64, Error> {
+/// The sequence a key names. `benches/lib/osc.lua` applies the same rule to
+/// the keys a bench selects.
+pub(crate) fn osc_sequence(key: &str) -> Result<u64, Error> {
     let canonical = !key.is_empty()
         && key.bytes().all(|b| b.is_ascii_digit())
         && (key == "0" || !key.starts_with('0'));
@@ -446,7 +448,7 @@ fn osc_sequence(key: &str) -> Result<u64, Error> {
         .flatten()
         .ok_or_else(|| {
             Error::message(format!(
-                "osc key '{key}' is not a canonical sequence (decimal digits, no sign, \
+                "osc key '{key}' is not a canonical sequence (unsigned 64-bit decimal, \
                  no leading zero)"
             ))
         })

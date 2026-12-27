@@ -252,6 +252,10 @@ pub struct FaultPlan {
     /// spawn, `usize::MAX` before one: a run whose total is still this at its
     /// end started every required thread before any optional one.
     pub scoped_spawns_at_first_optional: AtomicUsize,
+    /// How many workers each run of a scheduled blob pool
+    /// (`scan::classify::run_unordered_per_blob_from`) or an ordered pool
+    /// (`ordered_pool::run_ordered_in`) started, in the order the pools started.
+    pub pool_workers: Mutex<Vec<usize>>,
     /// For each input blob merge's pass 1 opens to walk (aliases excepted),
     /// how many threads of its helper scope were not yet joined: the
     /// helpers of the input before are joined, not only stopped, when this
@@ -991,6 +995,7 @@ impl FaultPlan {
             optional_spawn_refuse_at: AtomicUsize::new(usize::MAX),
             optional_spawns: AtomicUsize::new(0),
             scoped_spawns_at_first_optional: AtomicUsize::new(usize::MAX),
+            pool_workers: Mutex::new(Vec::new()),
             blob_merge_unjoined_at_input: Mutex::new(Vec::new()),
             helper_walk_hold_at_frame: AtomicU64::new(0),
             helper_admissions_opened: Watched::<AtomicU64>::new(0),
@@ -1517,6 +1522,14 @@ impl FaultPlan {
             ));
         }
         Ok(())
+    }
+
+    /// Called by a pool once all its workers have started, with their number.
+    pub(crate) fn on_pool_started(&self, workers: usize) {
+        self.pool_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(workers);
     }
 
     /// Called by `threads::Scope::spawn_optional` before every optional

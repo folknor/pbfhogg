@@ -1606,6 +1606,8 @@ fn run_unordered_per_blob_from<L, R: Send, D: Send>(
                 );
             }
         }
+        #[cfg(pbfhogg_test_hooks)]
+        host.invocation.faults().on_pool_started(scope.mark());
         scope
             .spawn(move || {
                 if let Some(ready) = ready {

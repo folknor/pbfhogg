@@ -52,30 +52,6 @@ records a FAIL. The contract gives a recorded failure precedence over
 ENVIRONMENT only, so either outcome is defensible, but it should be chosen
 explicitly and both diagnostics kept.
 
-## TOOL-115 - The shared test helper gate ban lists consumer features by hand
-
-Reported by: the scouts and the implementer of the per-feature sweeps
-(2026-12-25), lateral; read from source.
-
-The textlint `no-library-feature-gates-in-tests-common` in
-`brokkr.d/lints.toml` names the library's consumer features in its pattern.
-The `features` rule in `crates/source-policy` also holds that list, and
-refuses a feature it does not know, but nothing ties the textlint to it. A
-new consumer feature that is added to the rule and not to the pattern can
-then gate something in `crates/lib/tests/common`, which `pbfhogg-cli` shares
-and where the feature does not exist, so CLI tests drop out of every sweep
-with nothing failing. Either the source-policy rule takes over the ban, or it
-checks that the pattern names every consumer feature.
-
-## TOOL-117 - The OSC key rule is written twice with nothing holding it together
-
-Reported by: the review of the stray edits (2026-12-25); idea.
-
-The rule exists in `osc_sequence` (`crates/devkit/src/registry.rs`) and in
-`benches/lib/osc.lua`, with different refusal texts and no test that holds
-them together. The Lua side cannot call the Rust side, so a shared list of
-cases is the most that is possible.
-
 ## TOOL-060 - verify inspect-tags fails a NUL key instead of erroring
 
 Reported by: the spar accounting of the verify fixture chain, from a scout

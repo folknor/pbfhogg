@@ -1812,8 +1812,8 @@ impl fmt::Display for Message<'_> {
 }
 
 /// Classify a failed `open(2)` with `O_DIRECT`. `EINVAL` and `EOPNOTSUPP`
-/// at open are the filesystem refusing direct I/O (tmpfs, some overlay and
-/// network filesystems); every other errno stays an ordinary I/O failure.
+/// at open are the filesystem refusing direct I/O (tmpfs did before Linux
+/// 6.6); every other errno stays an ordinary I/O failure.
 /// Only the open is classified this way: an `EINVAL` from a later read or
 /// write is an alignment bug, never a platform refusal. (An alignment the
 /// file reports and the buffers cannot keep is refused at open, by

@@ -22,6 +22,8 @@ toml_edit = "0.25.13"
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 
 [dev-dependencies]
+# The cases of OSC keys shared with the bench contract tests.
+serde_json.workspace = true
 pbfhogg-test-scratch = { path = "../test-scratch" }
 
 [lints]

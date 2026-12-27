@@ -819,6 +819,8 @@ where
                 return Err(error);
             }
         }
+        #[cfg(pbfhogg_test_hooks)]
+        cancel.faults().on_pool_started(scope.mark());
         drop(tx);
 
         let delivered = deliver(&rx, &gate, &queue_depth, n_tasks, config, metrics, consumer);

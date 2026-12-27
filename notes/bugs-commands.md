@@ -99,32 +99,6 @@ opposite directions, and nodes on its edges can be decided differently.
 arithmetic is osmium's on purpose, and the docs of `Polygon` mention the case.
 Open: whether to keep the parity.
 
-## CMD-145 - Comments and pages that no longer match the code
-
-Reported by: the scouts and implementers of the `subset` and `transform` entry
-points (2026-12-25); read from source.
-
-- ADR-0012: "a type that several groups share is at the crate root" does not hold
-  for `host::Host`, `geo::Bbox`, `InputSource` and `RunScratch`; "one shape"
-  leaves out `check_ids_and_references` with its two options structs; "its type
-  then has no `Default` of its own" cannot hold for a `bool` or an `Option`.
-- Fixtures of `crates/source-policy/src/rules/test_imports.rs` and
-  `lifecycle.rs` spell paths that never existed or are gone, such as
-  `pbfhogg::cat::run`. They test the reading of tokens, so nothing is wrong
-  with them.
-- `reference/datasets.md`, `reference/verify.md`,
-  `reference/performance/read-pipeline.md`, a comment in
-  `geocode_index/reader.rs` and a devkit fixture
-  (`crates/devkit/fixtures/brokkr-host/data-paths.toml`) still name the
-  maintainer's other projects, which were taken out of `reference/pipeline.md`.
-- Unverified: the doc of `enforce_missing_locations_policy`
-  (`way_locations/mod.rs`) links `add_locations_to_ways`, which that module
-  does not import and which a build with `geojson` alone does not compile. The
-  private docs of that build were not rendered.
-- "Direct sparse ALTW sink" in `reference/performance/export.md` says the
-  staged output publishes the GeoJSON only if join and export succeed. That is
-  the command's doing now, not the library's. It is a dated record.
-
 ## CMD-146 - Which missing references check describes can differ between runs
 
 Reported by: the implementer of the `inspect` checks (2026-12-26); read from
@@ -189,30 +163,6 @@ looked at: brokkr runs rustdoc as a check and keeps no pages. Nothing is known t
 be wrong.
 
 Kind: not verified.
-
-## CMD-165 - README claim about bounded memory
-
-Reported by: a newcomer's review of the 0.8.0 documents (2026-12-26); each
-point checked against the sources.
-
-- "Every command, bounded memory, no compromises" stands against the README's
-  own goal for 1.0 further down.
-
-## CMD-166 - Guide and library pages that say false or unbacked things
-
-Reported by: a newcomer's review of the 0.8.0 documents and its scout
-(2026-12-26). Checked against the sources unless said.
-
-- `docs/index.md` gives Denmark timings with no commit or host.
-- Unverified: "O_DIRECT requires a real filesystem (not tmpfs)", in
-  `advanced.md`, `install.md`, `configuration.md`, `writing.md` and
-  `docs/cli/commands.md`. No reason is given and it was not tried.
-- `LIBRARY.md` and `docs/guide/writing.md` state "compatible with all tools",
-  "better ratio" and convergence to a serialization floor as general truths,
-  and `for_each_pipelined` as the fastest ordered read, without a measurement
-  that supports them for any input.
-- `crates/cli/README.md` has performance figures that differ from the main
-  README's, with no commit or host.
 
 ## CMD-170 - Small risks found in passing, none reproduced
 
@@ -500,18 +450,3 @@ declares `LocationsOnWays` falsely.
   (`commands/renumber/wire_rewrite.rs`). It was not looked at for this.
 - `sort`, `cat --dedupe` and plain `cat` copy a blob without looking at its
   ways. Accepted by ruling; `check --locations` finds the way.
-
-## CMD-207 - Two statements about LocationsOnWays that are wider than the code
-
-Reported by: the scout of refusing ways without declared locations
-(2026-12-27); read from source. Documentation faults.
-
-- `DEVIATIONS.md`, on the header of a `cat` over several inputs, says the output
-  declares `LocationsOnWays` when every input does and that this holds for every
-  cat path. `cat --clean`, and `--type` for one or two kinds where the first
-  blob of an input has no indexdata, encode ways without locations and do not
-  declare it (`Ways::Reencoded`).
-- The comment on the way validator in `read/block.rs` says a way written without
-  the `LocationsOnWays` feature carries neither coordinate array. A file may
-  carry the arrays undeclared (`docs/cli/commands.md`, "Output header"), and the
-  validator checks them whatever the header says.

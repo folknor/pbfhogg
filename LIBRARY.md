@@ -120,12 +120,12 @@ writer.flush()?;
 | Method | Order | Use case |
 |--------|-------|----------|
 | `for_each` | File order | Sequential processing, order-dependent consumers |
-| `for_each_pipelined` | File order | Fastest ordered read - parallel decompression overlapping I/O |
+| `for_each_pipelined` | File order | Ordered processing, with parallel decompression overlapping I/O |
 | `for_each_block_pipelined` | File order | Consumers that need owned `PrimitiveBlock`s for parallel per-block processing |
 | `into_blocks_pipelined` | File order | Iterator interface - early exit, zipping two files |
 | `par_map_reduce` | Arbitrary | Aggregation (counts, statistics) where order doesn't matter |
 
-`for_each_pipelined` is the production hot path. It uses a 3-stage pipeline (I/O thread → rayon decode pool → reorder buffer) to overlap reading, decompression, and element processing while preserving file order.
+`for_each_pipelined` uses a 3-stage pipeline (I/O thread → rayon decode pool → reorder buffer) to overlap reading, decompression, and element processing while preserving file order.
 
 `for_each_block_pipelined` and `into_blocks_pipelined` deliver owned `PrimitiveBlock`s that can be sent to other threads, enabling overlapped I/O + decode + consumer parallelism. `into_blocks_pipelined` requires `R: 'static` (`ElementReader<FileReader>` satisfies this).
 
@@ -164,11 +164,11 @@ The [documentation](https://docs.rs/pbfhogg) of the module that a feature enable
 
 | Mode | Description |
 |------|-------------|
-| `Compression::zlib(level)` | Standard PBF compression (default level 6), compatible with all tools |
-| `Compression::zstd(level)` | Better ratio and faster decompression than zlib |
-| `Compression::None` | No compression - fastest writes, ideal for erofs or intermediate files |
+| `Compression::zlib(level)` | Zlib, which osmium writes by default too. Level 6 is the default |
+| `Compression::zstd(level)` | Zstd. Check that whatever reads the file supports it: libosmium 2.23 refuses it |
+| `Compression::None` | No compression, for intermediate files or a filesystem that compresses |
 
-The first two return an error for a level that does not exist. Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg needs a C compiler, whichever mode you use. With pipelined writes (`to_path`), compression is dispatched to rayon and all modes converge to the decode + serialization floor.
+The first two return an error for a level that does not exist. Zlib uses `zlib-rs`, which is pure Rust. Zstd uses libzstd, so building pbfhogg needs a C compiler, whichever mode you use. The pipelined constructors, such as `to_path`, compress the blocks on the workers of their `Executor`, so what a mode costs in time depends on whether these keep up. The synchronous ones compress on the calling thread.
 
 ## BlobHeader extensions
 

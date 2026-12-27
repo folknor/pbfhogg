@@ -293,7 +293,7 @@ for composition and input digest checking.
 ## Another project's config
 
 `--config` may name any project's composed brokkr config, not only
-pbfhogg's; nidhogg acquires its PBFs this way, from a pbfhogg checkout:
+pbfhogg's, so a pbfhogg checkout can acquire PBFs for another project:
 
 ```sh
 brokkr run datasets download denmark --no-indexed --config /abs/path/to/other/brokkr.toml
@@ -330,8 +330,8 @@ The tool promises this behaviour for such a config:
   never selects or builds another.
 
 OSC names follow this tool's layout (`KEY-seqN.osc.gz`), recorded in the
-registry; a project whose own loader expects another layout, as nidhogg's
-does, acquires its diffs itself.
+registry; a project whose own loader expects another layout has to acquire its
+diffs itself.
 
 ## Host selection
 

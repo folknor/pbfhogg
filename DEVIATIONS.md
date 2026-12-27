@@ -1056,10 +1056,13 @@ what the inputs collectively support:
   state.
 - **optional features**: not sorted (a concatenation of several inputs is
   not in type-then-ID order, however each input is ordered);
-  `LocationsOnWays` when every input declares it. Copied way blobs keep their
-  coordinates, and `--dedupe` also preserves coordinates when re-encoding ways
-  under that declaration. Multi-input output drops the two `pbfhogg.*` prepass
-  features, which a second input can falsify.
+  `LocationsOnWays` only when every input declares it. `--clean` drops the
+  declaration, and so does `--type` for one or two kinds if the first data
+  blob of an input has no usable indexdata: ways that these encode anew lose
+  their coordinates. Copied way blobs keep theirs, and `--dedupe` also
+  preserves coordinates when re-encoding ways under that declaration.
+  Multi-input output drops the two `pbfhogg.*` prepass features, which a
+  second input can falsify.
 - **`HistoricalInformation`**: the logical OR, since it declares that history
   metadata *may* be present.
 
@@ -1069,8 +1072,9 @@ pbfhogg applies it per field. The practical difference is that a `cat` of two
 adjacent extracts from the same replication source keeps a usable bbox and base
 URL here and loses them under osmium.
 
-This holds for every cat path, `--dedupe` included, which also requires each
-input to carry exactly one OSMHeader, as its first blob.
+Apart from what is said of `LocationsOnWays`, this holds for every cat path,
+`--dedupe` included, which also requires each input to carry exactly one
+OSMHeader, as its first blob.
 
 This is a deviation from *osmium*, not from pbfhogg's own prior behaviour,
 which was worse than either: the cat paths built the output header from the

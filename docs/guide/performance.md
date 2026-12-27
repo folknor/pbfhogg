@@ -16,7 +16,7 @@ Count all 59M elements in Denmark extract (461 MB), best of 3 runs, fat LTO, on 
 | osmium 1.19 | cat to opl | 5.7s | `osmium cat -f opl -o /dev/null` |
 | Planetiler 0.10 | sequential | 8.7s | Java, `OsmInputFile` single-threaded |
 
-`par_map_reduce` is fastest when order does not matter. `for_each_pipelined` is the fastest ordered read and the production hot path.
+Of the pbfhogg modes measured here, `par_map_reduce`, which gives no order, was the fastest, and `for_each_pipelined` the fastest that keeps file order. `for_each_block_pipelined` and `into_blocks_pipelined` were not measured.
 
 ## Write throughput
 
@@ -24,11 +24,11 @@ Decode all 59M elements then write through `BlockBuilder` + `PbfWriter` to `/dev
 
 | Compression | Sync | Pipelined | Notes |
 |-------------|------|-----------|-------|
-| none | 6.2s | 6.2s | decode + wire-format serialization floor |
+| none | 6.2s | 6.2s | nothing to compress |
 | zstd:3 | 8.1s | **6.2s** | pipelined hides compression cost |
 | zlib:6 | 14.5s | **6.3s** | 2.3x speedup from parallel compression |
 
-With pipelined writes, all compression modes converge to ~6.2s - the decode + wire-format serialization floor. All element types are encoded directly to protobuf wire format using reusable scratch buffers (no per-element allocation, no external protobuf dependencies).
+In this run the pipelined writer hid the cost of compression: its three walls are within 0.1 s. That does not hold everywhere: where compression is what the pool cannot keep up with, it shows in the wall. All element types are encoded directly to protobuf wire format using reusable scratch buffers (no per-element allocation, no external protobuf dependencies).
 
 ## CLI command benchmarks
 
@@ -183,12 +183,12 @@ The `--io-uring` flag replaces the synchronous writer thread with io_uring `Writ
 
 ### Compression choice
 
-With pipelined writes (the production path), compression is dispatched to rayon and all modes converge to the decode + serialization floor. The choice mainly affects file size and downstream read speed:
+What a mode costs in time and saves in size depends on the data, the level and the host. Blobs that a command copies keep the compression they have.
 
-- `none` - fastest writes, largest files, ideal for intermediate files or erofs storage
-- `zlib` - standard PBF compression, compatible with all tools
-- `zstd` - better ratio and faster decompression, but not all consumers support it yet
+- `none` - for intermediate files, or a filesystem that compresses
+- `zlib` - the default, and what osmium writes by default
+- `zstd` - for files whose readers support it; libosmium 2.23 refuses it
 
 ## System
 
-The CLI command table was measured on bygg, AMD Ryzen 9 9950X3D2 (16c/32t), at commit `0fcba49c`. The read throughput, write throughput, extract and apply-changes with LocationsOnWays tables were measured on plantasjen, AMD Ryzen 9 5900X (12c/24t), 32 GB DDR4, NVMe SSD, at the older commits each table names; they have not been re-measured since. Measured with brokkr, and cross-validated with `brokkr run verify` for every command it compares against osmium (`inspect tags` is not among them).
+The CLI command table was measured on bygg, AMD Ryzen 9 9950X3D2 (16c/32t), at commit `0fcba49c`, its derive-changes rows at `5e2295c6`. The read throughput, write throughput, extract and apply-changes with LocationsOnWays tables were measured on plantasjen, AMD Ryzen 9 5900X (12c/24t), 32 GB DDR4, NVMe SSD, at the older commits each table names; they have not been re-measured since. The CLI command table was measured with brokkr. `brokkr run verify` compares the output of commands with that of other tools on real data; `reference/verify.md` lists what each check establishes.

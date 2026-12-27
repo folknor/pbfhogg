@@ -223,6 +223,37 @@ pub fn write_unindexed_blocks(path: &Path, blocks: &[Vec<u8>]) {
     super::frame_fixture_blocks(path, blocks, super::FixtureFraming::NON_INDEXED.unsorted());
 }
 
+/// A file with node 1 at (0, 0), whose metadata is stored in two parts, its
+/// version and its changeset. No operation reads it but `concatenate` with
+/// repair.
+pub fn split_info_pbf() -> Vec<u8> {
+    let mut file = Vec::new();
+    let mut writer = pbfhogg::write::PbfWriter::new(&mut file, pbfhogg::Compression::None);
+    let header = pbfhogg::write::HeaderBuilder::new().build();
+    writer
+        .write_header(&header.expect("build header"))
+        .expect("write header");
+    writer.flush().expect("flush");
+    drop(writer);
+    let mut node = Vec::new();
+    varint_field(&mut node, 1, zigzag(1));
+    bytes_field(&mut node, 4, &[0x08, 0x01]);
+    bytes_field(&mut node, 4, &[0x18, 0x05]);
+    varint_field(&mut node, 8, 0);
+    varint_field(&mut node, 9, 0);
+    let mut group = Vec::new();
+    bytes_field(&mut group, 1, &node);
+    let mut table = Vec::new();
+    bytes_field(&mut table, 1, b"");
+    let mut block = Vec::new();
+    bytes_field(&mut block, 1, &table);
+    bytes_field(&mut block, 2, &group);
+    let mut blob = Vec::new();
+    bytes_field(&mut blob, 1, &block);
+    file.extend_from_slice(&super::adversarial::raw_frame("OSMData", &blob));
+    file
+}
+
 /// Plain nodes with coordinates and tags, followed by one named street.
 /// This bypasses BlockBuilder's dense-only node encoding.
 pub fn plain_geocode_block() -> Vec<u8> {

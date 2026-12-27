@@ -2271,8 +2271,8 @@ mod apply_changes {
                 .input_replacement()
                 .expect("armed replacement");
             let direct_writes = crate::common::direct_opens(&host.invocation, "write");
-            let parallel = crate::output_backend::wrote_in_parallel(&host.invocation);
-            (result, report.transports, direct_writes, parallel)
+            let used = crate::output_backend::backends_used(&host.invocation);
+            (result, report.transports, direct_writes, used)
         };
 
         let reference = dir.path().join("reference.osm.pbf");
@@ -2287,7 +2287,7 @@ mod apply_changes {
             (OutputBackend::Buffered, 4),
         ] {
             let output = dir.path().join(format!("direct-{backend:?}.osm.pbf"));
-            let (result, transports, direct_writes, parallel) = run(backend, true, &output);
+            let (result, transports, direct_writes, used) = run(backend, true, &output);
             match result {
                 Ok(_) => {}
                 // One backend's refusal ends that backend's cell, never the
@@ -2305,11 +2305,7 @@ mod apply_changes {
             } else {
                 assert_eq!(direct_writes, 0, "{backend:?}: an O_DIRECT write open");
             }
-            assert_eq!(
-                parallel,
-                matches!(backend, OutputBackend::Parallel),
-                "{backend:?}: the named writer writes"
-            );
+            assert_eq!(used, [backend], "{backend:?}: the named writer writes");
             assert_eq!(
                 transports,
                 vec![Transport::Direct; opens],

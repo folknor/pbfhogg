@@ -39,7 +39,7 @@ let reader = ElementReader::new(buf_reader)?;
 
 ### Page cache
 
-Readers leave the page cache alone by default: a file you read stays warm for a second pass, for another reader, and for other processes on the host. For a one-pass read of a file larger than RAM, `evict_page_cache(true)` on a `BlobReader` or `ElementReader`, or `ElementReader::from_path_with_eviction(path, true)`, drops the file's pages behind the read head instead, so the read does not displace everything else in the cache. On `ElementReader` prefer `from_path_with_eviction`, which decides before the header blob is read. O_DIRECT readers have no cached pages to drop.
+Readers leave the page cache alone by default: a file you read stays warm for a second pass, for another reader, and for other processes on the host. For a one-pass read of a file larger than RAM, `evict_page_cache(true)` on a `BlobReader` or `ElementReader`, or `ElementReader::from_path_with_eviction(path, true)`, drops the file's pages behind the read head instead, so the read does not displace everything else in the cache. On `ElementReader` prefer `from_path_with_eviction`, which decides before the header blob is read. O_DIRECT readers do not ask the system to drop pages.
 
 ```rust
 use pbfhogg::ElementReader;
@@ -98,7 +98,7 @@ That a blob has indexdata does not mean that it is true, and later blobs can dif
 | Method | Order | Use case |
 |--------|-------|----------|
 | `for_each` | File order | Sequential processing, order-dependent consumers |
-| `for_each_pipelined` | File order | Fastest ordered read - parallel decompression overlapping I/O |
+| `for_each_pipelined` | File order | Ordered processing, with parallel decompression overlapping I/O |
 | `for_each_block_pipelined` | File order | Consumers that need owned `PrimitiveBlock`s for parallel per-block processing |
 | `into_blocks_pipelined` | File order | Iterator interface - early exit, zipping two files |
 | `par_map_reduce` | Arbitrary | Aggregation (counts, statistics) where order doesn't matter |
@@ -123,9 +123,9 @@ println!("Number of ways: {ways}");
 # Ok::<(), std::io::Error>(())
 ```
 
-### for_each_pipelined - fastest ordered read
+### for_each_pipelined - ordered, decoded in parallel
 
-Uses a 3-stage pipeline (I/O thread, rayon decode pool, reorder buffer) to overlap reading, decompression, and element processing while preserving file order. Same `FnMut` signature as `for_each`. This is the production hot path.
+Uses a 3-stage pipeline (I/O thread, rayon decode pool, reorder buffer) to overlap reading, decompression, and element processing while preserving file order. Same `FnMut` signature as `for_each`.
 
 ```rust
 use pbfhogg::{ElementReader, Element};

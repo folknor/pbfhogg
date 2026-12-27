@@ -17,6 +17,12 @@
 //!   `commands`, and a test module says which features it needs. Whether it
 //!   says so truly is not checked: a module that names one too many drops out
 //!   of its feature's sweep;
+//! - no gate in the shared test helpers (`COMMON`) names anything but a build
+//!   feature, and each package that mounts them (`MOUNTS`) declares every build
+//!   feature and forwards it to the library, so that such a gate means there
+//!   what it means here. Any other name is missing there or means something
+//!   else, and tests would drop out of that package without a word. Whether a
+//!   sweep turns the feature on in both is not checked;
 //! - each consumer feature has a tested sweep of its own name that builds the
 //!   library alone with that feature alone, and `minimal` one with none; and
 //!   the library's one dev-dependency from this workspace is the test scratch
@@ -29,8 +35,8 @@
 //! - each page that is some reader's first (`PAGES`) has the same table of
 //!   features, with every one that a consumer can name.
 //!
-//! The gate check is lexical: it refuses `feature = "commands"` wherever the
-//! three tokens stand, macro input included, and does not see a feature name
+//! The gate checks are lexical: they refuse `feature = "commands"` wherever the
+//! three tokens stand, macro input included, and do not see a feature name
 //! a macro assembles. The checks of the pages compare lines of text: whether a
 //! table is shown, and whether it is true, is for review.
 
@@ -92,12 +98,36 @@ const DEV_MEMBER: &str = "pbfhogg-test-scratch";
 
 const LIB: &str = "crates/lib/";
 const TEST_ROOT: &str = "crates/lib/tests/all.rs";
+
+/// The test helpers other packages mount by path.
+const COMMON: &str = "crates/lib/tests/common/";
+
+/// The helper that `pbfhogg-guard-portability` mounts too, by way of the
+/// promise guard. That package has no library and no features.
+const UNGATED: &str = "crates/lib/tests/common/skip.rs";
+
+/// The packages that mount `common/mod.rs`.
+const MOUNTS: [&str; 3] = [
+    "crates/bench/Cargo.toml",
+    "crates/cli/Cargo.toml",
+    "crates/harness/Cargo.toml",
+];
+
 const MINIMAL_RULE: &str = "minimal-library-has-no-optional-crate";
 
 pub fn errors(corpus: &Corpus) -> Vec<String> {
-    let mut found =
-        super::require_sentinels(corpus, &["crates/lib/src/lib.rs", TEST_ROOT], "features");
+    let mut found = super::require_sentinels(
+        corpus,
+        &[
+            "crates/lib/src/lib.rs",
+            TEST_ROOT,
+            "crates/lib/tests/common/mod.rs",
+            UNGATED,
+        ],
+        "features",
+    );
     found.extend(gate_errors(corpus));
+    found.extend(common_gate_errors(corpus));
     let table = |rel: &str| toml_file(&corpus.root, rel);
     let config = table("crates/lib/Cargo.toml").and_then(|library| {
         Ok(Config {
@@ -110,6 +140,12 @@ pub fn errors(corpus: &Corpus) -> Vec<String> {
     match config {
         Ok(config) => found.extend(config.errors()),
         Err(error) => found.push(format!("features: {error}")),
+    }
+    for mount in MOUNTS {
+        match table(mount) {
+            Ok(manifest) => found.extend(mount_errors(mount, &manifest)),
+            Err(error) => found.push(format!("features: {error}")),
+        }
     }
     let mut pages = Vec::new();
     for page in PAGES {
@@ -221,8 +257,63 @@ fn gate_errors(corpus: &Corpus) -> Vec<String> {
     found
 }
 
+/// Gates in the shared helpers that a mounting package would read otherwise.
+fn common_gate_errors(corpus: &Corpus) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, source) in corpus.under(COMMON) {
+        let code = source.code();
+        for at in 0..code.len() {
+            let Some(name) = names_a_feature(source, &code[at..]) else {
+                continue;
+            };
+            let line = code[at].line;
+            if path == UNGATED {
+                found.push(format!(
+                    "{path}:{line}: a gate on `{name}`: a package without the library or any \
+                     feature mounts this file"
+                ));
+            } else if !BUILD.iter().any(|(feature, _)| *feature == name) {
+                found.push(format!(
+                    "{path}:{line}: a gate on `{name}`, which the other packages that mount \
+                     this directory lack or mean something else by; gate the `mod` line in \
+                     {TEST_ROOT} instead"
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// A mounting package's `linux-direct-io` has to be the library's.
+fn mount_errors(path: &str, manifest: &Table) -> Vec<String> {
+    let features = manifest.get("features").and_then(Value::as_table);
+    BUILD
+        .iter()
+        .flat_map(|(name, implied)| {
+            let has = strings(features.and_then(|table| table.get(*name)));
+            // The package's own features too: what the library's bring along
+            // does not come back to it.
+            std::iter::once(format!("pbfhogg/{name}"))
+                .chain(implied.iter().map(ToString::to_string))
+                .filter(move |needed| !has.contains(needed))
+                .map(move |needed| {
+                    format!(
+                        "{path}: feature `{name}` must bring `{needed}`: the package mounts \
+                         {COMMON}, whose gates may name it"
+                    )
+                })
+        })
+        .collect()
+}
+
 /// The sum `feature = "<sum>"` names at the start of `code`.
 fn names_a_sum(source: &Source, code: &[Tok]) -> Option<&'static str> {
+    let name = names_a_feature(source, code)?;
+    SUMS.into_iter().find(|sum| *sum == name)
+}
+
+/// The name in `feature = "<name>"` at the start of `code`.
+fn names_a_feature(source: &Source, code: &[Tok]) -> Option<String> {
     let [feature, equals, value, ..] = code else {
         return None;
     };
@@ -233,7 +324,7 @@ fn names_a_sum(source: &Source, code: &[Tok]) -> Option<&'static str> {
         return None;
     }
     let value = syn::parse_str::<syn::LitStr>(source.text_of(value)).ok()?;
-    SUMS.into_iter().find(|sum| *sum == value.value())
+    Some(value.value())
 }
 
 fn is_allowance(source: &Source, (before, after): (&[Tok], &[Tok])) -> bool {
@@ -517,7 +608,10 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSUMER, Config, TABLE_HEAD, TEST_ROOT, gate_errors, page_errors};
+    use super::{
+        BUILD, CONSUMER, Config, SUMS, TABLE_HEAD, TEST_ROOT, UNGATED, common_gate_errors,
+        gate_errors, mount_errors, page_errors,
+    };
     use crate::Corpus;
 
     fn gates(path: &str, src: &str) -> usize {
@@ -567,6 +661,60 @@ mod tests {
             gates(TEST_ROOT, "#[cfg(feature = \"commands\")]\nmod cancelled;"),
             1
         );
+    }
+
+    #[test]
+    fn a_shared_helper_may_gate_on_a_build_feature_only() {
+        let count = |path: &str, feature: &str| {
+            let gate = format!("#[cfg(any(unix, feature = \"{feature}\"))]\nfn f() {{}}");
+            common_gate_errors(&Corpus::from_sources([(path, gate.as_str())])).len()
+        };
+        let helper = "crates/lib/tests/common/oracle.rs";
+        for (feature, _) in BUILD {
+            assert_eq!(count(helper, feature), 0, "{feature}");
+            assert_eq!(count(UNGATED, feature), 1, "{feature}");
+        }
+        for feature in CONSUMER
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(SUMS)
+            .chain(["not-listed-yet"])
+        {
+            assert_eq!(count(helper, feature), 1, "{feature}");
+            assert_eq!(count("crates/lib/tests/a.rs", feature), 0, "{feature}");
+        }
+    }
+
+    #[test]
+    fn a_mounting_package_forwards_every_build_feature() {
+        let entries: Vec<(&str, String)> = BUILD
+            .iter()
+            .flat_map(|(name, implied)| {
+                std::iter::once(format!("pbfhogg/{name}"))
+                    .chain(implied.iter().map(ToString::to_string))
+                    .map(move |needed| (*name, needed))
+            })
+            .collect();
+        let manifest = |left_out: Option<&(&str, String)>| -> toml::Table {
+            let mut text = "[features]\n".to_owned();
+            for (name, _) in BUILD {
+                let needed: Vec<&String> = entries
+                    .iter()
+                    .filter(|entry| entry.0 == *name && Some(*entry) != left_out)
+                    .map(|entry| &entry.1)
+                    .collect();
+                text.push_str(&format!("{name} = {needed:?}\n"));
+            }
+            text.parse().expect("fixture parses")
+        };
+        assert_eq!(mount_errors("m", &manifest(None)), Vec::<String>::new());
+        for entry in &entries {
+            let found = mount_errors("m", &manifest(Some(entry)));
+            assert_eq!(found.len(), 1, "{found:?}");
+            let expected = format!("feature `{}` must bring `{}`", entry.0, entry.1);
+            assert!(found[0].contains(&expected), "{found:?}");
+        }
+        assert_eq!(mount_errors("m", &toml::Table::new()).len(), entries.len());
     }
 
     const LIBRARY: &str = r#"

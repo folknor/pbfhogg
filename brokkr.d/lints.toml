@@ -84,21 +84,6 @@ message = "glibc-only allocator calls belong in target_env gnu gated debug/proce
 # `use std::io::stdout as out;` cannot rename its way past it.
 # `region = "code"` keeps doc examples, comments and
 # clap help strings out of scope. Stderr has its own rule, `no-eprint-macro`.
-# crates/lib/tests/common is mounted by path into pbfhogg (where `commands` is on by
-# default) and into pbfhogg-cli (where `commands` is a no-op feature, off in
-# the `all`, `musl` and `musl-all` sweeps). The library's other features do not
-# exist in pbfhogg-cli at all. A gate on any of them in a shared helper
-# would silently drop CLI tests out of those sweeps. Comment lines are exempt
-# so the explanation can name the features.
-[[textlint]]
-require_live_paths = true
-name = "no-library-feature-gates-in-tests-common"
-pattern = 'feature\s*=\s*"(?:commands|changes|subset|transform|inspect|geojson|osc|geocode-reader|geocode-builder)"'
-paths = ["crates/lib/tests/common/**/*.rs"]
-except = ['^\s*//']
-must_scan = ["crates/lib/tests/common/process.rs"]
-message = "crates/lib/tests/common is shared with pbfhogg-cli, where `commands` means something else; gate the mod line in crates/lib/tests/all.rs instead, never a shared helper"
-
 # Fault injection is per-run: every hook's state lives in the fault plan the
 # run's token carries (crates/lib/src/test_hooks.rs), so an armed fault cannot reach a
 # sibling test in a shared harness. A `static` there, or a `test_hooks`

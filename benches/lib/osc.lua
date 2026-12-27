@@ -1,4 +1,5 @@
--- Match devkit's osc_sequence for selected registrations only. Compare
+-- Match devkit's osc_sequence for selected registrations only; the cases in
+-- benches/tests/osc-keys.lua hold both to one rule. Compare
 -- decimal strings because Lua numbers cannot represent every u64 exactly.
 local M = {}
 local MAX = "18446744073709551615"

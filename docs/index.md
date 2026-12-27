@@ -23,7 +23,9 @@ features:
   - icon:
       src: /icons/gauge.svg
     title: Planet-Scale Performance
-    details: "Read Denmark's 59M elements in 0.31s (parallel) or 1.3s (pipelined). Apply a daily diff to the full planet in under 100 seconds at under 2 GiB peak memory."
+    details: "Blobs are decoded in parallel, and where the input's order and indexes allow it, blobs that a command need not change can be copied without decoding them. The measurements name their commit and host."
+    link: /guide/performance
+    linkText: Measurements
   - icon:
       src: /icons/wrench.svg
     title: Command-line tools

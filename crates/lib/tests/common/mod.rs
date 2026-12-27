@@ -11,8 +11,8 @@
 // features (the command groups, `osc` and the geocode ones) are absent there. A
 // gate on any of them in anything under crates/lib/tests/common/
 // would silently drop CLI tests out of those sweeps. Gate the `mod` line in
-// crates/lib/tests/all.rs instead; the `no-library-feature-gates-in-tests-common`
-// textlint rule in brokkr.toml enforces this.
+// crates/lib/tests/all.rs instead; the `features` rule in crates/source-policy
+// enforces this.
 #![allow(dead_code)]
 //! Shared test helpers used across integration tests.
 //!

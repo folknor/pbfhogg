@@ -45,8 +45,8 @@
 //! [`CliOutput::is_uring_unsupported`] require exit code 3 and the typed
 //! setup error's feature label. Tests that
 //! exercise `--direct-io` or `--io-uring` should consult these
-//! before asserting success - tmpfs / overlayfs and hosts with low
-//! `RLIMIT_MEMLOCK` are common.
+//! before asserting success: a filesystem can refuse O_DIRECT, and hosts
+//! with a low `RLIMIT_MEMLOCK` are common.
 
 use crate::common::process::{OwnedChild, Readiness};
 use pbfhogg_test_scratch::TestScratch;

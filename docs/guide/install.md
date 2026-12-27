@@ -108,7 +108,7 @@ cargo install --path crates/cli --features linux-direct-io,linux-io-uring
 
 ## Platform
 
-pbfhogg builds on Unix only. It is developed and tested on Linux and untested elsewhere. The features `linux-direct-io` and `linux-io-uring` are Linux-only. O_DIRECT requires a real filesystem (not tmpfs). io_uring requires Linux 5.1+ and sufficient `RLIMIT_MEMLOCK`.
+pbfhogg builds on Unix only. It is developed and tested on Linux and untested elsewhere. The features `linux-direct-io` and `linux-io-uring` are Linux-only. O_DIRECT requires a filesystem that [accepts it](./advanced.md). io_uring requires Linux 5.1+ and sufficient `RLIMIT_MEMLOCK`.
 
 ## Verifying the installation
 

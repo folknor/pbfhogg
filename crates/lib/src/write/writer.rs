@@ -577,12 +577,14 @@ impl PbfWriter<FileWriter> {
         )
     }
 
-    /// Create a pipelined `PbfWriter` with `O_DIRECT` for page-cache-free writes.
+    /// Create a pipelined `PbfWriter` that writes with `O_DIRECT`, so that a
+    /// large output does not fill the page cache. A filesystem can accept
+    /// `O_DIRECT` and go through the cache all the same. One that refuses it,
+    /// or reports an alignment the writer cannot keep, gives
+    /// [`PlatformUnsupported`](crate::ErrorKind::PlatformUnsupported).
     ///
-    /// All writes bypass the kernel page cache, preventing cache pollution
-    /// during planet-scale (80 GB+) PBF writes. Requires a filesystem that
-    /// supports `O_DIRECT` (not tmpfs), and a `path` that is a regular file
-    /// or absent: a FIFO, socket, device or directory is refused with
+    /// `path` must be a regular file or absent: a FIFO, socket, device or
+    /// directory is refused with
     /// [`OutputError::NotAFile`](crate::OutputError::NotAFile) before it is
     /// opened.
     #[cfg(feature = "linux-direct-io")]
@@ -634,8 +636,7 @@ impl PbfWriter<FileWriter> {
     /// Create a pipelined `PbfWriter` that uses io_uring for output I/O.
     ///
     /// The writer thread uses `O_DIRECT` + io_uring `WriteFixed` with
-    /// registered page-aligned buffers. This provides maximum throughput
-    /// when the pipeline is I/O-bound (e.g. `Compression::None` on fast storage).
+    /// registered page-aligned buffers.
     ///
     /// Requires the `linux-io-uring` feature and Linux 5.1+. `path` must be a
     /// regular file or absent, as for `to_path_direct` (not linked: that
@@ -723,10 +724,8 @@ impl PbfWriter<FileWriter> {
     /// a pool of pwrite-based worker threads on one shared file
     /// descriptor.
     ///
-    /// Suited to the production `--compression none` + zstd:1 case
-    /// where the single-threaded writer is the observed ceiling even
-    /// with `--io-uring` (~1.49 GB/s of ~5 GB/s NVMe peak). The
-    /// writer-thread still reorders items in global seq order; each
+    /// For output that one writing thread cannot keep up with. The
+    /// writer thread still reorders items in global seq order; each
     /// WriteOp carries its final offset so pool workers run
     /// `pwrite`, `pwritev` or `copy_file_range(out_offset)` independently.
     pub fn to_path_parallel(

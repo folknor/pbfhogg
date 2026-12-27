@@ -14,7 +14,7 @@
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue" alt="License"></a>
 </p>
 
-Rust library and CLI for reading, writing, and transforming OpenStreetMap PBF files. **The full planet (87 GB, 11.6B elements) processes on a 32 GB machine - every command, bounded memory, no compromises.**
+Rust library and CLI for reading, writing, and transforming OpenStreetMap PBF files. The [Planet scale](#planet-scale) table records runs on full-planet PBFs (87 GB, 11.6B elements) and their daily change files, on a machine with 30.5 GiB of RAM.
 
 Unix only. Developed and tested on Linux, untested elsewhere.
 
@@ -28,11 +28,11 @@ Built with LLMs. See [LLM.md](LLM.md).
 - **Blob indexdata** - records kind and ID range for nonempty, single-kind blobs. Node blobs can also carry a bounding box
 - **Blob tag index** - a key list can rule out matches without decompression. The writer omits it if it would overflow the header
 - **O_DIRECT I/O** - optional `linux-direct-io` feature bypasses the page cache for planet-scale reads and writes
-- **io_uring writes** - optional `linux-io-uring` feature for maximum throughput when I/O-bound
+- **io_uring writes** - optional `linux-io-uring` feature that writes through io_uring with registered buffers
 
 ## Planet scale
 
-Every command listed below runs on the full planet on normal hardware, within 28 GB of RAM. Measured on the developer's host `bygg`: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements).
+Measured on the developer's host `bygg`: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements); `merge-changes` reads only change files. The rows were measured with binaries built at commits [`0fcba49c`](reference/performance/cross-command.md#readme-campaign-bygg-2026-12-09-at-0fcba49c) and [`5e2295c6`](reference/performance/cross-command.md#readme-release-cells-bygg-2026-12-10-at-5e2295c6), whose sections name the run of each. The `add-locations-to-ways` row is the mean wall of two runs and the larger of their peaks.
 
 The extract and inverted tag filter rows use current CLI spellings for the historical measurements.
 
@@ -136,7 +136,7 @@ writer.flush()?;
 | Method | Order | Use case |
 |--------|-------|----------|
 | `for_each` | File order | Sequential processing, order-dependent consumers |
-| `for_each_pipelined` | File order | Fastest ordered read (parallel decompression) |
+| `for_each_pipelined` | File order | Ordered processing with parallel decompression |
 | `for_each_block_pipelined` | File order | Consumers that need owned `PrimitiveBlock` for parallel processing |
 | `into_blocks_pipelined` | File order | Loop control: early exit, zipping two files |
 | `par_map_reduce` | Arbitrary | Aggregation where order doesn't matter |
@@ -191,7 +191,7 @@ See [docs/cli/commands.md](docs/cli/commands.md) for detailed command documentat
 
 Read-throughput figures against osmpbf, Planetiler and osmium are in the [performance guide](docs/guide/performance.md).
 
-CLI commands vs osmium 1.19.1 - Denmark (487 MB indexed), bygg, both tools starting with their inputs evicted from the page cache, median of three or four alternating single runs ([brokkr](https://github.com/folknor/brokkr) script bench `vs-osmium`; the full table, method and rerun invocations are in the [performance guide](docs/guide/performance.md)):
+CLI commands vs osmium 1.19.1 - Denmark (487 MB indexed), bygg, at commit `0fcba49c` (the two `diff` rows at `5e2295c6`), both tools starting with their inputs evicted from the page cache, median of three or four alternating single runs ([brokkr](https://github.com/folknor/brokkr) script bench `vs-osmium`; the full table, method and rerun invocations are in the [performance guide](docs/guide/performance.md)):
 
 | Command | pbfhogg | osmium | speedup |
 |---------|---------|--------|---------|

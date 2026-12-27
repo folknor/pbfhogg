@@ -55,17 +55,7 @@ Commands that benefit from indexdata will error if it's missing. Pass `--force` 
 
 ## Performance
 
-Benchmarked on Denmark (487 MB, 59M elements):
-
-| Command | pbfhogg | osmium | speedup |
-|---------|---------|--------|---------|
-| inspect (indexed) | 0.036s | - | 109x vs full decode |
-| sort (sorted, indexed) | 0.14s | 11.6s | 83x |
-| apply-changes (indexed) | 2.7s | 7.2s | 2.7x |
-| tags-filter | 0.24s | 0.56s | 2.3x |
-| add-locations-to-ways | 6.5s | 12.1s | 1.9x |
-
-For `apply-changes` measurements at larger scales, including commit and host, see [reference/performance/apply-changes.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/apply-changes.md).
+The [performance guide](https://github.com/folknor/pbfhogg/blob/main/docs/guide/performance.md#cli-command-benchmarks) compares commands with osmium, and says at which commit, on which host and how. For `apply-changes` measurements at larger scales, including commit and host, see [reference/performance/apply-changes.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/apply-changes.md).
 
 ## License
 

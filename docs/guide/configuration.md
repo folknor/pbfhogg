@@ -55,7 +55,7 @@ The keys, and how each command derives the header it writes, are in the CLI refe
 
 ### O_DIRECT
 
-Bypass the page cache for reads and writes. Useful at planet scale to prevent cache pollution:
+Use `--direct-io` to request `O_DIRECT` for supported reads and writes.
 
 ```sh
 pbfhogg apply-changes base.osm.pbf changes.osc.gz -o output.osm.pbf --direct-io

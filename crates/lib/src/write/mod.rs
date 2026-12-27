@@ -19,8 +19,8 @@
 //! | to memory, a socket or any other [`Write`](std::io::Write) | [`PbfWriter::new`] |
 //! | a file that appears only once it is complete | [`Output::pbf_writer`](crate::BoundOutput::pbf_writer) of a bound [`Output`](crate::Output) |
 //!
-//! With the feature `linux-direct-io` there are writers that bypass the page
-//! cache, and with `linux-io-uring` one that writes through io_uring.
+//! The `linux-direct-io` feature enables writers that use `O_DIRECT`.
+//! The `linux-io-uring` feature enables a writer that uses io_uring.
 //!
 //! How the blocks are compressed is a [`Compression`](crate::Compression).
 //!

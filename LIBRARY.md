@@ -143,7 +143,7 @@ writer.flush()?;
 | `geocode-reader` | looks up addresses in an index | `pbfhogg::geocode_index::reader` |
 | `geocode-builder` | builds that index, on a 64-bit target | `pbfhogg::geocode_index::builder`, and `geocode-reader` |
 | `commands` (default) | any of the above | every feature above |
-| `linux-direct-io` | bypasses the page cache with `O_DIRECT`, on Linux | direct reads and `OutputBackend::Direct`, which other builds refuse |
+| `linux-direct-io` | enables `O_DIRECT` on Linux | direct reads and `OutputBackend::Direct`, which other builds refuse |
 | `linux-io-uring` | writes through io_uring, on Linux 5.1 or later | `OutputBackend::Uring`, which other builds refuse |
 
 `subset` reads the GeoJSON polygons that it cuts by, without `geojson`. To count or

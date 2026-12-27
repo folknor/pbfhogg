@@ -12,13 +12,10 @@
 //! - **Snapshot input**: parallel per-block filter. Each (kind, id) appears
 //!   in exactly one block, so blocks are independent.
 //!
-//! Neither path reads blob indexdata: every data blob is decoded and its
-//! elements are handled by their actual kind and ID, and the output's
-//! indexdata is built fresh. So time-filter has no `--force`, accepts a
-//! wholly unindexed input as it accepts an indexed one, and believes no
-//! sidecar claim. A partially indexed input is refused on both paths, as by
-//! every command (the reader and the schedule walk refuse it once both
-//! kinds of data blob have been seen).
+//! Both paths decode every data blob and build fresh indexdata for the output.
+//! No claim in indexdata decides which records survive. Both paths accept
+//! wholly unindexed input and refuse a partially indexed file once they see
+//! data blobs both with and without indexdata.
 //! It does believe two header declarations: `Sort.Type_then_ID` (required;
 //! the history path's grouping needs each object's versions contiguous) and
 //! `HistoricalInformation` (which picks the path). It checks the first as it
@@ -138,8 +135,8 @@ pub fn parse_cutoff(text: &str) -> Result<i64> {
 /// timestamp, also those that are not written. The input is pinned for the
 /// run: see [`InputSource::pin`](crate::InputSource::pin).
 ///
-/// All blobs are decoded. Indexdata is not used, and input without any is
-/// accepted.
+/// Every data blob is decoded. No indexdata claim affects record selection.
+/// Wholly unindexed input is accepted. Partially indexed input is refused.
 ///
 /// # Output
 ///
@@ -1779,12 +1776,11 @@ mod tests {
         );
     }
 
-    /// Neither path reads indexdata, so an input whose indexdata is false on
-    /// every field, or absent on every blob, gives the wholly indexed file's
-    /// output byte for byte, with the same stats. (A partially indexed input
-    /// is refused on both paths mid-write, which this crate's test builds
-    /// assert on as a writer dropped unflushed; the CLI input-contract table
-    /// pins that refusal, in both orders.)
+    /// Neither path selects records by indexdata claims. False claims on every
+    /// blob and no indexdata at all give the same bytes and stats as honest
+    /// claims. Both paths refuse partially indexed input mid-write. The CLI
+    /// input-contract table tests both orders because dropping an unflushed
+    /// writer triggers an assertion in this crate's test builds.
     #[test]
     fn indexdata_never_changes_the_output() {
         use Claim::{Absent as A, False as F, Honest as H};

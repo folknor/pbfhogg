@@ -42,7 +42,7 @@ struct Case {
     by_id: bool,
     /// Whether pbfhogg needs `--force` on unindexed input. Not where its CLI
     /// refuses the flag: under `--invert-match`, or `-R` with expressions
-    /// naming every element type, which never read indexdata.
+    /// naming every element type. Neither requires indexdata.
     force_unindexed: bool,
 }
 

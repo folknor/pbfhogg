@@ -259,7 +259,7 @@ impl PositionalSource {
         &self.file
     }
 
-    /// Whether this reads through the page cache.
+    /// Whether this reader uses buffered I/O.
     pub(crate) fn is_buffered(&self) -> bool {
         #[cfg(feature = "linux-direct-io")]
         {

@@ -92,7 +92,7 @@ pub(super) struct NodeTask {
 /// blob bodies stay out of the page cache during this scan - renumber's
 /// downstream pread workers share one other description of the input and
 /// touch only the blobs they rewrite. Under `direct` (direct reads) the walk
-/// is `O_DIRECT` instead (`HeaderWalker::open_direct`), and fills no cache.
+/// is `O_DIRECT` instead (`HeaderWalker::open_direct`).
 /// The walker is opened here, on the producer thread: the direct walker's
 /// aligned scratch is not shareable across threads.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]

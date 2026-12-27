@@ -31,7 +31,7 @@ pub struct SummarizeOptions {
     /// Count the locations that ways carry. Fills
     /// [`FileSummary::locations_per_way`].
     pub way_locations: bool,
-    /// Read the input with `O_DIRECT`, past the page cache. All of its element
+    /// Read the input with `O_DIRECT`. All of its element
     /// data is read that way.
     pub direct_reads: bool,
 }

@@ -911,7 +911,7 @@ impl BlobReader<FileReader> {
         Ok(Self::from_reader(reader, path.as_ref()).invocation(invocation))
     }
 
-    /// Open a file for reading with O_DIRECT (bypasses page cache).
+    /// Open a file for reading with `O_DIRECT`.
     ///
     /// Requires the `linux-direct-io` feature. A filesystem that refuses
     /// O_DIRECT gives

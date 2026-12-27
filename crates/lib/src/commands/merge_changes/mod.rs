@@ -187,11 +187,10 @@ pub(crate) enum MergeMode {
 }
 
 /// Whether a [`MergeMode::Stream`] merge of `input_count` inputs at
-/// `parallelism` may write scratch. One input never does: its output goes
-/// straight to the destination. Neither does `Parallelism::Fixed(1)`: inputs
-/// are then read one at a time, each only once the one before it is written,
-/// so nothing is produced ahead of the head. `Auto` may, whatever it resolves
-/// to on this host.
+/// `parallelism` may write scratch. One input goes straight to the destination.
+/// With `Parallelism::from_jobs(1)`, each input is written before the next
+/// is read, so no scratch is needed. With several inputs, `Auto` may use
+/// scratch regardless of the worker count it selects.
 const fn stream_writes_scratch(input_count: usize, parallelism: crate::Parallelism) -> bool {
     input_count > 1 && !matches!(parallelism.fixed(), Some(1))
 }
@@ -210,7 +209,7 @@ pub struct MergeChangesOptions {
 impl MergeChangesOptions {
     /// Whether [`merge_changes`] needs a scratch directory for this many
     /// input files. It does for several files, unless they are read one at a
-    /// time, at `Parallelism::Fixed(1)`. A run that needs one may still end
+    /// time with `Parallelism::from_jobs(1)`. A run that needs one may still end
     /// up writing nothing to it.
     #[must_use]
     pub const fn requires_scratch(&self, input_count: usize) -> bool {

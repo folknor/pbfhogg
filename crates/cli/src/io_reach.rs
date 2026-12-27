@@ -195,7 +195,7 @@ pub(super) fn direct_claim(path: &[&str]) -> Option<Direct> {
 impl Reach {
     pub fn help(&self) -> String {
         format!(
-            "Use O_DIRECT where supported (requires linux-direct-io). Reads: {}. Writes: {}. Other paths use the page cache.",
+            "Use O_DIRECT where supported (requires linux-direct-io). Reads: {}. Writes: {}. Other paths do not request O_DIRECT.",
             self.reads, self.writes
         )
     }

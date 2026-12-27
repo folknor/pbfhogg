@@ -551,6 +551,13 @@ fn base_without_the_sort_claim_is_refused_after_the_indexdata_check() {
     };
     let sort_refused = |stderr: &str| {
         assert!(
+            stderr.contains("nodes first, then ways, then relations")
+                && stderr.contains(
+                    "0 first, then negative IDs from -1 down, then positive IDs from 1 up"
+                ),
+            "stderr:\n{stderr}"
+        );
+        assert!(
             stderr.contains("requires a sorted base PBF (Sort.Type_then_ID)"),
             "stderr:\n{stderr}"
         );

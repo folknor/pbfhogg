@@ -577,9 +577,9 @@ impl PbfWriter<FileWriter> {
         )
     }
 
-    /// Create a pipelined `PbfWriter` that writes with `O_DIRECT`, so that a
-    /// large output does not fill the page cache. A filesystem can accept
-    /// `O_DIRECT` and go through the cache all the same. One that refuses it,
+    /// Create a pipelined `PbfWriter` that writes with `O_DIRECT`.
+    /// A filesystem can accept `O_DIRECT` and still use the page cache.
+    /// One that refuses it,
     /// or reports an alignment the writer cannot keep, gives
     /// [`PlatformUnsupported`](crate::ErrorKind::PlatformUnsupported).
     ///

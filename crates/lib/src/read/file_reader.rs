@@ -2,7 +2,7 @@
 //!
 //! [`FileReader`] wraps either a standard `BufReader<File>` or (when the
 //! `linux-direct-io` feature is enabled) a copying stream over
-//! `read::direct_extents`, which bypasses the kernel page cache and reads
+//! `read::direct_extents`, which uses `O_DIRECT` and reads
 //! ahead in whole extents once it is past its first transfer. All read-path
 //! code uses `FileReader` as the concrete reader type. A header-first frame
 //! walk can put it in the positional mode
@@ -88,7 +88,7 @@ pub(crate) fn direct_reads_unsupported() -> Error {
 
 impl FileReader {
     /// Advise away a consumed prefix using the currently owned file.
-    /// Returns whether an advisory syscall was issued; O_DIRECT has no cache.
+    /// Returns whether advice was issued. Direct reads issue none.
     /// The fd is borrowed only for this call, never cached by the caller.
     /// This is the library's one eviction of an input, through
     /// `fadvise::evict_input`: the advice counts into `invocation`'s
@@ -123,7 +123,7 @@ impl FileReader {
         }
     }
 
-    /// Whether this reads through the page cache (not `O_DIRECT`).
+    /// Whether this reader uses buffered I/O.
     pub(crate) fn is_buffered(&self) -> bool {
         match &self.0 {
             Inner::Buffered(..) => true,

@@ -1308,7 +1308,7 @@ struct CompressionArg {
 
 #[derive(Args)]
 struct DirectIoArg {
-    /// Use O_DIRECT to bypass page cache (requires linux-direct-io feature)
+    /// Request O_DIRECT (requires linux-direct-io feature)
     #[arg(long, value_parser = direct_io_switch())]
     direct_io: bool,
 }

@@ -18,7 +18,7 @@ Which commands need indexdata, and what each does without it, is in [Indexdata](
 
 ## O_DIRECT for planet-scale I/O
 
-Planet-scale operations read and write 80 GB+, polluting the entire page cache and evicting useful data from co-resident processes. The `linux-direct-io` feature enables `--direct-io` to bypass the page cache on supported paths. The [I/O capability matrix](../cli/commands.md#io-capability-matrix) lists which reads and writes use it; several bulk read paths remain buffered.
+Planet-scale reads and writes can evict useful data from the page cache. With `linux-direct-io`, the `--direct-io` flag requests `O_DIRECT`. This bypasses the page cache where the filesystem honours it. The [I/O capability matrix](../cli/commands.md#io-capability-matrix) lists which reads and writes use it; several bulk read paths remain buffered.
 
 ```sh
 pbfhogg apply-changes base.osm.pbf changes.osc.gz -o output.osm.pbf --direct-io
@@ -79,8 +79,7 @@ A command can combine these walkers with evicting blob/element passes, so its
 `fadvise_input_evictions` count describes only advice actually requested by
 those passes. In particular, raw cat and cat reindex request none even under
 `Evict`. `Keep` prevents input eviction advice throughout; it does not prevent
-scratch eviction. `O_DIRECT` readers bypass the page cache rather than issuing
-input eviction advice, subject to the filesystem caveats above. No read path
+scratch eviction. `O_DIRECT` readers issue no input eviction advice. No read path
 promises to evict every page a command brought into cache.
 
 Scratch is not a `Host` policy: some entry points that write scratch (`transform::add_locations_to_ways`, `changes::derive_changes`, `geojson::locate_and_export_ways`, `geocode_index::builder::build_geocode_index`) take a `pbfhogg::scratch::RunScratch` by value. `changes::diff` and `changes::diff_stats` write none and take none, at any worker count. `changes::merge_changes` takes it as an `Option`: it is required exactly when `MergeChangesOptions::requires_scratch(input_count)` is true (several inputs, unless set to one worker with `Parallelism::from_jobs(1)`). `changes::simplify_changes` writes none and takes none. `RunScratch::create(parent, &host)` checks that `parent` exists and is writable, makes the run's `.pbfhogg-run-*` directory in it, and removes the directory when the guard drops (a removal that fails is reported through `host.diagnostics` with the path left behind). Create it before opening any input, so a bad scratch location fails first. `scratch::find_stale(dir)` returns a typed `StaleScan` of what crashed runs left in a directory and `scratch::report_stale` renders it as warnings; nothing is ever deleted, and a `StaleKind::OutputBackup` entry can be the only copy of a previous output. The scratch parent and the path to it are trusted: they must stay stable for the run.

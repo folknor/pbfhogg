@@ -7,9 +7,8 @@
 //! walk skips over; header helpers on threads of their own read the
 //! headers ahead of the walk (`HeaderWalker::with_header_helpers_when`). A
 //! walk honouring `--direct-io` opens it `O_DIRECT` instead
-//! (`HeaderWalker::open_direct`), reads aligned spans that bypass the page
-//! cache, has no helpers, and on files of small frames reads a window of
-//! several frames per read.
+//! (`HeaderWalker::open_direct`). It reads aligned spans without helpers.
+//! For small frames it reads several frames per window.
 //!
 //! # When to use
 //!
@@ -77,7 +76,7 @@ pub(crate) struct BlobHeaderMeta {
 /// How a walk reads its file by position: exactly `buf.len()` bytes at
 /// `offset`, `UnexpectedEof` when the file ends first. A plain [`File`]
 /// (buffered, through the page cache) or, with `linux-direct-io`, a
-/// [`DirectPositional`] (`O_DIRECT`, aligned reads that bypass it).
+/// [`DirectPositional`] (`O_DIRECT`, aligned reads).
 ///
 /// [`File`]: std::fs::File
 /// [`DirectPositional`]: crate::read::direct_positional::DirectPositional
@@ -164,9 +163,8 @@ impl Positional for crate::read::input::BufferedInput {
 
 #[cfg(feature = "linux-direct-io")]
 impl Positional for crate::read::direct_positional::DirectPositional {
-    /// An `O_DIRECT` walk has no helpers, and every read waits on the device
-    /// (none comes from the page cache), so windows are its one way past one
-    /// header per latency on dense frames.
+    /// An `O_DIRECT` walk has no helpers. Windows let it fetch several
+    /// headers per read on dense frames.
     const WINDOWS: bool = true;
 
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
@@ -875,19 +873,14 @@ impl Drop for HelpedWalk<'_> {
 impl HeaderWalker<crate::read::direct_positional::DirectPositional> {
     /// Open `source` with `O_DIRECT`: every header probe and payload read
     /// is an aligned read of the enclosing aligned span
-    /// (`direct_positional::read_aligned`), so the walk does not fill the page
-    /// cache, nor find in it what an earlier walk read. A probe is one read
-    /// of the aligned blocks covering its window, which a buffered probe
-    /// could instead find already cached. The usual caveat holds: a
-    /// filesystem may serve an `O_DIRECT` read through its cache anyway
-    /// (`crate::direct_io`).
+    /// (`direct_positional::read_aligned`). A probe reads the aligned blocks
+    /// covering its window in one call.
     ///
     /// A filesystem that refuses `O_DIRECT`, or an alignment the buffers
     /// cannot keep, is the `direct-io` platform refusal, and a replaced
     /// pinned input its own refusal; any other open failure names the
-    /// input. No advice is given: there is no
-    /// readahead to suppress. The walker cannot be moved to another thread
-    /// (its reads share one aligned scratch buffer).
+    /// input. The walk gives no readahead advice. The walker cannot move
+    /// to another thread because its reads share one aligned scratch buffer.
     pub(crate) fn open_direct<'a>(
         source: impl Into<crate::read::input::InputSource<'a>>,
         host: &crate::host::Entered<'_>,

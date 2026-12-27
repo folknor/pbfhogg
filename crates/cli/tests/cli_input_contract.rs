@@ -1529,8 +1529,7 @@ const FIRST_BLOB_ONLY: &[MixedRow] = &[
     ("sort", sort, Mixed::RefusesPartial),
     ("repack", repack, Mixed::RefusesPartial),
     // tags-filter refuses on every path, -R's reader included, and with
-    // --invert-match and --distrust-metadata, which consult no indexdata:
-    // the refusal is the command's input contract.
+    // --invert-match and --distrust-metadata.
     ("tags-filter", tags_filter, Mixed::RefusesPartial),
     ("tags-filter -R", tags_filter_omit, Mixed::RefusesPartial),
     (
@@ -1599,7 +1598,7 @@ const FIRST_BLOB_ONLY: &[MixedRow] = &[
         |c, input| extract_config_smart(c, input).words(&["--force"]),
         Mixed::RefusesPartial,
     ),
-    // time-filter reads no indexdata on either path, and refuses on both.
+    // Both time-filter paths refuse a partially indexed file.
     ("time-filter", time_filter, Mixed::RefusesPartial),
     (
         "time-filter (history)",

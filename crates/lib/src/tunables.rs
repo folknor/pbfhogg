@@ -339,8 +339,7 @@ pub(crate) const POSITIONAL_SEED_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const POSITIONAL_SEED_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Speculation on `O_DIRECT` input: the most probe bytes discovery and the
-/// warmers may hold for the walk, which bypasses the page cache and so
-/// cannot be warmed through it. Sized for the speculation's horizon
+/// warmers may hold for the walk. Sized for the speculation's horizon
 /// (`POSITIONAL_SPECULATORS`): on a planet with locations on ways
 /// (about 470 KB frames) that was up to 18,800 frames, each a 4 KiB probe and
 /// usually a header continuation. Windows sized by frames make that about

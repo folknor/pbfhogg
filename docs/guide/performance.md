@@ -155,24 +155,23 @@ Generate an indexed PBF once with `pbfhogg cat`, then use it for all subsequent 
 
 ### Choose the right ALTW index type
 
-`sparse` is fastest while the referenced nodes' working set fits the page
-cache; past that, `external` trades heavy scratch-disk use for bounded
-memory, and `auto`, the default, picks between them at run time (staying on
-sparse where it cannot read the host's memory). When to use each
-is in [Advanced Topics](./advanced.md#add-locations-to-ways-index-types),
-and measured comparisons between the strategies are in
-[Performance](https://github.com/folknor/pbfhogg/blob/main/reference/performance/README.md).
+The default, `auto`, uses the page-cache budget to choose between `sparse`
+and `external`. It stays with `sparse` if the budget is unknown.
+In the [matched runs](https://github.com/folknor/pbfhogg/blob/main/reference/performance/add-locations-to-ways.md)
+on plantasjen at `dcc445e`, `sparse` was faster on North America.
+The two modes took about the same time on Germany.
+See [Advanced Topics](./advanced.md#add-locations-to-ways-index-types) for when to use each.
 
 ### O_DIRECT for planet-scale I/O
 
-Planet-scale operations read and write 80 GB+, polluting the entire page cache. The `--direct-io` flag bypasses the page cache on the paths the [I/O capability matrix](../cli/commands.md#io-capability-matrix) lists. The benefit is cache hygiene at planet scale and avoiding eviction of useful data from co-resident processes.
+The `--direct-io` flag requests `O_DIRECT` on the paths the [I/O capability matrix](../cli/commands.md#io-capability-matrix) lists. Where the filesystem honours it, this can keep large transfers from evicting other processes' data from the page cache.
 
-Without the page cache there is no kernel read-ahead, so sequential direct input of a regular file reads ahead itself, on two threads per input, in whole 8 MiB extents, once it is past its first 256 KiB. Whether `--direct-io` is faster or slower than buffered I/O depends on the command and the host; see the commit- and host-pinned measurements in
+Sequential direct reads of regular files can use two read-ahead threads per input. They read whole 8 MiB extents. Whether `--direct-io` is faster or slower than buffered I/O depends on the command and the host; see the commit- and host-pinned measurements in
 [reference/performance/README.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/README.md).
 
 ### Read-ahead on buffered input
 
-On Linux, an operation that reads a regular file through the page cache, from front to back, starts one more thread for each input with more than 64 MiB left to read. These are plain `cat`, `cat --reindex` and `--repair`, `check --index`, `degrade` where it copies blobs without decoding them, `getid --invert`, and every pipelined read that cannot pass any blob over (for example `inspect --extended`, or an `ElementReader` opened from a file and read through its pipelined methods without a filter). The thread asks the kernel to load the file up to 64 MiB ahead of the reader. If the thread cannot start, the read goes on without it.
+On Linux, an operation that uses buffered reads of a regular file from front to back, starts one more thread for each input with more than 64 MiB left to read. These are plain `cat`, `cat --reindex` and `--repair`, `check --index`, `degrade` where it copies blobs without decoding them, `getid --invert`, and every pipelined read that cannot pass any blob over (for example `inspect --extended`, or an `ElementReader` opened from a file and read through its pipelined methods without a filter). The thread asks the kernel to load the file up to 64 MiB ahead of the reader. If the thread cannot start, the read goes on without it.
 
 On Linux, commands whose decode workers read the blobs a header walk selects (among them `check --ids` and `--refs`, `cat --clean`, `time-filter`, `repack`, `degrade`, `tags-filter`, tag counts and `inspect --nodes`) also ask the kernel to load those blobs ahead of the workers. Where the decoding starts while the walk is still running, the requests come from one more thread, which asks for the blobs the pass selects and not for those it skips, keeps the selected bytes it has asked for and not yet seen read to about 256 MiB, and leaves a blob it cannot keep up with to be read on demand. If the thread cannot start, the read goes on without it.
 

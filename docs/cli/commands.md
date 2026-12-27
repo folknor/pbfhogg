@@ -1147,7 +1147,7 @@ pbfhogg check [OPTIONS] <FILE>
 | `--check-relations` | Also check relation member references (applies to ref check) |
 | `--show-ids` | Show IDs of missing objects, format: `n123 in w456` (applies to ref check) |
 | `--json` | Machine-readable JSON output |
-| `--direct-io` | Use O_DIRECT to bypass page cache where the check supports it: the ID check's front read and `--index`. `--refs` and `--locations` read buffered, through parallel unaligned blob preads; beside the ID or index check (the default pair included) they read that way without saying so, and without either it the flag is refused |
+| `--direct-io` | Request `O_DIRECT` for the ID check's front read and for `--index`. `--refs` and `--locations` read buffered, through parallel unaligned blob preads; beside the ID or index check (the default pair included) they read that way without saying so, and without either it the flag is refused |
 
 With the global [`-q, --quiet`](#quiet) `check` prints no report: the exit
 code is the answer. `--json`, `--show-ids` and `--max-errors`, which only
@@ -3120,8 +3120,8 @@ antimeridian is spelled +180, whichever spelling its way's nodes carry.
 
 ## I/O capability matrix
 
-Where commands use `--direct-io` (O_DIRECT bypass of page cache) and `--io-uring`
-(io_uring async writes), and which paths are affected.
+`--direct-io` requests `O_DIRECT` on the paths below. `--io-uring` selects
+asynchronous writes.
 
 <!-- io-reach:start -->
 | Command | Direct reads | Direct writes | `--io-uring` |
@@ -3149,8 +3149,7 @@ Where commands use `--direct-io` (O_DIRECT bypass of page cache) and `--io-uring
 | merge-changes | OSC only; no direct I/O flag | No PBF output | - |
 <!-- io-reach:end -->
 
-Only the listed paths bypass the page cache. A front read means the header
-and first-blob indexdata probe, not the bulk scan. A direct open that the
+A front read covers the header and first-blob indexdata probe only. A direct open that the
 system refuses fails the command, even one for a front read where every later
 read would have been buffered: `--direct-io` is never quietly dropped for a
 read that has a direct path. `check --refs` and

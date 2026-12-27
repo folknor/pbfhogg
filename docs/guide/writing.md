@@ -279,7 +279,7 @@ However the writer ends - `flush()`, a write that reports the writer thread's fa
 
 ### to_path_direct - O_DIRECT writes
 
-Writes with `O_DIRECT`, so that a large output does not fill the page cache. Requires the `linux-direct-io` feature and a filesystem that [accepts `O_DIRECT`](./advanced.md). The path must be a regular file or absent: a FIFO, socket, device or directory is refused with `OutputError::NotAFile` before it is opened (the same holds for `to_path_uring`).
+Writes with `O_DIRECT`. Requires the `linux-direct-io` feature and a filesystem that [accepts `O_DIRECT`](./advanced.md). The path must be a regular file or absent: a FIFO, socket, device or directory is refused with `OutputError::NotAFile` before it is opened (the same holds for `to_path_uring`).
 
 ```rust
 use pbfhogg::Compression;

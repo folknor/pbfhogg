@@ -274,7 +274,7 @@ These osmium flags have no pbfhogg equivalent:
 | Flag | Commands | Purpose |
 |------|----------|---------|
 | `--force` | Most commands | Run without indexdata (slower fallback) |
-| `--direct-io` | Most commands | Bypass page cache via O_DIRECT |
+| `--direct-io` | Most commands | Request `O_DIRECT` |
 | `--io-uring` | apply-changes, cat (plain passthrough and --dedupe), sort, repack, degrade | io_uring output I/O |
 | `--compression` | Most write commands | `none`, `zlib` (default), `zstd`, with optional level (`zlib:9`) |
 | `--generator` | Most write commands | Set writing program name in output header |

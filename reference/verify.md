@@ -1025,7 +1025,7 @@ and a pbfhogg refusal of repeated IDs whose records disagree is a verifier
 error when osmium fileinfo finds an ID repeated in the full reference input,
 a FAIL otherwise. On unindexed input the arms pbfhogg would refuse get
 `--force`; `--invert-match` and the `-R` arms naming every element type
-never read indexdata and take no `--force`.
+need no indexdata and take no `--force`.
 Each expression runs its own literal osmium command and gets a separate
 output comparison. The way-only `-R` case reads the earlier untyped `-R`
 output, which contains every matching way. The way-only `-t` case reads the

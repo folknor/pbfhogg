@@ -112,7 +112,7 @@ impl Drop for AlignedBuffer {
 // DirectWriter
 // ---------------------------------------------------------------------------
 
-/// A file writer that bypasses the page cache using `O_DIRECT`.
+/// A file writer that uses `O_DIRECT`.
 ///
 /// All writes to the underlying file descriptor are aligned in address,
 /// offset, and size to the file's direct I/O alignment. The final partial

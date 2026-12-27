@@ -161,8 +161,9 @@ fn build_header_bytes(
     if !header.is_sorted() {
         return Err(crate::error::new_unsorted(
             "applying changes requires a sorted base PBF (Sort.Type_then_ID). \
-             All nodes must precede all ways, and elements within a kind \
-             must be ordered by ID.",
+             Put nodes first, then ways, then relations. Within each kind, \
+             order IDs with 0 first, then negative IDs from -1 down, \
+             then positive IDs from 1 up.",
         ));
     }
     // A history file holds several versions of one object, and the rewrite

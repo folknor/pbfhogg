@@ -27,7 +27,7 @@ Built with LLMs. See [LLM.md](LLM.md).
 - **Blob passthrough** for copying unmodified blobs during merge/cat - kernel-space copy eliminates userspace buffer overhead
 - **Blob indexdata** - records kind and ID range for nonempty, single-kind blobs. Node blobs can also carry a bounding box
 - **Blob tag index** - a key list can rule out matches without decompression. The writer omits it if it would overflow the header
-- **O_DIRECT I/O** - optional `linux-direct-io` feature bypasses the page cache for planet-scale reads and writes
+- **O_DIRECT I/O** - the optional `linux-direct-io` feature enables direct reads and writes on Linux
 - **io_uring writes** - optional `linux-io-uring` feature that writes through io_uring with registered buffers
 
 ## Planet scale

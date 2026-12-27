@@ -1308,7 +1308,7 @@ impl ElementReader<FileReader> {
         })
     }
 
-    /// Open a file for reading with O_DIRECT (bypasses page cache).
+    /// Open a file for reading with `O_DIRECT`.
     #[cfg(feature = "linux-direct-io")]
     pub fn from_path_direct<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut blob_iter = BlobReader::from_path_direct(path)?;

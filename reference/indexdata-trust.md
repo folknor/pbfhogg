@@ -122,8 +122,8 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
   way by both, where external used to refuse it with an untyped error and
   sparse wrote it without locations.
 
-`time-filter` builds no per-kind schedule and reads no indexdata, so it has
-no kind claim to refuse (its order checks are below).
+`time-filter` refuses a partially indexed file.
+No indexdata claim decides which records survive (its order checks are below).
 `tags-filter --distrust-metadata`, `sort --distrust-metadata`,
 `inspect --show --distrust-metadata` and the
 library's `count_tags`, `find_element`, `measure_node_coordinates`,
@@ -294,7 +294,7 @@ range hands a neighbour's upsert to the blob as well.
 - **`digest`**, every blob, over the elements it serializes. Nothing in its
   answer rests on the claim: in the two content forms, the check is what makes
   equal digests and a `diff` without differences the same statement.
-- **`time-filter`** reads no indexdata, but it believes the header's
+- **`time-filter`** relies on the header's
   `Sort.Type_then_ID`, which its history path groups versions by: an
   element whose (kind, ID) sorts below the one before is `Unsorted`, one
   compare per element on both paths (the snapshot path checks every input
@@ -603,8 +603,8 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   which indexes every blob. `--force` and `--allow-unindexed` do not lift
   it. This is the command input contract, not a judgement of whether a path
   could cope: many paths decode a blob that lacks indexdata and would give
-  the wholly indexed file's output (`time-filter`, `tags-filter
-  --invert-match` and `--distrust-metadata` consult no indexdata at all;
+  the wholly indexed file's output (`time-filter` and `tags-filter
+  --distrust-metadata` select records without using indexdata claims;
   ordinary `export` consults only kind claims and decodes every blob that has none),
   and they refuse all the same, so that a command never accepts the file on
   one path, option or input size and refuses it on another. The earlier
@@ -690,9 +690,10 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   `add-locations-to-ways --index-type external` refuses it at parse time:
   both are deliberate, since neither has an unindexed fallback.
 - **Plain `cat`, `cat --dedupe`, `sort` and `apply-changes --force` write
-  no partially indexed file**, which every other pbfhogg command would
-  refuse. All index every blob they write from an unindexed input: an
-  untouched blob keeps its compressed payload under a header carrying
+  no partially indexed file**. Commands outside the exemptions above
+  refuse such input. All four index every blob they write from an
+  unindexed input. An untouched blob keeps its compressed payload under
+  a header carrying
   indexdata scanned from it (and, from `cat` in every mode and `sort`, its
   scanned tag keys), a blob no single index describes is re-encoded into
   single-kind blocks, and one holding no element is dropped. `apply-changes`

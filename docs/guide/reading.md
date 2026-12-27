@@ -14,7 +14,7 @@ let reader = ElementReader::from_path("input.osm.pbf")?;
 # Ok::<(), std::io::Error>(())
 ```
 
-With O_DIRECT (bypasses page cache, useful at planet scale):
+To request `O_DIRECT` for reads:
 
 ```rust
 use pbfhogg::ElementReader;

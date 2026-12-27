@@ -82,8 +82,7 @@ pub(crate) struct Seed {
     pub(crate) caches: Arc<Caches>,
 }
 
-/// The bytes helpers read for the walk on `O_DIRECT` input, which bypasses
-/// the page cache: what the page cache does for the walk on buffered input.
+/// Bytes that helpers keep for the walk on `O_DIRECT` input.
 #[derive(Default)]
 pub(crate) struct Caches {
     /// Set when the helpers stop: every wait on a cache wakes and gives up.
@@ -1371,9 +1370,8 @@ const DATA_HEADER_START: &[u8] = b"\x0a\x07OSMData";
 /// The bytes of a length prefix followed by [`DATA_HEADER_START`].
 const SEED_LEN: usize = 4 + DATA_HEADER_START.len();
 
-/// A warmer: on buffered input its probes warm the page cache discovery
-/// reads through; on `O_DIRECT` input, which bypasses it, they are kept in
-/// the probe cache.
+/// On buffered input the warmer's probes warm the page cache for discovery.
+/// On `O_DIRECT` input the warmer keeps them in the probe cache.
 fn warm_windows(shared: &Shared<'_>) {
     #[cfg(feature = "linux-direct-io")]
     if let Some(align) = shared.seed.direct_align {

@@ -601,8 +601,8 @@ copy-range, read by `crates/lib/src/write/copy_range.rs`) is read in the
 aligned chunks of `IO_BUF_BYTES` that file defines and copied into the
 output, never handed to `copy_file_range`. So a splicing run
 holds no second descriptor and reads nothing buffered. A self-merge reads
-every frame twice, which a buffered pass 2 serves the second time from the
-page cache and a direct one reads again from the device.
+every frame twice. Buffered reads can reuse cached pages on the second
+read. Direct reads cannot count on that.
 
 ### export
 

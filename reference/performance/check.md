@@ -442,7 +442,8 @@ four extents issued, replies taken in file order; a body spanning two
 extents is copied; anything irregular hands the rest of the input to the
 single-read source. A is `826fc69b` (`--commit`), B the working tree.
 Interleaved `brokkr bench --iterations 1 index-integrity --dataset germany
---direct-io yes` cells (no warm variant was run):
+--direct-io yes` cells (direct input bypasses the page cache, so there is
+no warm variant to run):
 
 | Order | Arm | Run | Wall (ms) |
 |---:|---|---|---:|

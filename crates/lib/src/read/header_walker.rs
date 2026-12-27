@@ -873,8 +873,12 @@ impl Drop for HelpedWalk<'_> {
 impl HeaderWalker<crate::read::direct_positional::DirectPositional> {
     /// Open `source` with `O_DIRECT`: every header probe and payload read
     /// is an aligned read of the enclosing aligned span
-    /// (`direct_positional::read_aligned`). A probe reads the aligned blocks
-    /// covering its window in one call.
+    /// (`direct_positional::read_aligned`), so the walk does not fill the page
+    /// cache, nor find in it what an earlier walk read. A probe is one read
+    /// of the aligned blocks covering its window, which a buffered probe
+    /// could instead find already cached. The usual caveat holds: a
+    /// filesystem may serve an `O_DIRECT` read through its cache anyway
+    /// (`crate::direct_io`).
     ///
     /// A filesystem that refuses `O_DIRECT`, or an alignment the buffers
     /// cannot keep, is the `direct-io` platform refusal, and a replaced

@@ -83,7 +83,8 @@ compares every kind and streams both inputs.
 20260420 --direct-io yes`, interleaved A (`--commit HEAD`, `4a3df15d`) and
 B (the working tree, every direct `FileReader` a copying stream that reads
 ahead in whole 8 MiB extents on two threads once past its first 256 KiB).
-The direct input cells were not cache-prepared.
+Direct input bypasses the kernel page cache, so the cells were not
+cache-prepared.
 
 | Arm | Run | Wall (ms) | Peak RSS |
 |---|---|---:|---:|

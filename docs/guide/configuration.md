@@ -55,7 +55,7 @@ The keys, and how each command derives the header it writes, are in the CLI refe
 
 ### O_DIRECT
 
-Use `--direct-io` to request `O_DIRECT` for supported reads and writes.
+Use `--direct-io` to request `O_DIRECT` for supported reads and writes. At planet scale this keeps large files from filling the page cache, where the filesystem honours it.
 
 ```sh
 pbfhogg apply-changes base.osm.pbf changes.osc.gz -o output.osm.pbf --direct-io

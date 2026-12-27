@@ -155,11 +155,14 @@ Generate an indexed PBF once with `pbfhogg cat`, then use it for all subsequent 
 
 ### Choose the right ALTW index type
 
-The default, `auto`, uses the page-cache budget to choose between `sparse`
-and `external`. It stays with `sparse` if the budget is unknown.
-In the [matched runs](https://github.com/folknor/pbfhogg/blob/main/reference/performance/add-locations-to-ways.md)
-on plantasjen at `dcc445e`, `sparse` was faster on North America.
-The two modes took about the same time on Germany.
+`sparse` suits input whose node locations fit the page cache. Past that,
+`external` trades heavy scratch-disk use for bounded memory. The default,
+`auto`, chooses between them at run time by the page-cache budget, and stays
+with `sparse` if that is unknown.
+In the [recorded runs](https://github.com/folknor/pbfhogg/blob/main/reference/performance/add-locations-to-ways.md)
+behind that choice, on one host, the two took about the same time on Germany
+and `sparse` was faster on North America. On Europe, where the locations did
+not fit, `external` was faster.
 See [Advanced Topics](./advanced.md#add-locations-to-ways-index-types) for when to use each.
 
 ### O_DIRECT for planet-scale I/O

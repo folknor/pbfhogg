@@ -1067,7 +1067,8 @@ the raw-frame walks and the front probes) moved from one synchronous
 then two threads filling whole 8 MiB extents, four queued, in file order,
 with the bytes copied out as before. A is `4a3df15d` (`--commit HEAD`), B
 the working tree, interleaved `--iterations 1` cells (Denmark probe:
-`--iterations 3`, fastest). The direct input cells were not cache-prepared.
+`--iterations 3`, fastest). Direct input bypasses the kernel page cache,
+so the cells were not cache-prepared.
 
 | Workload | A runs (ms) | B runs (ms) | Peak RSS A / B |
 |---|---|---|---|

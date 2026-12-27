@@ -508,15 +508,10 @@ pub(super) fn run_pass1_5(
         crate::idset::IdSet::file_bounded_max_id(max_node_id, file_len, NODE_PREALLOC_IDS_PER_BYTE)
     };
 
-    // One shared pre-allocated IdSet; workers write concurrently via
-    // `set_atomic`. Replaces the previous per-worker `IdSet`
-    // accumulation that grew to ~20 GB anon on Germany (~29.5 GB at planet)
-    // because each worker allocated independent chunks across the full
-    // planet ID range. Pattern follows `renumber_external/pass1.rs`.
-    //
-    // `max_node_id` can come from indexdata for indexed blobs. Bound the
-    // eager bitmap by input size; workers keep accepted references above
-    // that bound in local ID lists, inserted after the scan.
+    // Workers share one preallocated IdSet so they do not each allocate
+    // chunks across the full ID range. IDs outside the bound and any
+    // that try_insert_atomic cannot insert go into worker-local batches.
+    // Workers fold these into a shared set for insertion after the scan.
     let mut referenced_nodes = crate::idset::IdSet::new();
     referenced_nodes.pre_allocate(prealloc_max);
 

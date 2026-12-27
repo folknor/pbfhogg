@@ -39,7 +39,8 @@
 //!
 //! ## Orphan references
 //!
-//! A way ref or relation member whose target is not in the input (an
+//! A relation member of unknown type keeps its ID and does not count as
+//! missing. For known member types and way refs, an absent target (an
 //! orphan) is named by a per-kind bijection of the absent IDs onto the IDs
 //! outside the renumbered range, built from the rank index alone
 //! (`wire_rewrite::IdSpace`): no extra pass, two refs to one orphan stay
@@ -116,7 +117,7 @@ pub struct RenumberStats {
     /// Relations written.
     pub relations_written: u64,
     /// References of ways and relations to elements that the input does not
-    /// have. Each reference counts, also of several to the same element.
+    /// have. Each occurrence counts. Members of unknown type are excluded.
     pub missing_references: u64,
 }
 

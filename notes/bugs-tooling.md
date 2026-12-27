@@ -67,16 +67,6 @@ and where the feature does not exist, so CLI tests drop out of every sweep
 with nothing failing. Either the source-policy rule takes over the ban, or it
 checks that the pattern names every consumer feature.
 
-## TOOL-116 - The disallowed_methods comment in Cargo.toml names too few files
-
-Reported by: the scout of the `transform` entry points (2026-12-25); read from
-source.
-
-The comment beside `disallowed_methods = "allow"` in the root `Cargo.toml`
-says the lint is denied at module level in `crates/lib/src/commands/mod.rs`
-and `crates/cli/src/lib.rs`. `crates/lib/src/lib.rs` denies it for the whole
-library outside tests.
-
 ## TOOL-117 - The OSC key rule is written twice with nothing holding it together
 
 Reported by: the review of the stray edits (2026-12-25); idea.
@@ -100,16 +90,6 @@ inspect-tags fixture's `nul` case pins `CheckStatus::Failed`. `Error`'s own
 doc puts an unsupported comparison domain under `Tool` (ERROR, exit 2). Either
 the return becomes `Error::tool` and the fixture case moves with it, or the
 two documents are reworded to say FAIL.
-
-## TOOL-118 - The error construction ban misses the crate-root spelling
-
-Reported by: the scout of the advice item (2026-12-26). A defect in a lint, read
-from source.
-
-`no-error-kind-construction` (`brokkr.d/lints.toml`) matches
-`new_error(ErrorKind::` with an optional `crate::error::` before `ErrorKind`.
-`new_error(crate::ErrorKind::...)` passes it. The one such call known was
-removed, but the next would pass too.
 
 ## TOOL-119 - What the cancellation inventory rule does not see
 

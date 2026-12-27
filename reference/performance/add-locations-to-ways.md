@@ -4,8 +4,8 @@
 
 What writes the PBF moved to `commands/altw`, and `commands/way_locations` keeps
 the store alone, which the located export shares. Every way is now also checked for an ID.
-`brokkr bench --rounds 6 embed-locations --index-type sparse`, against the change
-committed locally as `df98b8d1`: Japan 3,804 ms to 3,613 ms, faster in 5 of 6, paired
+`brokkr bench --rounds 6 embed-locations --index-type sparse`, against the code
+that landed in `8b4f9e50`. Japan 3,804 ms to 3,613 ms, faster in 5 of 6, paired
 -194 ms (invocation `b5496463`). Nothing in the change explains a gain, so none is
 claimed. No cost.
 

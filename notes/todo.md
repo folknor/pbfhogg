@@ -474,8 +474,8 @@ Conditional measurement work; run only when the stated question arises:
 - [ ] **`--direct-io` at planet**. Covered: apply-changes, cat
   passthrough, `cat --dedupe` and sort (reference/performance/write-pipeline.md
   "`--direct-io` impact summary"). Not measured: extract,
-  add-locations-to-ways external, merge-changes. Only matters if
-  direct-io becomes a default on any of them.
+  add-locations-to-ways external. Only matters if direct I/O becomes a
+  default on either route.
 
 ## Performance
 

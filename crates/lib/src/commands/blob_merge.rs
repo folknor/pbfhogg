@@ -2112,7 +2112,7 @@ impl CopyRun {
 }
 
 /// Passthrough without the copy path: the frame raw when it keeps its own
-/// header (an output that cannot splice, such as `--direct-io`), else
+/// header (an output backend that cannot copy ranges), else
 /// reframed with the index and tag keys pass 1 scanned, every other header
 /// field (way members included: the payload, and so each way's position,
 /// is unchanged) kept as `cat --reindex` keeps it.

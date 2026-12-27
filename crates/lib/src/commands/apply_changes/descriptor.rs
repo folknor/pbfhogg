@@ -1,18 +1,13 @@
 //! Types shared between the scanner, worker pool, and drain actor of the
 //! descriptor-first streaming pipeline.
 //!
-//! The scanner emits one [`BlobDescriptor`] per OsmData blob via a
-//! [`ScannedBlob`] message, tagging each as either a fast-path passthrough
-//! (bypasses the worker pool entirely - drain receives it directly) or an
-//! overlap candidate (routes to the worker pool for decompress + precise
-//! check + maybe rewrite).
+//! The scanner sends indexed passthroughs straight to the drain as
+//! byte ranges when the output backend accepts them. Otherwise workers
+//! read the full frames and send owned bytes. Direct reads are independent.
 //!
-//! Workers emit [`DrainItem`]s after processing candidates: indexed false
-//! positives become `CopyRange` items (`OwnedBytes` under `--direct-io`
-//! output), unindexed ones reframed `OwnedBytes`, and true overlaps
-//! rewritten blocks. Under `--direct-io` output,
-//! passthrough descriptors also route through workers so they can pread the
-//! full frame bytes and emit `OwnedBytes`.
+//! Workers check overlap candidates and rewrite true overlaps. Indexed
+//! false positives use the same routes as passthroughs. Workers reframe
+//! unindexed false positives as owned bytes on either route.
 //!
 //! The drain actor consumes a unified [`DrainItem`] stream (scanner's
 //! passthrough stream + worker outputs merged into an unbounded reorder
@@ -30,9 +25,9 @@ use crate::blob_meta::BlobIndex;
 /// `()` for the workers, which only need to know which route they are on.
 #[derive(Clone, Copy)]
 pub(super) enum Route<T> {
-    /// Kernel-space splice: the scanner sends `DrainItem::CopyRange` straight
-    /// to the drain, and the drain coalesces adjacent ranges into
-    /// `write_raw_copy` calls.
+    /// The scanner sends `DrainItem::CopyRange` straight to the drain,
+    /// which coalesces adjacent ranges into `write_raw_copy` calls.
+    /// The backend can accept ranges even when the copy uses userspace.
     Splice(T),
     /// Owned bytes: the backend that cannot splice (`Direct`).
     /// Passthroughs go through the worker pool,
@@ -48,16 +43,10 @@ impl<T> Route<T> {
 }
 
 /// Per-blob metadata produced by the scanner from a single `HeaderWalker`
-/// probe. Workers pread the compressed body from
-/// `(frame_start + blob_offset, data_size)` only for `Candidate`
-/// descriptors; `Passthrough` descriptors never have their body read in
-/// userspace (the kernel copies them via `copy_file_range`).
-///
-/// Under `--direct-io` output, passthrough still needs body bytes because
-/// `copy_file_range` is incompatible with the backend; workers pread the
-/// **full framed bytes** from `(frame_start, frame_len)` and emit an
-/// [`DrainItem::OwnedBytes`] carrying the complete frame, so the
-/// drain can forward it without re-framing.
+/// probe. On the splice route the scanner hands a passthrough range to
+/// the drain without reading its body. On the owned route a worker
+/// reads the complete frame at `(frame_start, frame_len)` and emits
+/// [`DrainItem::OwnedBytes`] so the drain can forward it verbatim.
 pub(super) struct BlobDescriptor {
     /// Monotonic sequence number assigned by the scanner in file order.
     /// The drain's reorder buffer keys on this.
@@ -90,19 +79,14 @@ pub(super) struct BlobDescriptor {
     // a rewrite or reframe derives its own, so the scanner skips field 4.
 }
 
-/// Scanner routing decision: based on `id_range` overlap against the OSC
-/// `DiffRanges`, either send to the worker pool for precise check or to
-/// the drain directly as a passthrough.
+/// The scanner distinguishes blobs that need a worker check from
+/// passthroughs. The output route determines who copies a passthrough.
 pub(super) enum ScannedBlob {
     /// Overlap candidate. Dispatched to the worker pool.
     Candidate(BlobDescriptor),
-    /// No overlap, indexed. Fast-path - bypasses the worker pool.
-    ///
-    /// Under splice-capable output backends (buffered / io_uring), the
-    /// drain forwards this directly as `DrainItem::CopyRange`.
-    /// Under `--direct-io`, the scanner routes this through the worker
-    /// pool instead (workers pread the full frame and emit
-    /// [`DrainItem::OwnedBytes`]).
+    /// Indexed passthrough. On the splice route the scanner sends a
+    /// `DrainItem::CopyRange` directly to the drain. On the owned route
+    /// a worker reads the full frame and emits [`DrainItem::OwnedBytes`].
     Passthrough(BlobDescriptor),
 }
 
@@ -111,7 +95,7 @@ pub(super) enum ScannedBlob {
 ///   [`DrainItem::CopyRange`].
 /// - Workers emit [`DrainItem::CopyRange`] for indexed false positives on
 ///   the splice route, [`DrainItem::OwnedBytes`] for every indexed
-///   passthrough on the owned route (`--direct-io`) and for reframed
+///   passthrough on the owned route and for reframed
 ///   unindexed blobs on either route, and [`DrainItem::Rewritten`] for
 ///   actual rewrites.
 ///
@@ -134,7 +118,7 @@ pub(super) enum DrainItem {
     /// A complete frame held in memory, which the drain writes via
     /// its passthrough chunk buffer. Two producers, both workers:
     ///
-    /// - On the owned route (`--direct-io`), an indexed blob that leaves
+    /// - On the owned route, an indexed blob that leaves
     ///   unchanged - a scanner passthrough, a precise-check false positive,
     ///   or a way blob a refresh scan found clean - as the frame the worker
     ///   read (`verbatim`). This is the owned route's `CopyRange`.
@@ -288,7 +272,7 @@ impl BlobDescriptor {
     }
 
     /// Convert an indexed descriptor into a [`DrainItem::CopyRange`]: the
-    /// drain splices the raw frame via `copy_file_range`, header included.
+    /// drain requests a copy of the raw frame, header included.
     /// `observed_first` is as in [`Self::copied_elements`].
     ///
     /// `None` when the descriptor carries no indexdata. Copying such a frame

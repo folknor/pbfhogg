@@ -1,7 +1,8 @@
 # add-locations-to-ways: sparse path
 
-`pbfhogg add-locations-to-ways --index-type sparse` (the default index
-type). The planet-scale backend, `external`, is documented in
+Use `pbfhogg add-locations-to-ways --index-type sparse` to request
+the sparse path explicitly. The default is `auto`. The planet-scale
+backend, `external`, is documented in
 [`notes/altw-external.md`](altw-external.md) and its optimization arc in
 [`notes/altw-optimization-history.md`](altw-optimization-history.md);
 this file is sparse only. `dense` was removed at `b70dd8c` - see
@@ -15,47 +16,30 @@ The previous edition's open items are dispositioned in the ledger near
 the bottom; the landed-work and findings records are preserved - they
 are this path's negative-results history.
 
-Code:
+## Sparse path
 
-- [`src/commands/altw/mod.rs`](../src/commands/altw/mod.rs) - dispatch
-  + pass 0 + rel-member scan + pass 2 decode-all fallback +
-  `inject_metrics`.
-- [`src/commands/altw/sparse.rs`](../src/commands/altw/sparse.rs) -
-  rank-indexed flat coordinate store (pass 1).
-- [`src/commands/altw/passthrough.rs`](../src/commands/altw/passthrough.rs)
-  - descriptor-first pass 2 (indexed input).
-- [`src/commands/altw/reframe.rs`](../src/commands/altw/reframe.rs) -
-  wire-format way reframe shared with the prepass field-5/20 builders.
+[Dispatch](../crates/lib/src/commands/altw/mod.rs) uses
+[`choose_store`](../crates/lib/src/commands/way_locations/mod.rs) to
+select the node store. On indexed input without prepass injection, an
+estimate that fits the memory budget can admit all nodes. Otherwise
+pass 0 collects way references in a shared set, with a second set for
+repeated references under `--inject-prepass`. Workers insert atomically
+within the reservation and spill IDs outside it.
 
-## Phases
+[`run_join`](../crates/lib/src/commands/altw/join.rs) collects relation
+members before the node pass when filtering untagged nodes or injecting
+the prepass. On indexed input the
+[output pass](../crates/lib/src/commands/altw/passthrough.rs) fills the
+[node store](../crates/lib/src/commands/way_locations/store.rs) while
+processing nodes, then looks up coordinates during the
+[way reframe](../crates/lib/src/commands/altw/reframe.rs).
+The [referenced-node store](../crates/lib/src/commands/way_locations/sparse.rs)
+writes packed coordinates to a flat mmap by rank using relaxed atomic
+stores, a distinction from pwrites that matters to P5 below.
+Unindexed input admitted with `--force` uses the
+[decode-all path](../crates/lib/src/commands/altw/decode_all.rs).
 
-Each phase builds its own blob schedule via its own header walk. That
-looks like an obvious 4x redundancy and it is not worth fixing: the
-redundant walks are nearly free whenever the headers are still cached,
-and they are only expensive at scales where sparse is the wrong backend
-anyway. Built and reverted twice; see P4 before touching it.
-
-1. **Pass 0** (`collect_way_referenced_node_ids`) -
-   `parallel_scan_blobs_raw` wire-only way scan; workers emit per-blob
-   `Vec<i64>` of refs, the **main thread serially unions** them into
-   one `IdSet`. Closed-ring trailing refs are trimmed before emission.
-   Under `--inject-prepass` the union also detects shared nodes
-   (already-set ids go into a second `shared` IdSet).
-2. **Pass 1** (`build_node_index_sparse`) - rank-indexed flat store:
-   `build_rank_index()`, `set_len(referenced_count * 8)` temp file,
-   `MmapMut`; workers extract node tuples wire-only and store packed
-   `(lat, lon)` via relaxed `AtomicU64` at byte offset
-   `rank_if_set(id) * 8`. (These are mmap atomic stores, NOT pwrites -
-   the distinction is load-bearing for the P5 evaluation below.)
-3. **Rel-member scan** (`collect_relation_member_ids`) - fires when
-   `keep_untagged_nodes=false` or `--inject-prepass`; shared-IdSet
-   `parallel_classify_phase`; prepass additionally collects
-   multipolygon/boundary member-way ids.
-4. **Pass 2** - `write_output_passthrough` (indexed): descriptor-first
-   pipeline, way blobs through the wire reframe (+ field-20 pins and
-   field-5 WayMembers under prepass), node blobs through
-   PrimitiveBlock + BlockBuilder filtering, relations passthrough.
-   `write_output_decode_all` for `--force` non-indexed input.
+See P4 before revisiting repeated header walks.
 
 ## Baselines (plantasjen)
 

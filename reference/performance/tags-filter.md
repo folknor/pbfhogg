@@ -766,7 +766,7 @@ copying anything raw. Planet `w/highway=primary`, UUID `8c786794`: 0 of
 50,364 pass-2 blobs would have qualified (17,529 way blobs at a 0.34 %
 per-element match rate, 32,835 node blobs at 0.40 %). Verdict: dropped,
 shadow removed in `0ef4107`. The pin comment in
-`crates/lib/src/commands/tags_filter/mod.rs` carries the reasoning.
+`crates/lib/src/commands/tags_filter/pbf.rs` carries the reasoning.
 
 ### From sequential to parallel two-pass filtering
 

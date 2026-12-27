@@ -17,11 +17,10 @@
 //! weakening or deleting one such variant cell passes the check while
 //! another cell of its path still asserts the direction.
 //!
-//! Cells avoid inputs that open O_DIRECT on their own account: IDs are
-//! positional (an `-I` PBF is a second direct reader) and no cell passes
-//! `--io-uring` (its writer opens O_DIRECT). The per-command backend cells
-//! elsewhere (`cli_cat`, `cli_sort`, ...) check content under the flag; these
-//! check only that it arrives.
+//! Cells use positional IDs (getid reads an `-I` PBF buffered) and omit
+//! `--io-uring`, whose writer opens O_DIRECT independently of the flag.
+//! Backend tests check content under the flag. These cells check only
+//! that it arrives.
 
 #![allow(clippy::unwrap_used)]
 #![cfg_attr(

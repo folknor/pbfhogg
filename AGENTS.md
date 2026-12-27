@@ -250,12 +250,12 @@ never pbfhogg; downloads invoke the handed CLI for indexed output. Run it as
 
 ## Architecture
 **Read path:** `BlobReader` (blob.rs) → `PrimitiveBlock` (block.rs) → `Element` (elements.rs)
-- `ElementReader` (reader.rs): sequential/parallel/pipelined iteration. Header parsed eagerly. `is_sorted()` for Sort.Type_then_ID. `for_each_block_pipelined` delivers owned blocks. `into_blocks_pipelined` returns iterator (early exit, zipping); requires `R: 'static`.
+- `ElementReader` (reader.rs): sequential/parallel/pipelined iteration. Header parsed eagerly. `is_sorted()` for Sort.Type_then_ID. `for_each_block_pipelined` delivers owned blocks. `into_blocks_pipelined` returns `Result<PipelinedBlocks>` (the iterator yields a result per block); requires `R: 'static`.
 - `pipeline.rs`: 3-stage pipelined decoder (IO → rayon → reorder buffer).
 
 **Write path:** `BlockBuilder` (block_builder.rs) → `PbfWriter` (writer.rs)
 - `BlockBuilder`: max 8000 entities/block, one type per block, direct wire-format encoding via `wire.rs`.
-- `PbfWriter`: blob framing, compression (zlib/zstd/none), raw passthrough. `to_path` (parallel compression), `to_path_direct` (O_DIRECT), `to_path_uring` (io_uring), `new(writer)` (sync).
+- `PbfWriter`: blob framing, compression (zlib/zstd/none), raw passthrough. Examples include `to_path` (parallel compression), `to_path_parallel` (parallel disk writes), `to_path_direct` (O_DIRECT), `to_path_uring` (io_uring), `new(writer)` (sync).
 - `uring_writer.rs`: io_uring with 64×256KB registered buffers.
 
 **Geocode index:** `geocode_index/` - `format.rs` (on-disk format), `reader.rs` (mmap, S2 cell lookup), `builder/` (4-pass pipeline).

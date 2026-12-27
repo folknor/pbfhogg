@@ -22,7 +22,7 @@
 //!   pool when the block drops), and try a wire rewrite of indexed hits.
 //!   Candidates on the element path precise-check via [`block_overlaps_diff`].
 //!   False positives emit a `DrainItem::CopyRange`
-//!   carrying the original descriptor so the drain can `copy_file_range`
+//!   carrying the original descriptor so the drain can copy
 //!   the raw frame, or on the owned route a verbatim `DrainItem::OwnedBytes`
 //!   of the frame already read. An unindexed blob (`--force`) is scanned for the
 //!   sidecars the writer would give it, and a false positive among those
@@ -43,8 +43,8 @@
 //!   it is stale, and parsed and rewritten if one is. A false positive among
 //!   the range-overlapping way candidates is searched on its parsed block
 //!   the same way before it is passed through.
-//! - [`ScannedBlob::Passthrough`]: only routed through workers under
-//!   `--direct-io` output (where the drain can't `copy_file_range`).
+//! - [`ScannedBlob::Passthrough`]: only routed through workers when
+//!   the drain requires owned bytes.
 //!   Workers pread the **full framed bytes** via
 //!   `(frame_start, frame_len)` and emit
 //!   `DrainItem::OwnedBytes`.
@@ -150,11 +150,10 @@ pub(super) struct StreamingConfig {
     /// `frame_blob_pipelined` so the drain side avoids the writer's
     /// `rayon::spawn`-per-block dispatch (P1.5).
     pub compression: Compression,
-    /// `Splice` when the output backend supports `copy_file_range` (so the
-    /// drain accepts `DrainItem::CopyRange`). On `Owned` (when
-    /// `--direct-io` is selected) the drain rejects `CopyRange` items up
-    /// front, so an indexed candidate's whole frame is read and a blob that
-    /// passes through leaves as that frame, a verbatim `OwnedBytes`.
+    /// `Splice` when the output backend accepts byte ranges. On `Owned`
+    /// the drain rejects `CopyRange`, so workers read each indexed
+    /// candidate's whole frame to return it verbatim as `OwnedBytes`
+    /// if the candidate passes through.
     pub route: Route<()>,
     /// Shared with the drain; see the module doc's "Failure" section.
     pub failure: Arc<FailureSlot>,
@@ -537,7 +536,7 @@ fn worker_loop(
                 cancel.faults().on_apply_changes_candidate_done(desc.seq);
             }
             ScannedBlob::Passthrough(mut desc) => {
-                // Only seen here under --direct-io output (scanner routes
+                // Only seen here on the owned route (scanner routes
                 // splice-capable passthroughs straight to the drain).
                 // Scanner only emits Passthrough for indexed blobs
                 // (`scanner.rs::is_fastpath` requires `has_indexdata`),
@@ -1304,8 +1303,8 @@ fn single_kind_range(block: &crate::PrimitiveBlock) -> Result<Option<(ElementKin
     Ok(found)
 }
 
-/// The scanner's passthrough of an indexed blob on the owned route
-/// (`--direct-io`): pread the **full framed bytes** and ship them so the
+/// The scanner's passthrough of an indexed blob on the owned route:
+/// pread the **full framed bytes** and ship them so the
 /// drain can forward the frame without re-framing.
 fn handle_owned_passthrough(
     file: &crate::read::input::InputFile,

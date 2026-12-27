@@ -3,8 +3,8 @@
 //!
 //! The drain consumes a unified [`DrainItem`] stream produced by both
 //! the scanner (fast-path `CopyRange` for splice-capable backends) and
-//! the worker pool (rewrites, false positives converted to CopyRange,
-//! and `--direct-io` `OwnedBytes`). Items arrive out of seq order
+//! the worker pool (rewrites, range copies and owned frames).
+//! Items arrive out of seq order
 //! (workers process in parallel) so the drain reorders them through a
 //! `BTreeMap<seq, DrainItem>` keyed by global seq before processing.
 //!
@@ -13,7 +13,7 @@
 //! 1. Kind advance: the drain holds one open kind, starting at Node; every
 //!    kind before it is closed and its upserts are all written. An item of a
 //!    later kind closes every kind from the open one up to its own
-//!    ([`close_kinds_before`]): flush the `copy_file_range` coalescer + the
+//!    ([`close_kinds_before`]): flush the byte-range coalescer + the
 //!    frame buffers, then write each closed kind's
 //!    remaining upserts. This is what writes OSC creates for kinds the base
 //!    never holds, before its first blob or between two of its kinds. An
@@ -23,7 +23,7 @@
 //!    (`stream_output::CreateEncoder`).
 //! 3. Item dispatch:
 //!    - [`DrainItem::CopyRange`]: extend the contiguous-range
-//!      `copy_file_range` coalescer; flush as a single
+//!      byte-range coalescer; flush as a single
 //!      `write_raw_copy` when the run breaks (next item is non-copy or
 //!      a different contiguous range).
 //!    - [`DrainItem::OwnedBytes`]: flush copy-range coalescer; push
@@ -153,16 +153,10 @@ pub(super) struct DrainConfig<'a> {
     /// the output compression they are framed with.
     pub create_executor: Option<&'a crate::host::Executor>,
     pub compression: crate::writer::Compression,
-    /// `Splice` when the output backend supports kernel-space
-    /// `copy_file_range`, carrying the open input PBF that `write_raw_copy`
-    /// splices from. `Owned` under `--direct-io`: the drain only ever sees
-    /// `OwnedBytes` for passthroughs (workers preread the frame), and has no
-    /// input file to splice from.
-    ///
-    /// The input is an `Arc<File>` rather than a `RawFd`: the splice is
-    /// queued into the writer thread and runs later, so the descriptor has
-    /// to be owned for that long rather than merely happening to still be
-    /// open.
+    /// `Splice` carries the input for `write_raw_copy`. The writer may
+    /// process the request later, so the file must live through the copy.
+    /// On `Owned` the drain needs no input file because workers supply
+    /// passthroughs as `OwnedBytes`.
     pub route: Route<crate::read::input::InputFile>,
     /// First producer failure (scanner or worker pool, errors and caught
     /// panics alike). Polled every loop iteration and once
@@ -505,7 +499,7 @@ struct DrainState<'a> {
     /// transition and the trailing creates. Rewritten blobs arrive framed
     /// and bypass it.
     creates: CreateEncoder<'a>,
-    /// Coalesced contiguous `copy_file_range` runs. `Some((start, end))`
+    /// Coalesced contiguous byte-range runs. `Some((start, end))`
     /// means a run is in progress; flushed when broken.
     copy_range_run: Option<(u64, u64)>,
     /// Coalesced `OwnedBytes` passthrough chunks. Flushed as a single
@@ -1063,7 +1057,7 @@ fn dispatch_variant(
     Ok(())
 }
 
-/// Flush the in-flight contiguous `copy_file_range` run as a single
+/// Flush the in-flight contiguous byte-range run as a single
 /// `write_raw_copy(&input_file, start, len)` call. A run only exists on the
 /// `Route::Splice` route, which `apply_changes_to` selects when the output backend can
 /// splice.

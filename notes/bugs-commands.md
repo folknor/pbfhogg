@@ -84,29 +84,6 @@ borrowed decoded block per worker result, encoded by the batch), then
 a matched planet cell. The way phase (280 s at 7.8 cores) likely has the
 same shape and was not attributed.
 
-## CMD-123 - commands/spatial.rs says commands share it, and only extract does
-
-Reported by: the scouts and the implementer of the command-group feature
-gates (2026-12-25), lateral; read from source.
-
-The module doc of `commands/spatial.rs` reads "Spatial primitives shared by
-commands". Its one user is `commands/extract`, and `commands/mod.rs` now
-declares it under the `subset` feature alone. The module holds only a
-re-export of `geo::BboxInt` and a test of it, so either reword the doc or
-fold both into extract.
-
-## CMD-126 - apply-changes comments tie the owned route to --direct-io
-
-Reported by: the implementer of the shared output options (2026-12-25); checked
-by grep.
-
-Comments in `commands/apply_changes/` (`descriptor.rs`, `drain.rs`,
-`scanner.rs`, `streaming.rs`) and two in `commands/blob_merge.rs` call the
-owned route "under `--direct-io`". The route is decided by whether the output
-backend takes byte ranges (`OutputBackend::supports_copy_range`): with
-`--direct-io --io-uring`, or in the library with direct reads and any backend
-but `Direct`, the splice route runs.
-
 ## CMD-128 - Library error messages and docs name commands or the wrong stream
 
 Reported by: the scouts of the feature gates and of the shared output options
@@ -156,15 +133,6 @@ unverified.
 PBF finer than 10^-7 degree the two can name different places. Extract uses the
 second. `Region::contains_decimicro` says which to feed it, but no reference
 document says which one spatial selection uses.
-
-## CMD-135 - tags-filter says pass 2 skipped blobs by tag index
-
-Reported by: the scout of the `subset` filter entry points (2026-12-25); read
-from source.
-
-`commands/tags_filter/pbf.rs` emits "pass 2: N blobs skipped by type/tag
-index". Pass 2 picks blobs by kind alone. Users see the text on stderr, so it
-was left for a change that means to alter output.
 
 ## CMD-136 - Extract summaries and counters keep names that no longer fit
 
@@ -221,13 +189,6 @@ parent), which can need room for the encoded ways and relations beside the
 staging file. The command reference names all three. The ADR should name them as
 exceptions.
 
-## CMD-143 - notes/altw.md calls sparse the default index type
-
-Reported by: the scouts of the `transform` entry points (2026-12-25); read
-from source.
-
-The default is `auto`. The note also links the old `src/commands/altw` paths.
-
 ## CMD-144 - degrade's corruption flags are described inexactly
 
 Reported by: the scouts of the `transform` entry points (2026-12-25); read
@@ -249,20 +210,9 @@ from source.
 Reported by: the scouts and implementers of the `subset` and `transform` entry
 points (2026-12-25); read from source.
 
-- The opening comment of `crates/cli/tests/cli_direct_reach.rs` calls
-  `getid -I` a second direct reader; that read is buffered.
 - The I/O matrix (`io_reach.rs` and `docs/cli/commands.md`) says `getid
   --add-referenced` reads buffered. With only nodes named nothing is followed
   and the plain scan reads directly.
-- `tags_filter/mod.rs` is named for code that lives in `tags_filter/pbf.rs`:
-  `extract/multi.rs`, `reference/pipeline.md`,
-  `reference/pipelined-reader-paths.md` and
-  `reference/performance/tags-filter.md`. Comments in `scan/classify.rs` and
-  `altw/join.rs` name `tags_filter::collect_way_node_dependencies`,
-  which is in `tags_filter::pbf`.
-- The module comment of `crates/lib/tests/common/pinned_cell.rs` has a
-  stranded half sentence, "The command's", before the paragraph about caller
-  pins.
 - `docs/cli/commands.md`, "Output header" and "time-filter", says the output's
   replication timestamp is the earlier of the input's and the cutoff. For an
   input without one, the output has none, and no sequence number. The library
@@ -274,19 +224,10 @@ points (2026-12-25); read from source.
   for `host::Host`, `geo::Bbox`, `InputSource` and `RunScratch`; "one shape"
   leaves out `check_ids_and_references` with its two options structs; "its type
   then has no `Default` of its own" cannot hold for a `bool` or an `Option`.
-- The header of `crates/lib/src/commands/mod.rs` says every declaration names
-  the features that use the module. `input_front` has none, since all groups do.
 - Fixtures of `crates/source-policy/src/rules/test_imports.rs` and
   `lifecycle.rs` spell paths that never existed or are gone, such as
   `pbfhogg::cat::run`. They test the reading of tokens, so nothing is wrong
   with them.
-- `reference/pipeline.md` says `into_blocks_pipelined` returns an iterator
-  where it returns a `Result` around one (`AGENTS.md`, "Architecture", words it
-  the same way, and leaves out `PbfWriter::to_path_parallel`). The same file
-  says every fallible library function returns `pbfhogg::Result`, which
-  `QueryError` and `CompressionError` do not. Its "Compression Summary" and
-  "Author's Production Pipeline" were not read again as a whole and may hold
-  other stale mechanics.
 - `reference/datasets.md`, `reference/verify.md`,
   `reference/performance/read-pipeline.md`, a comment in
   `geocode_index/reader.rs` and a devkit fixture
@@ -299,21 +240,6 @@ points (2026-12-25); read from source.
 - `docs/guide/advanced.md` says that without `--type`, `cat` adds indexdata
   without compressing blobs again. That leaves out `--clean`, `--repair` and
   blobs that mix kinds.
-- A comment in `commands/cat/dedupe.rs` says the run asks for one descriptor
-  per argument. The grant must also cover `CAT_EXTRA_FDS`.
-- `reference/indexdata-trust.md` does not say what the doc of `extract_many`
-  does: with wrong indexdata, adding a region can change whether another
-  region's extract fails.
-- The "Orphan references" part of the module doc of `commands/renumber/mod.rs`
-  speaks of every relation member whose target is absent. A member of an
-  unknown type is passed through and not counted (`wire_rewrite.rs`).
-- Two doc comments are stacked on `reserve_pass0_sets`
-  (`way_locations/mod.rs`): the first sizes the sets from the node blobs'
-  claimed highest ID, the second says from the file length alone, which is what
-  the function takes.
-- `altw/reframe.rs` still speaks of a "dense" pass 2 and of errors
-  "returned as `String`" to `process_slot_batch`. The dense index is gone and
-  the function returns `crate::Result`.
 - Unverified: the doc of `enforce_missing_locations_policy`
   (`way_locations/mod.rs`) links `add_locations_to_ways`, which that module
   does not import and which a build with `geojson` alone does not compile. The
@@ -321,53 +247,15 @@ points (2026-12-25); read from source.
 - "Direct sparse ALTW sink" in `reference/performance/export.md` says the
   staged output publishes the GeoJSON only if join and export succeed. That is
   the command's doing now, not the library's. It is a dated record.
-- The table of claims in `reference/indexdata-trust.md` lists `tags-count` and
-  `inspect tags` as if they were two operations.
-- A comment in `write/parallel_gzip.rs` says the memory envelope of the gzip
-  assembly scales with host threads and not with `-j`. Its one caller
-  (`commands/diff/derive.rs`) caps the workers at a fixed `-j`.
 - `docs/cli/commands.md`, on `extract --config`, says simple opens every output
   before it reads the input. The input's header is read first.
-- `reference/performance/export.md` and `add-locations-to-ways.md` name
-  `df98b8d1`, an amended commit that cannot be looked up elsewhere. The landed
-  commit with the same code is `8b4f9e50`.
 - `DEVIATIONS.md` disagrees with itself on the indexed text diff. "diff PBF:
   full validation for decoded indexed text blocks" says every decoded block is
   fully validated; "diff text: indexed metadata is checked when a version is
   printed" describes a narrower check, which is the later change.
-- The `wontfix(fd-per-call)` comment of `pread_execute`
-  (`commands/extract/common.rs`) says simple extract calls it three times. The
-  number of calls depends on the route and the kinds read. The reasoning about
-  the cost of an open does not.
-- `notes/todo.md`, "`--direct-io` at planet", lists merge-changes as not
-  measured. That command has no `--direct-io`.
 - `docs/cli/commands.md`, "digest", does not list among the refusals of the
   full form a claimed timestamp whose milliseconds do not fit 64 bits. The
   library docs do.
-- The text of `OversizePart::HeaderWayMembers` (`error.rs`) and the docs of the
-  variant say the `WayMembers-v1` bitmap cannot be dropped without misreporting
-  way-member nodes. A way blob without a payload, in a file that declares the
-  feature, is refused by the readers that check, so the fault of dropping it
-  would be an output that does not hold what its header declares.
-- The module doc of `commands/input_front.rs` has a line far over the usual
-  width (the one with `InputSource::open_random_access`), which `brokkr fmt`
-  does not wrap. Cosmetic.
-- The test helper `mixed_kind_block` in `commands/check/index.rs` says that
-  every scanner stops at the first element field, the comment on the one in
-  `cli_check_index.rs` says that the scanner cannot see the relation, and a test
-  in `blob_meta/tag_index.rs` says that `scan_group_tag_keys` stops after the
-  ways. The walk in `blob_meta/scan.rs` reads every field and records that the
-  group mixes kinds. Their blocks also have tag keys without values, which the
-  decoder refuses.
-- The module comment of `crates/cli/tests/cli_defensive_input.rs` speaks of two
-  tests and of byte mutation helpers that are still to come. The file has more
-  tests and uses `mutate_blob_header_indexdata` and `mutate_blob_payload`.
-  ADR-0004 sends pending coverage to this comment.
-- A test comment in `commands/altw/reframe.rs`, on
-  `packed_and_unpacked_spellings_produce_identical_output_bytes`, says twice
-  that `add-locations-to-ways` output is compared byte-wise with osmium in
-  `brokkr run verify`. That check compares decoded elements, as the comment on
-  the production code above now says.
 - `CHANGELOG.md` does not say that `cat` now refuses a blob whose header has no
   room for indexdata beside a field pbfhogg does not know, where plain `cat`
   dropped the field before. It takes a blob header close to 64 KiB;

@@ -239,12 +239,10 @@ fn merge_pbf_to<'a, S: Into<InputSource<'a>> + Copy>(
     if sources.is_empty() {
         return Err(Error::invalid_argument("no input files specified"));
     }
-    // Every input is opened three times (the indexdata probe, pass 1's
-    // index walk, pass 2's source), so every input is pinned up front. The
-    // pins are held until pass 2 has opened its sources, one per argument
-    // and held for the whole of pass 2, so the run asks for one descriptor
-    // per argument, and holds the reservation here, across both passes. A
-    // caller's pin counts too: pass 2 opens a new description of it.
+    // Pin each input across the probe, index walk and pass-2 open.
+    // Reserve one descriptor per argument for the pass-2 sources plus
+    // CAT_EXTRA_FDS, holding the grant across both passes. A caller's
+    // pin counts too because pass 2 opens a new description of it.
     let _reservation = super::admit_descriptors(
         sources.len(),
         &format!(

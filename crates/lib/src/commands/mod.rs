@@ -1,7 +1,7 @@
 //! The command layer: one module per command, and the modules they share.
 //!
-//! Every declaration names the features (groups of commands) that use the
-//! module, never `commands`, which is only their sum.
+//! Feature gates name the groups that use a module. The input front is
+//! common to all groups and needs no gate here.
 //!
 //! All of it is private to the crate. Each group has a public module
 //! (`crate::changes`) that re-exports its operations, documented, and what

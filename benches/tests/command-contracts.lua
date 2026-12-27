@@ -38,6 +38,16 @@ local function contains(argv, key, value)
     assert(has(argv, key, value), table.concat(argv, " "))
 end
 
+test("embed-locations forwards force on the sparse route", function()
+    local args = { "--index-type", "sparse", "--force-altw", "yes" }
+    local r = invoke("embed-locations", args, { { outputs = { ["locations.osm.pbf"] = "pbf" } } })
+    assert(r.outcome == "completed", r.reason)
+    local argv = r.calls[1].argv
+    contains(argv, "--index-type", "sparse")
+    contains(argv, "--force")
+    assert(not has(argv, "--inject-prepass"))
+end)
+
 test("embed-locations checks the hard fd cap without forwarding the bench param", function()
     local args = { "--index-type", "external", "--nofile", "1024" }
     local r = invoke("embed-locations", args, { { outputs = { ["locations.osm.pbf"] = "pbf" } } },
@@ -93,9 +103,9 @@ local cases = {
         args = { "--osc", "10", "--locations-on-ways", "yes", "--jobs", "2", "--io-uring", "yes" },
         flags = { { "--locations-on-ways" }, { "--jobs", "2" }, { "--io-uring" } } },
     { name = "embed-locations", command = "add-locations-to-ways", out = "locations.osm.pbf",
-        args = { "--index-type", "external", "--force-altw", "yes", "--inject-prepass", "yes",
+        args = { "--index-type", "external", "--inject-prepass", "yes",
             "--keep-untagged-nodes", "yes", "--ignore-missing-nodes", "yes", "--direct-io", "yes" },
-        flags = { { "--index-type", "external" }, { "--force" }, { "--inject-prepass" },
+        flags = { { "--index-type", "external" }, { "--inject-prepass" },
             { "--keep-untagged-nodes" }, { "--ignore-missing-nodes" }, { "--direct-io" }, { "--tmp-dir" } } },
     { name = "tag-select", command = "tags-filter",
         args = { "--filter", "w/highway=primary,secondary", "--invert-match", "yes", "--remove-tags", "yes", "--jobs", "2" },
@@ -124,6 +134,7 @@ for _, case in ipairs(cases) do
             assert(r.record.summary == "summary")
             if case.out then assert(r.record.output_bytes == 3) end
         end
+        if case.name == "embed-locations" then assert(not has(argv, "--force")) end
         if case.name == "id-select" or case.name == "parent-select" then
             assert(argv[3] == "n115722" and argv[4] == "n115723")
             assert(r.record.ids[1] == "n115722")

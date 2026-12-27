@@ -1103,7 +1103,7 @@ fn tags_filter_two_pass(
             host.diagnostics,
             Note,
             "tags_filter.pass2_blobs_skipped",
-            "pass 2: {blobs_skipped} blobs skipped by type/tag index"
+            "pass 2: {blobs_skipped} blobs skipped by element kind"
         );
     }
 
@@ -1140,11 +1140,10 @@ fn tags_filter_two_pass(
     // The math is hostile in general, not just for highway=primary:
     // ~8,000 elements per blob, any realistic per-element match rate
     // (highway=primary at 0.34 %, building=* hypothetically ~10 %),
-    // P(all elements match in a blob) is vanishingly small. PBFs are
-    // sorted by ID rather than by geography or tag, so matching elements
-    // are scattered across every blob rather than clustered into a few.
-    // A filter that did match every element would already be caught by
-    // blob-level type/tag-index filtering upstream of this code.
+    // P(all elements match in a blob) is vanishingly small when matches
+    // are scattered through the file. Blob filters can rule out matches
+    // but cannot prove every element matches. Pass 2 prunes by kind alone
+    // to keep referenced elements.
     //
     // The stricter `all_direct` gate (required when `remove_tags` is set,
     // since raw passthrough cannot strip tags off non-direct matches) is

@@ -2917,7 +2917,7 @@ pub(crate) fn parallel_classify_accumulate<S: Send>(
 ///
 /// **A previous caller in this category was migrated to
 /// `parallel_classify_phase` on 2026-04-28** (commit `17b116c`,
-/// `tags_filter::collect_way_node_dependencies`). Per-worker IdSet was the
+/// `tags_filter::pbf::collect_way_node_dependencies`). Per-worker IdSet was the
 /// 24 GB anon RSS peak at planet `--invert-match w/highway=primary`
 /// (UUID `9044c456`); after the migration to per-blob `Vec<i64>` of node
 /// refs through the 32-slot result channel, the same phase peaks at

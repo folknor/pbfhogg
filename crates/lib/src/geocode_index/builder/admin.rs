@@ -237,12 +237,10 @@ pub(super) fn assemble_admin_polygons(
 
     let tolerance_m = f64::from(config.admin_tolerance_m);
 
-    // Per-relation work is independent - ring assembly, Douglas-Peucker
-    // simplification, and hole attachment all read-only against `way_geom`
-    // and the relation itself. `par_iter().flat_map_iter().collect()`
-    // preserves input order so the output `Vec<AssembledPolygon>` is
-    // byte-identical to the previous sequential path. Europe phase was
-    // 50.6 s at UUID `bf8f2038` - expected ~5× on plantasjen's 12 cores.
+    // Relations can be assembled independently against the same way
+    // geometry. The indexed parallel map collects in input order, so the
+    // serial zip below pairs each result with its relation and appends
+    // polygons in that order regardless of worker completion order.
     // A store fault (`Err` outside) fails the build; a ring refusal
     // (`Err` inside) drops only its relation.
     #[allow(clippy::type_complexity)]

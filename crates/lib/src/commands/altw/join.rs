@@ -254,7 +254,7 @@ impl JoinStats {
 /// Memory is bounded to one IdSet plus per-blob transient vectors rather
 /// than one `IdSet` per worker (the previous shape, which measured +9.7 GB
 /// anon at europe scale). Same
-/// migration template as `tags_filter::collect_way_node_dependencies`
+/// migration template as `tags_filter::pbf::collect_way_node_dependencies`
 /// (commit `17b116c`). Set-union is commutative, so the worker-arrival
 /// order does not affect the final IdSet contents.
 ///

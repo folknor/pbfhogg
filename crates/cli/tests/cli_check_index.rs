@@ -533,9 +533,8 @@ fn a_stored_bbox_over_out_of_range_coordinates_is_reported() {
 /// A valid tag index over a blob that cannot be indexed is a lie with a
 /// consumer, and must be reported even when indexdata is absent.
 ///
-/// A group mixing element kinds makes `scan_block_tags` return `None`, because
-/// the scanner would otherwise see only the first element field and emit a key
-/// set missing the rest. The verifier used to return quietly on that `None`, on
+/// The scanner sees both kinds and returns `None` for the mixed group.
+/// The verifier used to return quietly on that `None`, on
 /// the reasoning that the indexdata check would have fired anyway - which is
 /// false whenever tagdata is present alone, and which left the exact
 /// silently-wrong-output path this command was built to close: a mixed-kind
@@ -596,16 +595,21 @@ fn a_tag_index_over_an_unindexable_blob_is_reported() {
 }
 
 /// A `PrimitiveBlock` whose one group carries both a Way (field 3) and a
-/// Relation (field 4), with `amenity` on the relation the scanner cannot see.
+/// Relation (field 4). Only the relation carries `amenity`.
 fn mixed_kind_block() -> Vec<u8> {
     let mut st = Vec::new();
-    for s in [b"".as_slice(), b"highway".as_slice(), b"amenity".as_slice()] {
+    for s in [
+        b"".as_slice(),
+        b"highway".as_slice(),
+        b"amenity".as_slice(),
+        b"cafe".as_slice(),
+    ] {
         st.push(0x0A);
         st.push(u8::try_from(s.len()).expect("short string"));
         st.extend_from_slice(s);
     }
-    let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
-    let rel = [0x08u8, 0x01, 0x12, 0x01, 0x02];
+    let way = [0x08u8, 0x01, 0x12, 0x01, 0x01, 0x1A, 0x01, 0x03];
+    let rel = [0x08u8, 0x01, 0x12, 0x01, 0x02, 0x1A, 0x01, 0x03];
     let mut group = Vec::new();
     group.push(0x1A);
     group.push(u8::try_from(way.len()).expect("short message"));

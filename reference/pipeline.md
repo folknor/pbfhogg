@@ -22,7 +22,7 @@ This document has two parts:
 Entry points:
 - `ElementReader::for_each_pipelined()` - element-level callback
 - `ElementReader::for_each_block_pipelined()` - owned `PrimitiveBlock` callback
-- `ElementReader::into_blocks_pipelined()` - returns `Iterator<Item = Result<PrimitiveBlock>>`
+- `ElementReader::into_blocks_pipelined()` - returns `Result<PipelinedBlocks>`. The iterator yields `Result<PrimitiveBlock>`.
 
 Decode admission is bounded (commit `a0a2e3b`): at most `decode_ahead`
 (default 32) decode tasks may be admitted but not yet delivered from the
@@ -812,7 +812,7 @@ An extract without `--config` does not do this.
 ### tags-filter
 
 Tag expression matching with dependency expansion. The default route
-(`tags_filter_two_pass`, `commands/tags_filter/mod.rs`):
+(`tags_filter_two_pass`, `commands/tags_filter/pbf.rs`):
 1. One header walk, the run's only one: it publishes the pass-1 blobs
    (those not skipped by the tag-key `BlobFilter` against their indexdata
    and tagdata) as it finds them and records a catalog of every OsmData
@@ -1621,7 +1621,9 @@ writer's executor in sequence order with the raw frames around it.
 
 ## Error propagation and provenance
 
-Every fallible library function returns `pbfhogg::Result`. An error is an
+The PBF pipeline uses `pbfhogg::Result`. Some APIs have their own error
+types, such as `QueryError` for geocoding and `CompressionError` for
+compression settings. A `pbfhogg::Error` carries an
 `ErrorKind` (`Io`, `PlatformUnsupported`, `InvalidArgument`, `InvalidData`,
 `Internal`, `Panicked`, `External`, plus the PBF-structure kinds; a caught
 worker panic is `Panicked`, never `Internal`), optional context text,
@@ -1702,15 +1704,16 @@ string.
 
 ## Compression Summary
 
-| Path | Decompress | Compress | Backend |
-|---|---|---|---|
-| Read (all ingest) | every blob | - | zlib-rs via flate2 |
-| Merge passthrough | none | none | - |
-| Merge rewrite | yes | zlib:6 | zlib-rs via flate2 |
-| Cat passthrough | none | none | - |
-| Cat filtered | every blob | zlib (default) | zlib-rs via flate2 |
-| add-locations-to-ways passthrough | none (~89% keep-untagged) | none | - |
-| add-locations-to-ways decode | yes (way blobs + filtered nodes) | zlib (default) | zlib-rs via flate2 |
+A header walk can select or skip a data blob without decompressing its
+payload. Reading the payload requires decoding its compression, if any.
+Raw payloads need no decompression.
+
+A copied frame keeps its compression. Replacing only the blob header
+also leaves the compressed payload intact, even when the writer had to
+inspect its contents to build the index. For example, `cat --type` can
+copy a matching indexed blob whole. When a command builds new PBF blocks,
+the output compression setting applies to those blocks. The writer
+supports raw, zlib and zstd payloads.
 
 ## Benchmark context (daily loop at planet, plantasjen)
 
@@ -1728,7 +1731,6 @@ for the ratified daily loop:
 Total ~17-18 min per daily refresh on a 30 GB-class host. The
 injected-prepass flag (landed 2026-07-11) must stay inside the standing
 **external <= 3% regression bound** (~16 s against the 546.0 s
-baseline); the flag-on planet verdict awaits the brokkr
-`--inject-prepass` passthrough and an explicit green-light, and the
-enriched run becomes its own brokkr variant with its own recorded
-price.
+baseline). The `embed-locations` bench forwards `--inject-prepass yes`.
+A planet comparison needs an explicit green light and a separate
+measurement of the enriched run.

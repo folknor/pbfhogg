@@ -1116,7 +1116,7 @@ pub enum OversizePart {
     /// The `BlobHeader`, even with its droppable tag index removed.
     Header,
     /// The `BlobHeader`, which would fit without the `WayMembers-v1` bitmap;
-    /// the bitmap cannot be dropped without misreporting way-member nodes.
+    /// the file header requires the bitmap on every way blob.
     HeaderWayMembers,
     /// A `BlobHeader` copied from the input with replacement fields appended
     /// (`degrade`'s corruption modes): the input header leaves no room for
@@ -1154,8 +1154,7 @@ impl OversizePart {
             OversizePart::HeaderWayMembers => write!(
                 f,
                 "BlobHeader is {size} bytes, must be smaller than {limit}: the \
-                 WayMembers-v1 bitmap cannot be dropped without misreporting way-member \
-                 nodes"
+                 file header requires a WayMembers-v1 bitmap on every way blob"
             ),
             OversizePart::RewrittenHeader => write!(
                 f,

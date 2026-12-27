@@ -1,4 +1,4 @@
-//! Wire-format way-blob reframe for the dense / sparse pass 2 way arm.
+//! Wire-format way-blob reframe for the sparse pass 2 way arm.
 //!
 //! Lifted from `external/stage4.rs::reframe_way_blob_with_locations`. Same
 //! structure (StringTable byte-pass, group iteration, way reframe) but the
@@ -51,9 +51,6 @@ pub(super) struct WayReframeStats {
 /// `lat` / `lon` fields (9 / 10) to each way using `node_index` for
 /// coordinate lookups. Writes the resulting `PrimitiveBlock` bytes into
 /// `output` (caller compresses + writes).
-///
-/// Errors are returned as `String` to match the existing par_iter result
-/// channel in `process_slot_batch`.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn reframe_way_blob_with_locations(
@@ -686,12 +683,8 @@ mod tests {
         );
     }
 
-    /// The normalization must be exact, in both directions.
-    ///
-    /// `add-locations-to-ways` output is compared byte-wise against osmium in
-    /// `brokkr run verify`, so re-emitting the packed form must be a no-op for
-    /// every packed input - and the unpacked spelling of the same way must
-    /// normalize to precisely the bytes the packed spelling produces.
+    /// The osmium check compares decoded elements. Here the packed and
+    /// unpacked spellings must yield identical bytes after reframing.
     #[test]
     fn packed_and_unpacked_spellings_produce_identical_output_bytes() {
         let (packed_out, _, packed_missing) = run(&way_block(42, &[9], true));
@@ -703,11 +696,8 @@ mod tests {
              bytes"
         );
 
-        // And the packed input's own refs segment survives verbatim: the
-        // rewriter re-emits field 8 itself, so a normalization that changed
-        // the encoding would silently diverge from osmium byte-for-byte. This
-        // is also the assertion that a multi-ref packed way must not disturb:
-        // the packed path is untouched by the unpacked-form acceptance.
+        // Check the packed refs segment itself as well. Equal outputs
+        // alone would also pass if both spellings lost the refs.
         let refs_segment = [0x42_u8, 0x01, 0x12]; // field 8, len 1, zigzag(9) = 18
         assert!(
             packed_out

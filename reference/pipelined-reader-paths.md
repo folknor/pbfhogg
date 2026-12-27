@@ -148,7 +148,7 @@ dropped queue releases a pipeline parked in its send.
 ### `tags-filter -R <expr>` single-pass
 
 - **Surface:** fused (`for_each_fused_block`)
-- **Path:** `crates/lib/src/commands/tags_filter/mod.rs` single-pass branch
+- **Path:** `crates/lib/src/commands/tags_filter/pbf.rs` single-pass branch
 - **Scale:** every element touched
 - **Per-block work:** heavy - tag iteration, expression match
   against N expressions via `element_matches`, matching elements

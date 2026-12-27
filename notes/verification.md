@@ -246,15 +246,3 @@ A cancellation scenario that claimed to run the two-pass route of a simple
 multi-extract ran the fused one, because its fixture had too few blobs that
 share IDs. A marker holds that scenario now. Other test files describe the route
 their fixtures take in comments only.
-
-## VER-206 - Two test helpers drop blob header fields without saying so
-
-Reported by: the implementer of the advice and blob header item (2026-12-26). A
-weak test helper.
-
-`mutate_blob_header_indexdata` and `replace_blob_header_tagdata`
-(`crates/lib/tests/common/adversarial.rs`) rebuild a header from type,
-indexdata, datasize and tagdata, and drop every other field, field 5 included.
-Their docs do not say it, so a test that uses one on a file with way members
-tests another file than it seems to. `strip_blob_header_fields` keeps the rest.
-

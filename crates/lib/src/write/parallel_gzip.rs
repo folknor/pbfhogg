@@ -202,10 +202,9 @@ impl<W: Write + Send + 'static> ParallelGzipWriter<W> {
         // C = 1 MiB (the initial capacity `compress_one` reserves), 292 MiB
         // at W = 32. C is an assumption, not a guarantee: high-entropy tag
         // values or Vec growth can exceed it. Encoder state, stacks and
-        // allocator retention are outside the bound. It scales with host
-        // threads, not `-j`, because the one caller sizes W from host
-        // parallelism; a fixed budget would need a cap on concurrent jobs,
-        // which trades assembly wall for memory. The envelope is reached
+        // allocator retention are outside the bound. The envelope scales
+        // with W. Diff sizes the pool from host resources and caps it at
+        // the requested thread count for a fixed `-j`. The envelope is reached
         // only under backpressure (slow output, a straggling early chunk, a
         // producer outrunning the pool); reference/performance/diff.md
         // "Unindexed `.osc.gz` assembly" records an ordinary run far below it.

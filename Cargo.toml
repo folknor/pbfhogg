@@ -73,9 +73,8 @@ cast_possible_wrap = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 too_many_lines = "deny"
-# Configured in clippy.toml and enabled only where the output choke point is
-# the rule: crates/lib/src/commands/mod.rs and crates/cli/src/lib.rs deny it
-# at module level.
+# The CLI crate and non-test builds of the library deny the methods
+# configured in clippy.toml at the crate root.
 disallowed_methods = "allow"
 
 # Test builds (every brokkr check sweep, brokkr test) compile the workspace's

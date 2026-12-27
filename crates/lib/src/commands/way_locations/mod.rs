@@ -386,21 +386,11 @@ pub(in crate::commands) trait WayRefs: Sync {
     ) -> Result<ElementKindSet>;
 }
 
-/// Reserve pass 0's sets for the worker-side atomic insertion, from the
-/// node blobs' claimed highest ID capped by the input size and the
-/// plain or injected-prepass IDs-per-byte limit. Both sets get the same bound, which
-/// is what lets one repeat batch write them. For ordinary dense IDs this
-/// reservation removed the serial union from the bulk of pass 0. Spill
-/// remains for IDs outside the bound, including under the split reservation.
-/// Reserve pass 0's sets from the size the header walker captured
-/// (`file_len`) alone: the workers start before the walk has claimed any
-/// node maximum. `IdSet::lazy_file_bound` stays below the direct
-/// directory's edge, where a reservation is vacant cells and a chunk
-/// materialises on its first write, so the refs decide how many bit arrays
-/// the sets own; on an honest file the reservation covers beyond what the
-/// node claim covered only refs above the file's highest node (dangling
-/// refs), which now materialise their chunks densely instead of spilling.
-/// Refs above the reservation, and negative ones, spill to the owners.
+/// Reserve the same ID range for both sets so a worker can record repeats
+/// during atomic insertion. The workers start before the walk knows the
+/// highest node ID, so the bound uses file length and the IDs-per-byte
+/// limit for the selected mode. Chunks materialise on first write.
+/// Negative IDs and IDs above the bound spill to the owners.
 fn reserve_pass0_sets(file_len: u64, referenced: &mut IdSet, shared: Option<&mut IdSet>) {
     let per_byte = if shared.is_some() {
         crate::tunables::ALTW_PASS0_PREPASS_IDS_PER_BYTE

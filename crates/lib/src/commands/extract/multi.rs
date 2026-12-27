@@ -295,7 +295,7 @@ pub(super) fn try_extract_multi_single_pass(
     // remove the raw copy on that evidence either: N=1 extracts, nested
     // regions and fully-overlapping regions copy, and parity needs it.
     //
-    // Sister pin: crates/lib/src/commands/tags_filter/mod.rs pass-2 worker (same
+    // Sister pin: crates/lib/src/commands/tags_filter/pbf.rs pass-2 worker (same
     // precedent: shadow measurement produced zero, reverted, leave the
     // pin as the block against re-attempting).
 

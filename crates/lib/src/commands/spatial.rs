@@ -1,4 +1,4 @@
-//! Spatial primitives shared by commands.
+//! Integer bounding boxes for extract.
 
 #[cfg(test)]
 use crate::geo::Bbox;

@@ -4,8 +4,7 @@
 
 The located export no longer runs the join of `add-locations-to-ways`: it builds no
 nodes, no way blocks and no PBF header, and looks up only the ways that their tags
-choose. The variant is `df98b8d1`, the state of the commit that landed before these
-numbers were added to it. `--rounds 6`; Berlin is
+choose. The measured code landed in `8b4f9e50`. `--rounds 6`; Berlin is
 `--bbox=13.0,52.3,13.8,52.7 --expression=w/highway`, and the last row is the
 ordinary export, which shares the formatter and now checks every way for an ID.
 

@@ -1,19 +1,10 @@
 //! CLI-driven defensive-input regression tests.
 //!
-//! Replaces the removed `cluster2_defensive_input.rs` test. The two tests in this
-//! file pin specific defensive-input contracts that span more than one
-//! command (renumber + apply-changes), so they live here rather than
-//! folded into `cli_apply_changes_invariants.rs` (apply-changes-only)
-//! or any single command's `cli_*.rs`.
-//!
-//! Cluster 2 (the 2026-04-24 fix sweep) landed five hard-error
-//! promotions; two of them have direct regression tests here. The
-//! other three need byte-level fixture manipulation primitives
-//! (`mutate_blob_*`) and pick up coverage as those land.
-//!
-//! No imports from `pbfhogg::transform` or `pbfhogg::changes` -
-//! a rewrite of either command cannot break these tests by type
-//! changes alone.
+//! These tests drive the binary with misleading claims and malformed
+//! input. Some fixtures need byte-level mutations after encoding, such
+//! as reversing an indexdata range or truncating a node block. The cat
+//! truncation test covers refusal of a damaged block. It does not exercise
+//! coordinate overflow from a crafted granularity and offset.
 
 #![allow(clippy::unwrap_used)]
 
@@ -188,13 +179,7 @@ fn apply_changes_rejects_unsorted_header() {
 }
 
 // ---------------------------------------------------------------------------
-// Cluster-2 fixes that need byte-level fixture manipulation.
-//
-// Every cluster-2 fix is a defensive-input promotion: malformed PBFs that
-// previously panicked or silently produced wrong output now hit a clean
-// hard error. The seed tests above cover two of the five fixes via
-// fixtures that lie at the BlockBuilder level. The remaining tests inject
-// malformed bytes via `common::adversarial::*`.
+// Byte-level fixtures for malformed headers and payloads.
 // ---------------------------------------------------------------------------
 
 /// Write a sorted-header indexed PBF with one node blob, one way blob,

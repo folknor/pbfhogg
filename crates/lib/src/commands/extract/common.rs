@@ -751,9 +751,9 @@ where
     // requires aligned buffers for pread, which we don't have - our read buffers
     // are plain Vec<u8> without alignment guarantees.
     //
-    // wontfix(fd-per-call): simple extract calls `pread_execute` three times
-    // (nodes, ways, relations) and each call opens a fresh fd, derived from
-    // the run's pin. The cost is a few us per open (with the pin's fstat
+    // wontfix(fd-per-call): each pread_execute call opens a fresh fd
+    // from the run's pin. The route and selected kinds determine how
+    // often. The cost is a few us per open (with the pin's fstat
     // check) - invisible against the ~tens of seconds of pread+decode work.
     // Hoisting to the caller is possible but buys nothing measurable; the
     // local-scope Arc keeps the API simple.

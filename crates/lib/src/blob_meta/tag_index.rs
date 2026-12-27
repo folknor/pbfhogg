@@ -373,25 +373,24 @@ mod tests {
 
     #[test]
     fn a_group_mixing_element_kinds_yields_no_tag_index() {
-        // PrimitiveBlock: StringTable ["", "highway", "boundary"], one group
+        // PrimitiveBlock: StringTable ["", "highway", "boundary", "yes"], one group
         // holding a Way (field 3) with key 1 and a Relation (field 4) with
-        // key 2. `scan_group_tag_keys` stops after the ways, so the index
-        // would claim {"highway"} and `tags_filter -e boundary=...` would skip
-        // the blob and lose the relation.
+        // key 2. The walk sees both kinds and marks the group unindexable.
         let mut st = Vec::new();
         for s in [
             b"".as_slice(),
             b"highway".as_slice(),
             b"boundary".as_slice(),
+            b"yes".as_slice(),
         ] {
             st.push(0x0A);
             st.push(u8::try_from(s.len()).unwrap());
             st.extend_from_slice(s);
         }
-        // Way message: field 1 (id) 1, field 2 (keys) packed [1].
-        let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
-        // Relation message: field 1 (id) 1, field 2 (keys) packed [2].
-        let rel = [0x08u8, 0x01, 0x12, 0x01, 0x02];
+        // Way message: field 1 (id) 1, key 1, value 3.
+        let way = [0x08u8, 0x01, 0x12, 0x01, 0x01, 0x1A, 0x01, 0x03];
+        // Relation message: field 1 (id) 1, key 2, value 3.
+        let rel = [0x08u8, 0x01, 0x12, 0x01, 0x02, 0x1A, 0x01, 0x03];
         let mut group = Vec::new();
         group.push(0x1A); // field 3, LEN
         group.push(u8::try_from(way.len()).unwrap());
@@ -410,9 +409,7 @@ mod tests {
 
         assert!(
             scan_block_tags(&block).is_none(),
-            "a group whose off-kind elements' keys the scanner cannot see must \
-             produce no tag index; an incomplete index makes tags-filter skip \
-             blobs that do contain matches"
+            "the scanner must refuse a tag index for a mixed group"
         );
 
         // Passing counterpart: the same block with the relation removed is a

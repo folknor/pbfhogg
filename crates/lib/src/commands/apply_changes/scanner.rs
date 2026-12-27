@@ -4,11 +4,10 @@
 //! blob headers in file order, and emits one [`BlobDescriptor`] per OsmData blob to
 //! one of two channels based on the overlap check:
 //!
-//! - **No overlap + indexed**: fast-path. Routed as
-//!   [`ScannedBlob::Passthrough`] either directly to the drain (when the
-//!   output backend supports `copy_file_range`) or to the worker pool
-//!   (under `--direct-io`, workers pread the full frame and emit
-//!   `DrainItem::OwnedBytes`).
+//! - **No overlap + indexed**: send a `DrainItem::CopyRange` to the drain
+//!   if the backend accepts ranges. Otherwise send a
+//!   [`ScannedBlob::Passthrough`] to a worker to read the full frame
+//!   and emit `DrainItem::OwnedBytes`.
 //! - **Overlap candidate / unindexed**: routed as
 //!   [`ScannedBlob::Candidate`] to the worker pool for decompress +
 //!   precise check + rewrite.
@@ -51,12 +50,12 @@ use crate::osc::sorted::SortedDiff;
 /// Scanner channel configuration. Which channels are populated depends
 /// on the output backend: on the `Route::Splice` route (splice-capable
 /// backends) the drain sender receives fast-path `DrainItem::CopyRange`
-/// directly; on `Route::Owned` (`--direct-io`) every passthrough descriptor
+/// directly; on `Route::Owned` every passthrough descriptor
 /// routes through `candidate_tx` to a pread helper instead.
 pub(super) struct ScannerChannels {
     /// Candidate descriptors (overlap candidates requiring worker
-    /// decompress + precise check, plus passthrough descriptors under
-    /// `--direct-io` where workers pread the full frame).
+    /// decompress + precise check, plus passthrough descriptors on
+    /// the owned route where workers pread the full frame).
     pub candidate_tx: mpsc::SyncSender<ScannedBlob>,
     /// Where untouched blobs go. `Splice` carries the fast-path drain
     /// sender; `Owned` has none, and all passthroughs route through
@@ -245,7 +244,7 @@ fn scan(
 
         // Routing decision: fast-path only available when we have
         // indexdata AND the range doesn't overlap the diff. Otherwise
-        // slow-path. Under `--direct-io`, the splice fast-path is
+        // slow-path. On the owned route, the splice fast-path is
         // unavailable and passthroughs are routed through workers.
         //
         // Under `--locations-on-ways`, a node blob whose claimed range may
@@ -336,7 +335,7 @@ fn scan(
                 id_range.map_or(0, |r| r.1),
             )
         {
-            // No-overlap indexed blob under --direct-io: route through
+            // No overlap, indexed, owned route: send through
             // the worker pool so a worker can pread the full frame and
             // emit `DrainItem::OwnedBytes`. Skipped for requested Node
             // blobs under LOW, and way blobs under a refresh - those route as
@@ -468,7 +467,7 @@ enum ScannerEmit<'a> {
     /// Splice-capable fast-path: send `DrainItem::CopyRange` straight to
     /// the drain over the borrowed splice-route sender.
     Drain(&'a mpsc::SyncSender<DrainMessage>, DrainItem),
-    /// Slow-path or `--direct-io` passthrough: route through the worker
+    /// Slow path or owned passthrough: route through the worker
     /// pool as a `ScannedBlob`.
     Candidate(ScannedBlob),
 }

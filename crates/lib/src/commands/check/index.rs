@@ -1223,19 +1223,23 @@ mod tests {
     }
 
     /// A `PrimitiveBlock` whose single group carries both a Way (field 3) and
-    /// a Relation (field 4). Every scanner in the crate stops at the first
-    /// element field, so `scan_block_tags` refuses the blob outright rather
-    /// than emit a key set missing the relation's keys.
+    /// a Relation (field 4). The scanner visits both and reports that
+    /// the mixed group cannot be indexed.
     fn mixed_kind_block() -> Vec<u8> {
         let mut st = Vec::new();
-        for s in [b"".as_slice(), b"highway".as_slice(), b"amenity".as_slice()] {
+        for s in [
+            b"".as_slice(),
+            b"highway".as_slice(),
+            b"amenity".as_slice(),
+            b"cafe".as_slice(),
+        ] {
             st.push(0x0A);
             st.push(u8::try_from(s.len()).unwrap());
             st.extend_from_slice(s);
         }
         // Way with keys [1], Relation with keys [2].
-        let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
-        let rel = [0x08u8, 0x01, 0x12, 0x01, 0x02];
+        let way = [0x08u8, 0x01, 0x12, 0x01, 0x01, 0x1A, 0x01, 0x03];
+        let rel = [0x08u8, 0x01, 0x12, 0x01, 0x02, 0x1A, 0x01, 0x03];
         let mut group = Vec::new();
         group.push(0x1A);
         group.push(u8::try_from(way.len()).unwrap());
@@ -1299,12 +1303,12 @@ mod tests {
         // "always report when tagdata is present".
         let mut clean = Vec::new();
         let mut st = Vec::new();
-        for s in [b"".as_slice(), b"highway".as_slice()] {
+        for s in [b"".as_slice(), b"highway".as_slice(), b"yes".as_slice()] {
             st.push(0x0A);
             st.push(u8::try_from(s.len()).unwrap());
             st.extend_from_slice(s);
         }
-        let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
+        let way = [0x08u8, 0x01, 0x12, 0x01, 0x01, 0x1A, 0x01, 0x02];
         let mut group = Vec::new();
         group.push(0x1A);
         group.push(u8::try_from(way.len()).unwrap());

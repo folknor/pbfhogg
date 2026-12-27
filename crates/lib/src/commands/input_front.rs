@@ -16,9 +16,9 @@
 //! passes read through. Handing this reader's file down to them would merge
 //! that state, and the wrong advice on a pool does cost: altw external's
 //! run-reading stage 2 reads three times slower under the walker's
-//! `RANDOM` (`InputSource::open_random_access`). A command that pins its input opens this front, and every pass
-//! after it, from the [`PinnedInput`](crate::PinnedInput), so
-//! the separate descriptions are all of one file.
+//! `RANDOM` (`InputSource::open_random_access`). A command that pins its
+//! input opens this front and every subsequent pass from the same
+//! [`PinnedInput`](crate::PinnedInput), so all descriptions refer to one file.
 //!
 //! Under direct reads the front is opened `O_DIRECT` even where the passes
 //! after it are buffered (add-locations-to-ways, extract), and a system

@@ -155,6 +155,8 @@ pub fn blob_indexdata(header: &[u8]) -> Option<&[u8]> {
 /// preserved verbatim. If the closure produces an empty vector and the
 /// original had no indexdata field, the field stays absent; otherwise an
 /// indexdata field of the new length is emitted.
+/// The rebuilt header drops all fields beyond type, indexdata, datasize
+/// and tagdata, including the way-member bitmap (field 5).
 pub fn mutate_blob_header_indexdata(
     pbf: &[u8],
     blob_idx: usize,
@@ -189,6 +191,8 @@ pub fn mutate_blob_header_indexdata(
 /// A copy of `pbf` whose frame `blob_idx` carries `tagdata` as its
 /// BlobHeader field 4 (one occurrence), type, indexdata, datasize and payload
 /// unchanged. For forging stored tag indexes the writer never produces.
+/// The rebuilt header drops all fields beyond type, indexdata, datasize
+/// and tagdata, including the way-member bitmap (field 5).
 pub fn replace_blob_header_tagdata(pbf: &[u8], blob_idx: usize, tagdata: &[u8]) -> Vec<u8> {
     let blobs = locate_blobs(pbf);
     let target = *blobs.get(blob_idx).expect("blob_idx out of range");

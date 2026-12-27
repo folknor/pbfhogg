@@ -2072,7 +2072,7 @@ mod tests {
         .expect_err("an oversize WayMembers bitmap must not be silently dropped");
         let msg = err.to_string();
         assert!(
-            msg.contains("WayMembers-v1 bitmap cannot be dropped"),
+            msg.contains("file header requires a WayMembers-v1 bitmap on every way blob"),
             "the error must name the undroppable field, got: {msg}"
         );
     }

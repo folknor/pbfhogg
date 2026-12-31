@@ -55,6 +55,7 @@
 # changes, so one run per check is the whole of it.
 [[check]]
 name = "all"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-source-policy", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["linux-direct-io", "linux-io-uring"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
@@ -84,6 +85,7 @@ parallel = { budget = "cores" }
 # lane may not skip them there, so the gate carries no serial guarantee.
 [[check]]
 name = "all-serial"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-source-policy", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["linux-direct-io", "linux-io-uring"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
@@ -92,6 +94,7 @@ curated = true
 
 [[check]]
 name = "consumer"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness"]
 no_default_features = true
 features = ["commands"]
@@ -120,7 +123,9 @@ parallel = { budget = "cores" }
 # so a change to the workspace's default members cannot widen it.
 [[check]]
 name = "minimal"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = []
 parallel = { budget = "cores" }
@@ -128,7 +133,9 @@ parallel = { budget = "cores" }
 # Library-only geocode reader configuration, without the builder or CLI.
 [[check]]
 name = "geocode-reader"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["geocode-reader"]
 parallel = { budget = "cores" }
@@ -148,49 +155,63 @@ parallel = { budget = "cores" }
 # it, so the two are one build.
 [[check]]
 name = "osc"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["osc"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "changes"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["changes"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "subset"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["subset"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "transform"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["transform"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "inspect"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["inspect"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "geojson"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["geojson"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "geocode-builder"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["geocode-builder"]
 parallel = { budget = "cores" }
@@ -207,6 +228,7 @@ parallel = { budget = "cores" }
 # compile, so they need no executable target.
 [[check]]
 name = "musl"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 target = "{host_arch}-unknown-linux-musl"
 parallel = { budget = "cores" }
@@ -221,6 +243,7 @@ parallel = { budget = "cores" }
 # on musl are compiled by the gate-only lint sweeps below, never tested.
 [[check]]
 name = "musl-all"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness"]
 features = ["linux-direct-io", "linux-io-uring"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
@@ -237,36 +260,42 @@ parallel = { budget = "cores" }
 # crates/bench/tests/exe.rs). Gate only.
 [[check]]
 name = "harness-hotpath"
+resolve = "alone"
 packages = ["pbfhogg-harness"]
 features = ["hotpath", "linux-direct-io", "linux-io-uring"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "harness-hotpath-alloc"
+resolve = "alone"
 packages = ["pbfhogg-harness"]
 features = ["hotpath-alloc", "linux-direct-io", "linux-io-uring"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "cli-hotpath"
+resolve = "alone"
 packages = ["pbfhogg-cli"]
 features = ["hotpath", "linux-direct-io", "linux-io-uring"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "cli-hotpath-alloc"
+resolve = "alone"
 packages = ["pbfhogg-cli"]
 features = ["hotpath-alloc", "linux-direct-io", "linux-io-uring"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "bench-hotpath"
+resolve = "alone"
 packages = ["pbfhogg-bench"]
 features = ["hotpath", "linux-direct-io", "linux-io-uring"]
 parallel = { budget = "cores" }
 
 [[check]]
 name = "bench-hotpath-alloc"
+resolve = "alone"
 packages = ["pbfhogg-bench"]
 features = ["hotpath-alloc", "linux-direct-io", "linux-io-uring"]
 parallel = { budget = "cores" }
@@ -278,12 +307,14 @@ parallel = { budget = "cores" }
 # package, but the hotpath crate expands differently under each, so both.
 [[lint_sweep]]
 name = "hotpath"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["hotpath", "linux-direct-io", "linux-io-uring"]
 when = "gate"
 
 [[lint_sweep]]
 name = "hotpath-alloc"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["hotpath-alloc", "linux-direct-io", "linux-io-uring"]
 when = "gate"
@@ -294,6 +325,7 @@ when = "gate"
 # feature would otherwise escape both; it fails to compile here.
 [[lint_sweep]]
 name = "musl-hotpath-alloc"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["hotpath-alloc", "linux-direct-io", "linux-io-uring"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
@@ -306,6 +338,7 @@ when = "gate"
 # sweeps that build the backends are.
 [[lint_sweep]]
 name = "direct-io-only"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["linux-direct-io"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
@@ -315,14 +348,18 @@ when = "gate"
 # the CLI turns `commands` back on (see "minimal").
 [[lint_sweep]]
 name = "library-direct-io"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["linux-direct-io"]
 when = "gate"
 
 [[lint_sweep]]
 name = "library-io-uring"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["linux-io-uring"]
 when = "gate"
@@ -331,14 +368,18 @@ when = "gate"
 # build it beside packages that turn `commands` on.
 [[lint_sweep]]
 name = "library-hotpath"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["hotpath"]
 when = "gate"
 
 [[lint_sweep]]
 name = "library-hotpath-alloc"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["hotpath-alloc"]
 when = "gate"
@@ -348,21 +389,27 @@ when = "gate"
 # an import unused where each alone does not.
 [[lint_sweep]]
 name = "changes-geocode-reader"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["changes", "geocode-reader"]
 when = "gate"
 
 [[lint_sweep]]
 name = "subset-geojson"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["subset", "geojson"]
 when = "gate"
 
 [[lint_sweep]]
 name = "transform-geojson"
+resolve = "alone"
 packages = ["pbfhogg"]
+without = ["pbfhogg/commands"]
 no_default_features = true
 features = ["transform", "geojson"]
 when = "gate"
@@ -376,6 +423,7 @@ when = "gate"
 # change in how the pages look passes.
 [[lint_sweep]]
 name = "docs-rs"
+resolve = "alone"
 packages = ["pbfhogg"]
 features = ["linux-direct-io", "linux-io-uring"]
 rustflags = ["--cfg", "docsrs"]
@@ -383,6 +431,7 @@ when = "gate"
 
 [[lint_sweep]]
 name = "io-uring-only"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["linux-io-uring"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
@@ -390,6 +439,7 @@ when = "gate"
 
 [[lint_sweep]]
 name = "musl-direct-io-only"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["linux-direct-io"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
@@ -398,6 +448,7 @@ when = "gate"
 
 [[lint_sweep]]
 name = "musl-io-uring-only"
+resolve = "group"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]
 features = ["linux-io-uring"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
@@ -415,6 +466,7 @@ when = "gate"
 # `rustup target add riscv64gc-unknown-linux-gnu`.
 [[lint_sweep]]
 name = "riscv64"
+resolve = "alone"
 packages = ["pbfhogg-guard-portability"]
 target = "riscv64gc-unknown-linux-gnu"
 
@@ -429,6 +481,7 @@ target = "riscv64gc-unknown-linux-gnu"
 # both are excluded rather than the lane being package-scoped.
 [[check]]
 name = "doctests"
+resolve = "workspace"
 doc_only = true
 test_exclude_packages = ["pbfhogg-cli", "pbfhogg-harness"]
 

@@ -1011,9 +1011,17 @@ library.
 A lane cannot finish before its slowest binary, and after these changes
 that is usually the library's unit-test binary (`pbfhogg/pbfhogg`, about
 43 s in `all`), which no target split can reach: its slowest tests are
-private-surface unit tests in `geo` and `commands::extract`. The tier1
-sweeps cannot fold into one `feature_unification = "package"` entry: they
-are different feature sets over the same packages, not one package each.
+private-surface unit tests in `geo` and `commands::extract`. Tier1
+needs separate sweeps because it tests the same packages with different
+feature sets.
+
+In `brokkr.d/checks.toml`, `resolve = "group"` keeps each multi-package
+build together so the CLI, harness and library see the same enabled library
+features. Single-package sweeps use `resolve = "alone"`. Library sweeps
+that disable defaults also assert `without = ["pbfhogg/commands"]` so
+brokkr catches a dependency turning the command layer back on. Only
+`doctests` resolves the whole workspace. Passing `-p` narrows compilation
+while preserving the sweep's feature resolution.
 
 ## External cross-validation
 

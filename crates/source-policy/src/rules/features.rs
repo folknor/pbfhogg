@@ -392,6 +392,7 @@ impl Config {
         }
         let mut sweep = Table::new();
         sweep.insert("name".into(), "docs-rs".into());
+        sweep.insert("resolve".into(), "alone".into());
         sweep.insert("packages".into(), vec!["pbfhogg"].into());
         sweep.insert("features".into(), DOCUMENTED.to_vec().into());
         sweep.insert("rustflags".into(), vec!["--cfg", "docsrs"].into());
@@ -513,6 +514,8 @@ impl Config {
                 };
                 let mut expected = Table::new();
                 expected.insert("name".into(), name.into());
+                expected.insert("resolve".into(), "alone".into());
+                expected.insert("without".into(), vec!["pbfhogg/commands"].into());
                 expected.insert("packages".into(), vec!["pbfhogg"].into());
                 expected.insert("no_default_features".into(), true.into());
                 expected.insert("features".into(), features.into());
@@ -769,7 +772,8 @@ forbid = ["hotpath", "quick-xml", "serde_json"]
             .chain([("minimal", String::new())])
             .map(|(name, feature)| {
                 format!(
-                    "[[check]]\nname = \"{name}\"\npackages = [\"pbfhogg\"]\n\
+                    "[[check]]\nname = \"{name}\"\nresolve = \"alone\"\npackages = [\"pbfhogg\"]\n\
+                     without = [\"pbfhogg/commands\"]\n\
                      no_default_features = true\nfeatures = [{feature}]\n\
                      parallel = {{ budget = \"cores\" }}\n"
                 )
@@ -781,6 +785,7 @@ forbid = ["hotpath", "quick-xml", "serde_json"]
     const DOCS_SWEEP: &str = r#"
 [[lint_sweep]]
 name = "docs-rs"
+resolve = "alone"
 packages = ["pbfhogg"]
 features = ["linux-direct-io", "linux-io-uring"]
 rustflags = ["--cfg", "docsrs"]
@@ -884,6 +889,18 @@ when = "gate"
             "checks",
             "packages = [\"pbfhogg\"]",
             "packages = [\"pbfhogg\", \"pbfhogg-cli\"]",
+            "sweep `changes`",
+        ),
+        (
+            "checks",
+            "resolve = \"alone\"",
+            "resolve = \"workspace\"",
+            "sweep `changes`",
+        ),
+        (
+            "checks",
+            "without = [\"pbfhogg/commands\"]",
+            "",
             "sweep `changes`",
         ),
         (
